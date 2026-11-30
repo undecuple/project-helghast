@@ -285,13 +285,14 @@ def native_gates(sub, name):
     import re
     tsv = os.path.join(ROOT, "re", "spu", "native_gates.tsv")
     rows = []
-    if os.path.exists(tsv):
-        for line in open(tsv):
-            if line.startswith("#") or not line.strip():
-                continue
-            f = line.rstrip("\n").split("\t")
-            if f[0] == name:
-                rows.append((int(f[1], 16), int(f[2]), f[3]))
+    if not os.path.exists(tsv):   # issue #65: a silent skip lifted a build with no native kernels at all
+        raise SystemExit(f"native gate table missing: {tsv}")
+    for line in open(tsv):
+        if line.startswith("#") or not line.strip():
+            continue
+        f = line.rstrip("\n").split("\t")
+        if f[0] == name:
+            rows.append((int(f[1], 16), int(f[2]), f[3]))
     p = os.path.join(sub, "spu_recomp.c")
     if not rows or not os.path.exists(p):
         return 0
