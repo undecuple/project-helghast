@@ -142,12 +142,12 @@ static void synth(spu_context* c, const char* kind, int variant)
         c->gpr[7] = spu_splat_u32(pitch);
         c->gpr[8] = spu_splat_u32(n);
     }
-    if (!strcmp(kind, "snd_k7a") || !strcmp(kind, "snd_k3")) {
+    if (!strcmp(kind, "snd_k7a") || !strcmp(kind, "snd_k7a_r3") || !strcmp(kind, "snd_k3")) {
         /* pass 159: Snd.Mixer K7a (r3 src, r4 dst, r5 count, r6 g0, r7 step; word 0 only, other lanes stay random) and K3
          * (r3 step, r4 phase0, r5 src, r6 dst, r7 n). Floats: realistic audio [-1, 1] and gains/steps, silent (exact
          * zero and -0) buffers, raw random bits, denormals; modes by variant: in place, overlapping (the kernel declines),
          * src or dst 0, g0 = step = +-0 (early return). */
-        const int k7 = !strcmp(kind, "snd_k7a");
+        const int k7 = strncmp(kind, "snd_k7a", 7) == 0;
         const uint32_t half = span / 2;
         /* pass 160: variant % 41 == 7 = a K3 call longer than the kernel's 512-group buffer (n 2056 / 4096 / 12288), source
          * just above the image (step <= 1 keeps the windows within n floats), dst at the top of the area; mode 2 puts dst
@@ -575,7 +575,7 @@ int main(int argc, char** argv)
         printf("R slot %d %s: POOL HASH MISMATCH (image %s) have 0x%016llx\n", slot, e->kind, e->image, (unsigned long long)fnv_pool(P.ls, e->pool_lo, e->pool_hi));
         return 1;
     }
-    g_cmp_r3 = !strcmp(e->kind, "snd_k3");
+    g_cmp_r3 = !strcmp(e->kind, "snd_k3") || !strcmp(e->kind, "snd_k7a_r3");
     const int nrec = argc - 6;
     for (int t = 0; t < trials + nrec; t++) {
         char what[96];
