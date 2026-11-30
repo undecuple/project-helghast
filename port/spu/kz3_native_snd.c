@@ -9,11 +9,11 @@
  * Every float op is the runtime's SPU helper (spu_fa/fm/fma/cfltu/cuflt, FTZ, exact-zero sums, extended-range
  * recompute) applied to the same operands in the same order as the SPU's dataflow, on quads where the SPU works on quads
  * (no re-association, accumulated updates kept accumulated); constant tables are read from the local store at call time.
- * Bit-exact with the lifted code by construction and by tools/spu/native_diff.py (kinds "snd_k7a" and "snd_k3") and
+ * Bit-exact with the lifted code by construction and by tools/spu/native_diff.py (kinds "snd_k7a_r3" and "snd_k3") and
  * tools/spu/test_r159_native_k7a.sh / test_r159_native_k3.sh. Guards (return 0, the lifted code runs): counts that
  * would make the SPU loop run 2^32 times, unaligned pointers, ranges past the local store or overlapping in a way that
  * changes the result of the SPU's read-ahead schedule.
- * Registers: the kernels leave r2-r79 as they were (SPU ABI volatile; ASSUMPTION: no caller reads them, as for the
+ * Registers: K7a also returns r3 (see ret_r3); the others leave r2-r79 as they were (SPU ABI volatile; ASSUMPTION: no caller reads them, as for the
  * Gfx.Post kernels), K3 returns r3 (the new phase) exactly as the SPU's quad. */
 #include "kz3_native_jobs.h"
 #include "spu_helpers.h"
@@ -48,19 +48,23 @@ static inline int ovl(uint64_t a, uint64_t an, uint64_t b, uint64_t bn) { return
  * step16 = fm(16.0f, step) (accumulated); per quad j: dst = fma(src, G, dst) (operand order of the SPU's schedule:
  * j0 (s, G, d), j1-j2 (G, s, d), j3 (s, G, d)). The SPU loop loads the next 64 bytes of src and dst before it stores
  * the current 64: src and dst must not overlap (src == dst exactly is fine). */
-static int mix_mono_ramp_DD80(spu_context* ctx)
+static inline int mix_mono_ramp(spu_context* ctx, const uint32_t tabA, const int ret_r3)
 {
     const uint32_t src = ctx->gpr[3]._u32[0], dst = ctx->gpr[4]._u32[0], cnt = ctx->gpr[5]._u32[0];
     const u128 g0 = spu_splat_u32(ctx->gpr[6]._u32[0]), step = spu_splat_u32(ctx->gpr[7]._u32[0]);
     const u128 zero = spu_il(0);
-    if (src == 0 || dst == 0 || (spu_fcmeq(g0, zero)._u32[0] && spu_fcmeq(zero, step)._u32[0])) return 1;
+    if (src == 0 || dst == 0 || (spu_fcmeq(g0, zero)._u32[0] && spu_fcmeq(zero, step)._u32[0])) {
+        /* callers read r3 after the call (the gain quad of group 0 the ramp ends on; the early-out path leaves other values
+         * in it): the r3 variant (kind snd_k7a_r3) leaves the early-outs to the lifted code */
+        return ret_r3 ? 0 : 1;
+    }
     if (cnt == 0 || (cnt & 15u) || cnt > 0x10000u || ((src | dst) & 15u)) return 0;
     const uint32_t bytes = cnt * 4u;
     if ((uint64_t)src + bytes > SPU_LS_SIZE || (uint64_t)dst + bytes > SPU_LS_SIZE) return 0;
     if (src != dst && ovl(src, (uint64_t)bytes + 64, dst, (uint64_t)bytes + 64)) return 0;
-    if (ovl(dst, bytes, 0x16B20u, 0x40u)) return 0;
+    if (ovl(dst, bytes, tabA, 0x40u)) return 0;
     u128 G[4];
-    for (int j = 0; j < 4; j++) G[j] = spu_fma(step, ldq(ctx, 0x16B20u + 16u * (uint32_t)j), g0);
+    for (int j = 0; j < 4; j++) G[j] = spu_fma(step, ldq(ctx, tabA + 16u * (uint32_t)j), g0);
     const u128 step16 = spu_fm(spu_splat_u32(0x41800000u), step);
     for (uint32_t b = 0; b < bytes; b += 64) {
         u128 o[4];
@@ -77,8 +81,10 @@ static int mix_mono_ramp_DD80(spu_context* ctx)
             G[j] = spu_fa(step16, G[j]);
         }
     }
+    if (ret_r3) ctx->gpr[3] = G[0];   /* the lifted loop's r3 (group 0 gains after the last ramp step), read by the callers (issue #66) */
     return 1;
 }
+static int mix_mono_ramp_DD80(spu_context* ctx) { return mix_mono_ramp(ctx, 0x16B20u, 1); }
 
 /* ---- K3: pitch resampler, 4-tap polyphase (CF80 prologue + D100/D2DC loop, 8 outputs per iteration) ----------------
  * r3 step (float, source samples per output), r4 phase0, r5 src (LS float block; the kernel works on src - 12: three
@@ -192,8 +198,8 @@ static int resample_CF80(spu_context* ctx)
 
 /* Gates (re/spu/native_gates.tsv): slot, flags, job, image, LS address, kernel, family, constant pool, default. */
 const kz3_native_entry kz3_native_snd[] = {
-    {26, SND_ENV_K7A, "Snd.Mixer", "job_0125e300", 0xDD80u, mix_mono_ramp_DD80, "snd_k7a", POOL_K7A, 1},
-    {27, SND_ENV_K7A, "Snd.Mixer", "job_011e1180", 0xDD80u, mix_mono_ramp_DD80, "snd_k7a", POOL_K7A, 0},
+    {26, SND_ENV_K7A, "Snd.Mixer", "job_0125e300", 0xDD80u, mix_mono_ramp_DD80, "snd_k7a_r3", POOL_K7A, 1},
+    {27, SND_ENV_K7A, "Snd.Mixer", "job_011e1180", 0xDD80u, mix_mono_ramp_DD80, "snd_k7a_r3", POOL_K7A, 0},
     {28, SND_ENV_K3, "Snd.Mixer", "job_0125e300", 0xCF80u, resample_CF80, "snd_k3", POOL_K3, 1},
     {29, SND_ENV_K3, "Snd.Mixer", "job_011e1180", 0xCF80u, resample_CF80, "snd_k3", POOL_K3, 0},
 };

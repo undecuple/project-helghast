@@ -31,13 +31,19 @@ static void model_k7a(spu_context* c)
 {
     uint8_t* ls = c->ls;
     const uint32_t src = c->gpr[3]._u32[0], dst = c->gpr[4]._u32[0], cnt = c->gpr[5]._u32[0], g0 = c->gpr[6]._u32[0], step = c->gpr[7]._u32[0];
-    if (src == 0 || dst == 0 || (F(spu_fcmeq(S(g0), S(0))) && F(spu_fcmeq(S(0), S(step))))) return;
+    if (src == 0 || dst == 0 || (F(spu_fcmeq(S(g0), S(0))) && F(spu_fcmeq(S(0), S(step))))) return;   /* the kernel declines these */
     const uint32_t step16 = fm(0x41800000, step);
     for (uint32_t i = 0; i < cnt; i++) {
         uint32_t G = fma_(step, ld32(ls, 0x16B20 + 4 * (i % 16)), g0);   /* the table is 16 consecutive floats */
         for (uint32_t b = 0; b < i / 16; b++) G = fa(step16, G);
         const uint32_t s = ld32(ls, src + 4 * i), d = ld32(ls, dst + 4 * i);
         st32(ls, dst + 4 * i, fma_(s, G, d));
+    }
+    /* r3 = the gain quad of group 0 after the last ramp step (issue #66): lane j = fma(step, tab_j, g0), then fa(step16) once per 64 bytes */
+    for (int j = 0; j < 4; j++) {
+        uint32_t G = fma_(step, ld32(ls, 0x16B20 + 4 * j), g0);
+        for (uint32_t b = 0; b < cnt / 16; b++) G = fa(step16, G);
+        c->gpr[3]._u32[j] = G;
     }
 }
 
@@ -127,6 +133,7 @@ int main(int argc, char** argv)
         for (int i = 0; i < 4; i++) st32(O.ls, 0x16740 + 4 * i, bits((float)i));
         for (int i = 0; i < 1024; i++) st32(O.ls, 0x15600 + 4 * i, bits(rf() * 0.5f + (i % 4 == 1 ? 0.5f : 0.0f)));
         const int mode = t % 13, silent = t % 6 == 0, raw = t % 17 == 3;
+        int refuse = 0;
         uint32_t o[5];
         if (k7) {
             const uint32_t cnt = 16 * (1 + rnd() % (t % 5 == 0 ? 2 : 40)), src = lo + (rnd() % 0x6000 & ~15u), dst = lo + 0x8000 + (rnd() % 0x6000 & ~15u);
@@ -142,6 +149,7 @@ int main(int argc, char** argv)
             if (mode == 8) { o[3] = 0; o[4] = t % 2 ? 0x80000000u : 0; if (t % 3 == 0) o[3] = 0x80000000u; }   /* early return (g0 = step = +-0) */
             if (mode == 9) o[0] = 0;
             if (mode == 10) o[1] = 0;
+            if (mode == 8 || mode == 9 || mode == 10) refuse = 1;   /* issue #66: the early-outs leave r3 other values than the kernel could give: declined, the lifted code runs */
             if (mode == 11) { o[3] = 0; }                    /* g0 = 0, step real */
         } else {
             const uint32_t n = 8 * (1 + rnd() % (t % 5 == 0 ? 2 : 48)), src = lo + 0x100 + (rnd() % 0x4000 & ~3u), dst = lo + 0x8000 + (rnd() % 0x4000 & ~15u);
@@ -151,7 +159,7 @@ int main(int argc, char** argv)
             if (raw) { o[0] = bits(step); o[1] = bits(phase0); }
         }
         /* refusals: the kernel must return 0 and touch nothing */
-        int refuse = 0;
+        /* (refuse is declared above, before the mode switches) */
         const uint32_t cn = o[k7 ? 2 : 4];
         if (k7) {
             if (mode == 0) { o[2] = 0; refuse = 1; }
