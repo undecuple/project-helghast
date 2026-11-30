@@ -11,6 +11,7 @@ What goes in (the allowlist, RULES below; nothing else is ever copied):
                   firstrun.py calls
                   (tools/jobmods.py, tools/elf_info.py, tools/spu/{lift_spu,gen_spu_register,kz3ver}.py)
   re/data/        the three SPU seed/map tables the SPU lift reads (recovered numbers)
+  re/spu/         native_gates.tsv, the native SPU gate table the SPU lift reads (issue #65)
   port/           port/kz3, port/spu, port/vfs, port/net (no tests)
   cmake/          cmake/*.cmake (the cross toolchain file firstrun.py falls back to)
   ps3recomp/      work/ps3recomp-patched (plan item 1: the patched toolkit, tools/ps3recomp-patched.sh) without
@@ -100,6 +101,8 @@ RULES = [
     ("re/data/spu_map_114.tsv", "re/data/spu_map_114.tsv", "file", {}),
     ("re/data/spu_seeds_114.tsv", "re/data/spu_seeds_114.tsv", "file", {}),
     ("re/data/spu_coverage_seeds.tsv", "re/data/spu_coverage_seeds.tsv", "file", {}),
+    # the native gate table lift_spu.py native_gates() reads from <root>/re/spu (issue #65: without it no gate is inserted)
+    ("re/spu/native_gates.tsv", "re/spu/native_gates.tsv", "file", {}),
     # the per-version PPU lift tables firstrun.py picks by EBOOT version (overrides_file, fixups_file; tools/lift.sh's order)
     ("re/data/overrides/ppu_overrides-114.txt", "re/data/overrides/ppu_overrides-114.txt", "file", {}),
     ("re/data/overrides/ppu_lift_fixups-114.txt", "re/data/overrides/ppu_lift_fixups-114.txt", "file", {}),
