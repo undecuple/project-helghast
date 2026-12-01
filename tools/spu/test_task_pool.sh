@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Patch 1154 host test + micro-benchmark: the task thread pool (KZ3_SPU_TASK_POOL=1, default off). Runs
+# Patch 1154 host test + micro-benchmark: the task thread pool (KZ3_SPU_TASK_POOL, default on; 0 = off). Runs
 # tools/spu/test_task_pool.c with the switch off and on over a fake Taskset2: the taskset bytes after a serialized run
 # must be equal, 16 concurrent jobs must all run at once with their own ids, the pool must reuse threads (off creates one
 # per job); prints the calls-per-second line for both. SKIP without the patched toolkit or without patch 1154 in it
@@ -17,8 +17,9 @@ rm -f "$O/t_task_pool"
     "$ROOT/tools/spu/test_task_pool.c" $B $extra -lm 2>&1 | grep -m8 "error\|undefined")
 [[ -x "$O/t_task_pool" ]] || { echo "FAIL: build"; exit 1; }
 rc=0
-for m in 0 1; do
-  env KZ3_SPU_TASK_POOL=$m timeout 120 "$O/t_task_pool" "$N" 2>/dev/null >"$O/task_pool_$m.out" || { echo "FAIL: run pool=$m"; grep -m5 "FAIL\|RESULT" "$O/task_pool_$m.out"; rc=1; }
+for m in 0 1 unset; do
+  if [[ $m == unset ]]; then set -- env -u KZ3_SPU_TASK_POOL; else set -- env KZ3_SPU_TASK_POOL=$m; fi
+  "$@" timeout 120 "$O/t_task_pool" "$N" 2>/dev/null >"$O/task_pool_$m.out" || { echo "FAIL: run pool=$m"; grep -m5 "FAIL\|RESULT" "$O/task_pool_$m.out"; rc=1; }
   grep "^RESULT\|^BENCH" "$O/task_pool_$m.out" | sed "s/^/pool=$m /"
 done
 a="$(grep -m1 'RESULT tshash' "$O/task_pool_0.out")"; b="$(grep -m1 'RESULT tshash' "$O/task_pool_1.out")"
@@ -30,4 +31,7 @@ r0="$(grep -m1 -o 'reused=[0-9]*' "$O/task_pool_0.out")"; r1="$(grep -m1 -o 'reu
 c1="$(grep -m1 -o 'created=[0-9]*' "$O/task_pool_1.out")"
 echo "pool counters: off ${r0:-reused=?}, on ${r1:-reused=?} ${c1:-created=?}"
 [[ "${r0#reused=}" == 0 && "${r1#reused=}" -gt 0 && "${c1#created=}" -lt 82 ]] || { echo "FAIL: the pool did not reuse threads"; rc=1; }
+# Default (switch unset) is on: the pool must reuse threads, and the taskset bytes match off.
+ru="$(grep -m1 -o 'reused=[0-9]*' "$O/task_pool_unset.out")"; u="$(grep -m1 'RESULT tshash' "$O/task_pool_unset.out")"
+[[ "${ru#reused=}" -gt 0 && "$u" == "$a" ]] && echo "default (unset) is on: ${ru}, taskset bytes equal" || { echo "FAIL: unset is not the pool (${ru:-reused=?})"; rc=1; }
 [[ $rc == 0 ]] && echo "ALL OK" || echo "FAILED"; exit $rc

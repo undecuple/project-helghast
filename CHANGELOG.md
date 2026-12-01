@@ -3,6 +3,11 @@
 All notable user-facing changes, newest first, in the style of [Keep a Changelog](https://keepachangelog.com/). The
 project is a pre-release (partly playable): see [RELEASE-CRITERIA.md](docs/RELEASE-CRITERIA.md).
 
+## [Unreleased]
+
+### Changed
+- SPU tasks run on a pool of reused host threads by default instead of a new thread per task. On a 6-core PC in Frozen Shores the in-level frame rate rose by about 5 % (10.9 to 11.5 fps) in three of three alternated pairs, and a 20-minute run stayed stable. `KZ3_SPU_TASK_POOL=0` turns it off (issue #69, reported by UncleAggro).
+
 ## [0.1.11] - 2026-11-23 (pre-release)
 
 ### Added

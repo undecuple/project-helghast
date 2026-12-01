@@ -157,7 +157,8 @@ static uint64_t fnv(const uint8_t* p, size_t n)
 int main(int argc, char** argv)
 {
     const int N = argc > 1 ? atoi(argv[1]) : 400;
-    const int pool = getenv("KZ3_SPU_TASK_POOL") && *getenv("KZ3_SPU_TASK_POOL") == '1';
+    const char* pe = getenv("KZ3_SPU_TASK_POOL");
+    const int pool = (pe && *pe) ? (*pe != '0') : 1; /* the runtime's rule: default on */
     uint8_t* e = vm_base + IMG;
     memset(e, 0, IMGSZ);
     memcpy(e,
