@@ -40,7 +40,7 @@
 ; site's palette and fonts; our own artwork); native controls, no skin add-on. Texts in the site's voice: short, direct.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.11"
+  #define AppVersion "0.1.12"
 #endif
 #ifndef Payload
   ; ASSUMPTION: where the payload assembly will put the tree
