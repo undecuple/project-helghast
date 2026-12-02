@@ -26,6 +26,10 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import firstrun as fr  # noqa: E402
 
+# These fixtures exercise Windows release paths; native Linux is covered by test_state_root.py.
+from unittest.mock import patch as _platform_patch
+_platform_patch("launch.on_linux", return_value=False).start()
+
 FAILS = []
 PY = sys.executable
 

@@ -35,8 +35,8 @@ def harness(source):
     targets = between(draw, "        int same = sm_on &&", "    LDW_ADD(RSX_PERF_W_D_OMRT_T")
     heaps = between(draw, "    ID3D12DescriptorHeap* heaps[]", "    LDW_T0(srvtbl_t0)")
     pipeline = between(draw, "    if (!sm_on || g_ld_sm.pso != pso)",
-                       "    g.list->lpVtbl->SetGraphicsRootConstantBufferView")
-    normal = "static void normal_draw(int sm_on) {\n" + generation + "\n{\n" + """
+                       "    {   /* patch 2281: a root argument")
+    normal = "static void normal_draw(int sm_on) {\nconst int split = 0; /* patch 2223: the legacy branch of the draw's emission tests */\n" + generation + "\n{\n" + """
     const u32 n_mrt = 1;
     const int have_dsv = 0;
     D3D12_CPU_DESCRIPTOR_HANDLE rtvs[4] = {{11}}, dsv = {0};
@@ -50,6 +50,8 @@ PREAMBLE = r"""
 #include <string.h>
 typedef uint32_t u32;
 typedef uintptr_t SIZE_T;
+#include "rsx_rec_memo.h"   /* patch 2281: the drawn blocks forget the recording memo where they change list state */
+static rsx_rcm g_ld_rcm;
 typedef struct { int id; } ID3D12PipelineState;
 typedef struct { int id; } ID3D12RootSignature;
 typedef struct { int id; } ID3D12DescriptorHeap;
@@ -147,7 +149,7 @@ def main():
         def run(text):
             cfile.write_text(harness(text))
             subprocess.run([*compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-                            str(cfile), "-o", str(exe)], check=True)
+                            "-I", str(sdk / "libs/video"), str(cfile), "-o", str(exe)], check=True)
             return subprocess.run([str(exe)], capture_output=True, text=True)
 
         result = run(source)

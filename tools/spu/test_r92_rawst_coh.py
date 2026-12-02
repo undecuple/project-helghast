@@ -71,6 +71,11 @@ extern "C" { uint8_t* vm_base = g_mem; }
 #define PPU_ST_NOTE(ea, n) ((void)0)
 #endif
 extern "C" int spu_coh_is_reserved(uint32_t addr) { return (addr & ~127u) == 0x1000u; }
+/* patch 2236 (-DKZ3_PPU_ACC_FAST=1 arm): the raw stores read the reservation bitmap inline (g_spu_coh_bits) and
+ * count reserved-line commits while ppu_cost_on is set */
+static unsigned char g_bits[0x4000 / 128 / 8] = {0, 0, 0, 0, 1};   /* line 0x1000 >> 7 = 32: byte 4, bit 0 */
+extern "C" { const unsigned char* g_spu_coh_bits = g_bits; int ppu_cost_on = 1;
+             unsigned long long ppu_acc_slow_ld, ppu_acc_slow_st, ppu_acc_coh_st; }
 static int g_coh_n; static uint32_t g_coh_lo, g_coh_hi;
 static uint8_t g_shadow[0x4000];   /* what the committed bytes should look like */
 extern "C" void ppu_st_coh(uint32_t ea, const void* src, uint32_t n) {
@@ -106,6 +111,11 @@ int main(void) {
 }
 """
 (od / "t.cpp").write_text(src)
-exe = od / "t"
-subprocess.run(["g++", "-std=gnu++17", "-O1", "-w", "-o", str(exe), str(od / "t.cpp")], check=True)
-sys.exit(subprocess.run([str(exe)]).returncode)
+# both arms of patch 2236's KZ3_PPU_ACC_FAST (default: spu_coh_is_reserved; =1: the inline bitmap test)
+rc = 0
+for arm, defs in (("default", []), ("KZ3_PPU_ACC_FAST=1", ["-DKZ3_PPU_ACC_FAST=1"])):
+    exe = od / ("t_fast" if defs else "t")
+    subprocess.run(["g++", "-std=gnu++17", "-O1", "-w", *defs, "-o", str(exe), str(od / "t.cpp")], check=True)
+    print(f"[test_r92_rawst_coh] arm {arm}:", flush=True)
+    rc |= subprocess.run([str(exe)]).returncode
+sys.exit(rc)

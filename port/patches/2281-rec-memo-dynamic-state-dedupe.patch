@@ -1,0 +1,303 @@
+KZ3 patch 2281 (RE-02): the recording memo, KZ3_REC_MEMO (default off). Skips the dynamic-state and root-argument calls the walker
+re-issued on every draw when their value is bit-identical to the one last recorded on the same command list.
+
+Adapted from Project Pyrrhus (Killzone 2) patch 6069 LD_REC_MEMO (same author, MIT), which built it on this port's patch 2045 state memo
+and the walker plan (step 2). Differences: the logic is a pure header (rsx_rec_memo.h: a table of value slots, no D3D12 types) so a host
+test can run it against a model list; mode 2 counts what mode 1 would skip while still recording every call; the forget rules below.
+
+Measured before the patch (rsx-1-2, 2,561 draws): viewport, scissor, stencil reference, blend factor and depth bounds equal the previous
+draw's on 96.2 % of draws; recording 3.4 us per draw, 12-14 D3D12 calls per draw. Expected: 1.2-2.1 ms walker per frame (an estimate; the
+same-run A/B decides). Nothing is claimed as measured here.
+
+Switch: KZ3_REC_MEMO unset/0 = off (the code path is the old one, one load per draw), 1 = skip, 2 = count only (every call recorded).
+KZ3_REC_MEMO_LOG=1 prints once a second "[rec-memo] t= draws N | vp rec/skip sc ... | forget gen rt heaps rootsig off". Live only while
+the state memo is (LD_NO_STATE_MEMO=1 turns both off) and never with LD_EMIT_SPLIT (the packet emit records state outside the memo).
+
+Memoized calls (the inline path of sink_end_impl only): RSSetViewports, RSSetScissorRects, the stencil reference (key: front, back, per-face
+call or front only), OMSetBlendFactor (asked at the call site with ld_blend_floats, the decode of ld_set_blend_factor, which stays byte for
+byte as test_blend_color2.sh cuts it out), OMSetDepthBounds, IASetVertexBuffers (slot 0), IASetPrimitiveTopology, and root arguments 0, 1,
+2, 3 (vertex textures) and 4: the CBV addresses and descriptor-table handles. Compared as the call's whole argument bytes (memcmp), so -0.0
+and NaN payloads are different values and are recorded.
+
+Exactness. A slot holds only what the walker recorded since the last forget; no default list state is assumed, so the first draw after
+a Reset records everything. Forget points:
+ - every list Reset (3 sites) and every helper that binds its own state: they bump g_ld_sm_gen (LD_SM_INVALIDATE, patches 2045/2154), and
+   the memo forgets everything when the generation it saw differs. This covers ld_downsample, ld_scaled_blit, the display-mode draw, the
+   depth snapshot, host AA, e31, gm and the occlusion-sum compute path.
+ - OMSetRenderTargets actually issued (the state memo's own "not same" branch): everything forgotten. D3D12 keeps viewport and scissor
+   across it, so this is conservative; it costs one memo miss per render-target change.
+ - SetDescriptorHeaps actually issued, and SetGraphicsRootSignature actually issued: the root arguments forgotten (D3D12 leaves root
+   arguments undefined after a root signature change; a heap change is treated the same, as KZ2 does for the signature).
+ - the memo is off (and forgets) whenever it is not allowed: state memo off, LD_EMIT_SPLIT on, or the switch 0; switching it back on starts empty.
+Not a forget, with the reason: SetPipelineState keeps viewport, scissor, references, blend factor, depth bounds, topology, vertex buffers and
+root arguments in D3D12; a PSO change inside the walker is therefore not an invalidation. A helper that changes the pipeline also changes
+other state and goes through the generation. ExecuteCommandLists, barriers, copies, clears, predication and compute dispatches do not touch
+the graphics dynamic state or graphics root arguments; the compute paths here also bump the generation.
+
+Counters: [rec-memo] per second, per slot "recorded/skipped" and forgets by reason (gen, rt, heaps, rootsig, off).
+
+Host tests: tools/smoke/test_rec_memo.sh (model list: reference vs mode 1 vs mode 2 over 200,000 draws with resets, helpers, render-target,
+heap, root-signature and pipeline events; device state must equal the wanted state after every draw; negative control: a helper without a
+generation bump fails; ASan/UBSan; wiring grep), and test_ld_blit_state_memo.py (adapted: its extracted blocks now contain the forget calls).
+Windows: MinGW -fsyntax-only of rsx_live_draw.c (nix develop .#win). Not run: the game, Proton, any GPU, the same-run A/B.
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -2722,6 +2722,42 @@
+     return (h & 0x8000u) ? -v : v;
+ }
+ 
++/* KZ3 patch 2281 (RE-02): the recording memo, see rsx_rec_memo.h (the rules for what it forgets and why). KZ3_REC_MEMO=1 skips a
++ * dynamic-state / root-argument call whose value is bit-identical to the one last recorded on this list, 2 only counts what 1
++ * would skip, unset/0 = off. Live only while the state memo is (LD_NO_STATE_MEMO=1 turns both off) and not with LD_EMIT_SPLIT.
++ * KZ3_REC_MEMO_LOG=1: per-second counters ([rec-memo]). Adapted from Killzone 2's LD_REC_MEMO (patch 6069). */
++#include "rsx_rec_memo.h"
++static rsx_rcm g_ld_rcm;
++static int g_ld_rcm_log;
++static int ld_rec_memo_mode(void)
++{
++    static int m = -1;
++    if (m < 0) {
++        const char* e = getenv("KZ3_REC_MEMO");
++        m = e ? atoi(e) : 0;
++        if (m < 0 || m > 2) m = 0;
++        const char* l = getenv("KZ3_REC_MEMO_LOG");
++        g_ld_rcm_log = l && l[0] == '1';
++        fprintf(stderr, "[rec-memo] %s (KZ3_REC_MEMO, KZ3_REC_MEMO_LOG=%d)\n", m == 1 ? "skip" : m == 2 ? "count only" : "off", g_ld_rcm_log);
++    }
++    return m;
++}
++static void ld_rec_memo_log(void)
++{
++    static ULONGLONG t0 = 0; static uint64_t p_rec[RSX_RCM_N], p_skip[RSX_RCM_N], p_draws, p_fg[RSX_RCM_FG_N];
++    const ULONGLONG now = GetTickCount64();
++    if (!t0) t0 = now;
++    if (now - t0 < 1000) return;
++    fprintf(stderr, "[rec-memo] t=%llus draws %llu |", (unsigned long long)(now / 1000), (unsigned long long)(g_ld_rcm.draws - p_draws));
++    for (int i = 0; i < RSX_RCM_N; i++)
++        fprintf(stderr, " %s %llu/%llu", rsx_rcm_names[i], (unsigned long long)(g_ld_rcm.rec[i] - p_rec[i]), (unsigned long long)(g_ld_rcm.skip[i] - p_skip[i]));
++    fprintf(stderr, " | forget gen %llu rt %llu heaps %llu rootsig %llu off %llu (rec/skip per second)\n",
++            (unsigned long long)(g_ld_rcm.forget[0] - p_fg[0]), (unsigned long long)(g_ld_rcm.forget[1] - p_fg[1]),
++            (unsigned long long)(g_ld_rcm.forget[2] - p_fg[2]), (unsigned long long)(g_ld_rcm.forget[3] - p_fg[3]),
++            (unsigned long long)(g_ld_rcm.forget[4] - p_fg[4]));
++    memcpy(p_rec, g_ld_rcm.rec, sizeof p_rec); memcpy(p_skip, g_ld_rcm.skip, sizeof p_skip);
++    memcpy(p_fg, g_ld_rcm.forget, sizeof p_fg); p_draws = g_ld_rcm.draws; t0 = now;
++}
+ /* Blend colour (CONSTANT_COLOR / CONSTANT_ALPHA factors). Live-draw never set it, so D3D12 used the
+  * command list default. Patch 2006: from SET_BLEND_COLOR (and BLEND_COLOR2 on FP16 surfaces). */
+ static void ld_set_blend_factor(int fp16)
+@@ -2761,6 +2797,10 @@
+     u32 back = front;
+     if ((rsx_dsp_reg(&g.rsx, M_TWO_SIDED_STENCIL) & 1u) && g.rsx.seen[M_BACK_STENCIL_FUNC_REF >> 2])
+         back = rsx_dsp_reg(&g.rsx, M_BACK_STENCIL_FUNC_REF) & 0xFFu;
++    {   /* patch 2281: the call is decided by (front, back, per-face call or front only); the fallback log below is once per run */
++        const u32 sk[3] = { front, back, (back != front && g_ld_caps.per_face_stencil && g_ld_caps.list8) ? 1u : 0u };
++        if (!rsx_rcm_need(&g_ld_rcm, RSX_RCM_STENCIL, sk, sizeof sk)) return;
++    }
+     if (back != front && g_ld_caps.per_face_stencil && g_ld_caps.list8) {
+         enum { LD_LIST7_SLOTS = sizeof(ID3D12GraphicsCommandList7Vtbl) / sizeof(void*) };
+         void** vtbl = *(void***)g_ld_caps.list8;
+@@ -18755,6 +18795,7 @@
+     if (bar_t0) { LDW_ADD(RSX_PERF_W_D_BAR_T, bar_t0); rsx_perf_add(RSX_PERF_W_D_BAR_N, n_surf_used); }
+     const int sm_on = ld_state_memo_on();   /* patch 2045: state memo valid for this list? */
+     if (sm_on && g_ld_sm.gen != g_ld_sm_gen) { memset(&g_ld_sm, 0, sizeof g_ld_sm); g_ld_sm.gen = g_ld_sm_gen; }
++    rsx_rcm_begin(&g_ld_rcm, ld_rec_memo_mode(), sm_on && !split, g_ld_sm_gen);   /* patch 2281 */
+     LDW_T0(omrt_t0);
+     D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_handle(LD_SWAP_BUFFERS + target);
+     D3D12_CPU_DESCRIPTOR_HANDLE dsv; int have_dsv = 0;
+@@ -18806,6 +18847,7 @@
+         if (!same) {
+             g.list->lpVtbl->OMSetRenderTargets(g.list, n_mrt, rtvs, FALSE,
+                                                have_dsv ? &dsv : NULL);
++            rsx_rcm_forget(&g_ld_rcm, RSX_RCM_FG_RT);   /* patch 2281 */
+             g_ld_sm.n_mrt = n_mrt; g_ld_sm.have_dsv = have_dsv; g_ld_sm.dsv = have_dsv ? dsv.ptr : 0;
+             for (u32 r = 0; r < n_mrt; r++) g_ld_sm.rtv[r] = rtvs[r].ptr;
+         } else if (rsx_perf_walk_on()) rsx_perf_add(RSX_PERF_W_D_SM_HIT_N, 1);
+@@ -18839,6 +18881,7 @@
+     ID3D12DescriptorHeap* heaps[] = {g.srv_heap, g.smp_heap};
+     if (!split && (!sm_on || g_ld_sm.h0 != heaps[0] || g_ld_sm.h1 != heaps[1])) {
+         g.list->lpVtbl->SetDescriptorHeaps(g.list, 2, heaps);
++        rsx_rcm_root_forget(&g_ld_rcm, RSX_RCM_FG_HEAPS);   /* patch 2281 */
+         g_ld_sm.h0 = heaps[0]; g_ld_sm.h1 = heaps[1];
+     }
+     LDW_T0(srvtbl_t0);   /* patch 2045 */
+@@ -18968,17 +19011,19 @@
+         pk->have_vtex = vtex_mask != 0; pk->vtex_table = vtex_table.ptr;
+     } else {
+     if (!sm_on || g_ld_sm.pso != pso) { g.list->lpVtbl->SetPipelineState(g.list, pso); g_ld_sm.pso = pso; }
+-    if (!sm_on || !g_ld_sm.rootsig) { g.list->lpVtbl->SetGraphicsRootSignature(g.list, g.rootsig_x); g_ld_sm.rootsig = 1; }
+-    g.list->lpVtbl->SetGraphicsRootConstantBufferView(
+-        g.list, 0, g.cb->lpVtbl->GetGPUVirtualAddress(g.cb) + cb_slot);
+-    if (ld_fp_constants_buffered())
+-        g.list->lpVtbl->SetGraphicsRootConstantBufferView(
+-            g.list, 4,
+-            g.ps_cb->lpVtbl->GetGPUVirtualAddress(g.ps_cb) +
+-                ps_cb_offset);
+-    g.list->lpVtbl->SetGraphicsRootDescriptorTable(g.list, 1, table);
+-    g.list->lpVtbl->SetGraphicsRootDescriptorTable(g.list, 2, stbl);
+-    if (vtex_mask)
++    if (!sm_on || !g_ld_sm.rootsig) { g.list->lpVtbl->SetGraphicsRootSignature(g.list, g.rootsig_x); g_ld_sm.rootsig = 1;
++                                      rsx_rcm_root_forget(&g_ld_rcm, RSX_RCM_FG_ROOTSIG); }   /* patch 2281 */
++    {   /* patch 2281: a root argument is recorded only when it differs from the one last recorded on this list */
++        const UINT64 cbv0 = g.cb->lpVtbl->GetGPUVirtualAddress(g.cb) + cb_slot;
++        if (rsx_rcm_need_u64(&g_ld_rcm, RSX_RCM_ROOT0, cbv0)) g.list->lpVtbl->SetGraphicsRootConstantBufferView(g.list, 0, cbv0);
++    }
++    if (ld_fp_constants_buffered()) {
++        const UINT64 cbv4 = g.ps_cb->lpVtbl->GetGPUVirtualAddress(g.ps_cb) + ps_cb_offset;
++        if (rsx_rcm_need_u64(&g_ld_rcm, RSX_RCM_ROOT4, cbv4)) g.list->lpVtbl->SetGraphicsRootConstantBufferView(g.list, 4, cbv4);
++    }
++    if (rsx_rcm_need_u64(&g_ld_rcm, RSX_RCM_ROOT1, table.ptr)) g.list->lpVtbl->SetGraphicsRootDescriptorTable(g.list, 1, table);
++    if (rsx_rcm_need_u64(&g_ld_rcm, RSX_RCM_ROOT2, stbl.ptr)) g.list->lpVtbl->SetGraphicsRootDescriptorTable(g.list, 2, stbl);
++    if (vtex_mask && rsx_rcm_need_u64(&g_ld_rcm, RSX_RCM_ROOT3, vtex_table.ptr))
+         g.list->lpVtbl->SetGraphicsRootDescriptorTable(
+             g.list, 3, vtex_table);
+     }
+@@ -19022,7 +19067,7 @@
+             sc.right = (LONG)rr[2] * ax; sc.bottom = (LONG)rr[3] * ay;
+         }
+     }
+-    if (!split) g.list->lpVtbl->RSSetViewports(g.list, 1, &dvp);
++    if (!split && rsx_rcm_need(&g_ld_rcm, RSX_RCM_VIEWPORT, &dvp, sizeof dvp)) g.list->lpVtbl->RSSetViewports(g.list, 1, &dvp);   /* patch 2281 */
+     {   /* patch 2118 diagnostics: KZ3_H169_SKIP256=1 empties the scissor of every draw sampling a 256x256 surface */
+         const int sk = g_ld_cfg.h169_skip256;   /* patch 2217 */
+         if (sk && g_h169_rt256) { sc.right = sc.left; sc.bottom = sc.top; }
+@@ -19050,12 +19095,16 @@
+             pk->db_lo = lo; pk->db_hi = hi;
+         }
+     } else {
+-    g.list->lpVtbl->RSSetScissorRects(g.list, 1, &sc);
++    if (rsx_rcm_need(&g_ld_rcm, RSX_RCM_SCISSOR, &sc, sizeof sc)) g.list->lpVtbl->RSSetScissorRects(g.list, 1, &sc);   /* patch 2281 */
+     /* Dynamic stencil reference (kept out of the PSO key on purpose); back reference for two-sided. */
+     ld_set_stencil_refs();
+     {
+         rsx_dsp_surface bsf;
+         rsx_dsp_get_surface(&g.rsx, &bsf);
++        if (g_ld_rcm.mode) {   /* patch 2281: the same decode as ld_set_blend_factor (ld_blend_floats), asked of the memo first */
++            float bf[4]; ld_blend_floats(bsf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16, bf);
++            if (rsx_rcm_need(&g_ld_rcm, RSX_RCM_BLEND, bf, sizeof bf)) ld_set_blend_factor(bsf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16);
++        } else
+         ld_set_blend_factor(bsf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16);
+     }
+     /* Depth bounds range (dynamic; the enable is in the PSO). Patch 2006. */
+@@ -19069,6 +19118,8 @@
+         if (lo > 1.0f) lo = 1.0f;
+         if (!(hi <= 1.0f)) hi = 1.0f;
+         if (hi < lo) hi = lo;
++        const float db[2] = { lo, hi };
++        if (rsx_rcm_need(&g_ld_rcm, RSX_RCM_DEPTHB, db, sizeof db))   /* patch 2281 */
+         g_ld_caps.list1->lpVtbl->OMSetDepthBounds(g_ld_caps.list1, lo, hi);
+     }
+     }
+@@ -19089,7 +19140,7 @@
+                      pk->vg_va1 = g_vg.lut->lpVtbl->GetGPUVirtualAddress(g_vg.lut); }
+         ldp_add(pk, LDP_OP_BIND_STATE);
+     } else {
+-    if (vertex_stride)
++    if (vertex_stride && rsx_rcm_need(&g_ld_rcm, RSX_RCM_VB, &vbv, sizeof vbv))   /* patch 2281 */
+         g.list->lpVtbl->IASetVertexBuffers(g.list, 0, 1, &vbv);
+     if (vn_bind)   /* patch 2235: the native prologue's table */
+         g.list->lpVtbl->SetGraphicsRootShaderResourceView(g.list, g_vn.root, g_vn.lut_va);
+@@ -19098,7 +19149,9 @@
+         g.list->lpVtbl->SetGraphicsRootShaderResourceView(g.list, g_vg.root + 1,
+                                                           g_vg.lut->lpVtbl->GetGPUVirtualAddress(g_vg.lut));
+     }
+-    g.list->lpVtbl->IASetPrimitiveTopology(g.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    { const u32 topo = (u32)D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;   /* patch 2281 */
++      if (rsx_rcm_need(&g_ld_rcm, RSX_RCM_TOPO, &topo, sizeof topo)) g.list->lpVtbl->IASetPrimitiveTopology(g.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); }
++    if (g_ld_rcm_log) ld_rec_memo_log();
+     }
+     LDW_T0(recent_t0);   /* patch 2045 */
+     {
+diff --git a/libs/video/rsx_rec_memo.h b/libs/video/rsx_rec_memo.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_rec_memo.h
+@@ -0,0 +1,87 @@
++/* KZ3 patch 2281 (RE-02): the recording memo. Pure logic, no D3D12 types (rsx_live_draw.c calls the list; tools/smoke/
++ * test_rec_memo.c runs this header against a model list).
++ *
++ * Adapted from Project Pyrrhus (Killzone 2) patch 6069 LD_REC_MEMO, same author, MIT, which in turn follows the Killzone 3
++ * walker plan (step 2). Differences: the memo is a generic table of value slots (so it can be tested without D3D12), it
++ * has a count-only mode (KZ3_REC_MEMO=2), and it forgets on more events (below).
++ *
++ * What it does: the walker re-issued RSSetViewports, RSSetScissorRects, the stencil reference, OMSetBlendFactor,
++ * OMSetDepthBounds, IASetVertexBuffers, IASetPrimitiveTopology and the root CBV / descriptor-table arguments on every draw,
++ * although they equal the previous draw's on 96 % of draws. A slot remembers the bytes of the value last RECORDED on this
++ * command list; the call is skipped only when the new value is bit-identical (memcmp of the call's whole argument). A float
++ * that differs in sign of zero or NaN payload is a different value and is recorded.
++ *
++ * What is remembered is only what the walker itself recorded since the last forget: it never assumes a default list state. A
++ * list begins with no slot known, so the first draw after a Reset records everything.
++ *
++ * Forget (rsx_rcm_forget: every slot unknown) at: any list Reset and any helper that binds its own state (both bump
++ * g_ld_sm_gen, which the caller passes to rsx_rcm_begin), a render-target change (OMSetRenderTargets actually issued: D3D12
++ * keeps viewport and scissor across it, so this is conservative), and the packet emit path (LD_EMIT_SPLIT), which records state
++ * outside the memo (the memo is also switched off while split is on). Forget the root arguments only (rsx_rcm_root_forget) when
++ * SetDescriptorHeaps or SetGraphicsRootSignature is actually issued (root arguments are undefined after either).
++ * NOT a forget: SetPipelineState (D3D12 keeps viewport, scissor, references, blend factor, depth bounds, topology, vertex
++ * buffers and root arguments across a pipeline change; a helper that changes the pipeline also changes other state and goes
++ * through the generation, above).
++ *
++ * KZ3_REC_MEMO: unset/0 = off (nothing changes, nothing counted), 1 = skip, 2 = count only (every call still recorded; the
++ * counters say how many a mode 1 run would have skipped). KZ3_REC_MEMO_LOG=1 prints per-second counters. */
++#ifndef RSX_REC_MEMO_H
++#define RSX_REC_MEMO_H
++#include <stdint.h>
++#include <string.h>
++
++enum { RSX_RCM_VIEWPORT, RSX_RCM_SCISSOR, RSX_RCM_STENCIL, RSX_RCM_BLEND, RSX_RCM_DEPTHB, RSX_RCM_VB, RSX_RCM_TOPO,
++       RSX_RCM_ROOT0, RSX_RCM_ROOT1, RSX_RCM_ROOT2, RSX_RCM_ROOT3, RSX_RCM_ROOT4, RSX_RCM_N };
++#define RSX_RCM_MAX 32u
++static const char* const rsx_rcm_names[RSX_RCM_N] = { "vp", "sc", "st", "bf", "db", "vb", "topo", "r0", "r1", "r2", "r3", "r4" };
++enum { RSX_RCM_FG_GEN, RSX_RCM_FG_RT, RSX_RCM_FG_HEAPS, RSX_RCM_FG_ROOTSIG, RSX_RCM_FG_OFF, RSX_RCM_FG_N };
++
++typedef struct {
++    uint32_t gen;                 /* the g_ld_sm_gen the slots belong to */
++    int mode;                     /* 0 off, 1 skip, 2 count only */
++    int live;                     /* mode == 1 and the caller allows it: skipping is allowed */
++    uint8_t ok[RSX_RCM_N];
++    uint8_t v[RSX_RCM_N][RSX_RCM_MAX];
++    uint8_t n[RSX_RCM_N];
++    uint64_t rec[RSX_RCM_N];       /* calls recorded (value differed or unknown) */
++    uint64_t skip[RSX_RCM_N];      /* calls skipped (mode 1) or that would have been skipped (mode 2) */
++    uint64_t forget[RSX_RCM_FG_N]; /* forgets by reason */
++    uint64_t draws;
++} rsx_rcm;
++
++static inline void rsx_rcm_forget(rsx_rcm* m, int why)
++{
++    memset(m->ok, 0, sizeof m->ok);
++    if (why >= 0 && why < RSX_RCM_FG_N) m->forget[why]++;
++}
++/* Once per draw, before the first slot is asked. mode: 0/1/2; allowed = 0 when the caller records through another path
++ * (state memo off, packet emit on); gen = the list/state generation. */
++static inline void rsx_rcm_begin(rsx_rcm* m, int mode, int allowed, uint32_t gen)
++{
++    if (!mode || !allowed) { if (m->mode) rsx_rcm_forget(m, RSX_RCM_FG_OFF); m->mode = 0; m->live = 0; m->gen = gen; return; }
++    if (m->mode != mode) { rsx_rcm_forget(m, RSX_RCM_FG_OFF); m->mode = mode; }
++    m->live = mode == 1;
++    if (m->gen != gen) { rsx_rcm_forget(m, RSX_RCM_FG_GEN); m->gen = gen; }
++    m->draws++;
++}
++/* 1 = record the call (the caller issues it); 0 = skip it. v/n = the call's whole argument as bytes. The value becomes the
++ * remembered one whenever the call is recorded. */
++static inline int rsx_rcm_need(rsx_rcm* m, int slot, const void* v, uint32_t n)
++{
++    if (!m->mode) return 1;
++    if (m->ok[slot] && m->n[slot] == n && !memcmp(m->v[slot], v, n)) {
++        m->skip[slot]++;
++        return m->live ? 0 : 1;
++    }
++    m->rec[slot]++;
++    if (n <= RSX_RCM_MAX) { memcpy(m->v[slot], v, n); m->n[slot] = (uint8_t)n; m->ok[slot] = 1; } else m->ok[slot] = 0;
++    return 1;
++}
++static inline int rsx_rcm_need_u64(rsx_rcm* m, int slot, uint64_t v) { return rsx_rcm_need(m, slot, &v, sizeof v); }
++/* SetDescriptorHeaps or SetGraphicsRootSignature was really issued: the root arguments are undefined. */
++static inline void rsx_rcm_root_forget(rsx_rcm* m, int why)
++{
++    for (int i = RSX_RCM_ROOT0; i <= RSX_RCM_ROOT4; i++) m->ok[i] = 0;
++    if (why >= 0 && why < RSX_RCM_FG_N) m->forget[why]++;
++}
++#endif

@@ -1,0 +1,124 @@
+KZ3 patch 1167 (spu round, 2026-11-26): the SPU diagnostic gates are strong variables defined once. They were weak
+definitions in spu_context.h (g_spu_ls_probe, g_spu_smc_watch, g_wws_code_probe, g_wws_read_probe, g_spu_ls_rdiag,
+g_spu_ls_wdiag, g_spu_wws_probe in .data$kz3rm via SPU_READ_MOSTLY, g_spu_irqwait_diag in .data), so every including
+TU emitted its own copy. MinGW GNU ld 2.46 resolves a weak symbol that is not first in its section to twice its
+offset: code read the wrong word of the first TU's copy group (the gates' readers and writers all shared the wrong
+address, so it was benign while no gate changed, but one more gate would have moved the native-run gate; Killzone 2
+lost 30 fps to the same linker bug). Now: spu_context.h only declares them extern on every build (SPU_GATE is gone);
+spu_channels.c defines the seven group gates with SPU_READ_MOSTLY, same initial values, right after patch 1102's
+fences; spu_drain.c defines g_spu_irqwait_diag next to spu_irqwait_diag; tests/spu_gate_stubs.c (excluded from the
+library by the /tests/ filter) defines all eight for host tests that include the header without linking those files
+(-DSPU_GATE_STUBS_NO_IRQWAIT when spu_drain.c is linked). Effect: the SPU_LS_LOWREAD, SPU_SMC_WATCH, SPU_WWS_PROBE and
+SPU_IRQWAIT_DIAG switches now set the word the code reads; with the default environment the values do not change.
+A read from a TU built without -mcmodel=small goes through a .refptr slot (the kz3_spu target builds with it; other
+runtime TUs read the gates only on diagnostic paths). Host tests: tools/spu/test_spu_gate_link.sh (link level, with a
+double-offset negative control) and tools/spu/check_gate_refs.py (post-build check on the exe).
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2465,6 +2465,17 @@
+ __attribute__((section(".data$kz3rl"), aligned(64), used)) volatile uint8_t g_spu_rm_fence_lo[64] = {1};
+ __attribute__((section(".data$kz3rn"), aligned(64), used)) volatile uint8_t g_spu_rm_fence_hi[64] = {1};
+ #endif
++/* KZ3 patch 1167: the SPU diagnostic gates of spu_context.h, each defined once and strong, in the read-mostly group
++ * (SPU_READ_MOSTLY = .data$kz3rm on PE GCC builds). They were weak header definitions, one per including TU; MinGW GNU
++ * ld 2.46 gives a weak symbol that is not first in its section twice its offset, so code read the wrong word.
++ * A target that does not link this file adds tests/spu_gate_stubs.c instead (same names and initial values). */
++int g_spu_ls_probe   SPU_READ_MOSTLY = -1;   /* spu_ls_read_probe (SPU_LS_LOWREAD)      */
++int g_spu_smc_watch  SPU_READ_MOSTLY = -1;   /* spu_ls_write_probe_smc (SPU_SMC_WATCH)  */
++int g_wws_code_probe SPU_READ_MOSTLY = 0;    /* WWS code-buffer resolution, capped      */
++int g_wws_read_probe SPU_READ_MOSTLY = 0;
++int g_spu_ls_rdiag   SPU_READ_MOSTLY = -1;   /* any read diagnostic armed               */
++int g_spu_ls_wdiag   SPU_READ_MOSTLY = -1;   /* any write diagnostic armed              */
++int g_spu_wws_probe  SPU_READ_MOSTLY = -1;   /* SPU_WWS_PROBE: the WWS buffer/code logs */
+ void spu_register_stack_reset_entry(uint32_t entry, int image_id)
+ {
+     /* Registrations have one writer; publish a complete new slot before a
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -677,15 +677,11 @@
+  * 4 loads and 3 branches per lqd in a retail title's hottest job; one is a
+  * load and a branch. */
+ 
+-/* The diagnostic gates the inline helpers below read. Defined here rather than
+- * in spu_channels.c, as one merged definition per program (selectany / weak),
+- * so every target that includes this header links whether or not it builds
+- * spu_channels.c -- the SPU unit tests and sync_stress do not. */
+-#if defined(_MSC_VER)
+-#  define SPU_GATE __declspec(selectany)
+-#else
+-#  define SPU_GATE __attribute__((weak))
+-#endif
++/* The diagnostic gates the inline helpers below read. KZ3 patch 1167: declared here, defined once as strong
++ * variables (spu_channels.c; g_spu_irqwait_diag in spu_drain.c). They used to be weak definitions in this header, one
++ * copy per including TU; MinGW GNU ld 2.46 resolves a weak symbol that is not first in its section to twice its
++ * offset, so every reader of a gate hit the wrong word of the first TU's group. A target that includes this header
++ * but does not link spu_channels.c / spu_drain.c adds spu_gate_stubs.c (runtime/spu), never both. */
+ /* KZ3 patch 1102 (SPU pass 74): read-mostly gates in cache lines of their own (PE builds).
+  * Every direct hop, computed-hop guess and lifted function entry reads ~20 runtime flags (spu_hop_ok,
+  * spu_ib_guess_ok, spu_ls_dbg_armed, the drain and fa/fs/fm fast-path switches). They are written once at start or
+@@ -701,14 +697,14 @@
+ #else
+ #  define SPU_READ_MOSTLY
+ #endif
+-SPU_GATE SPU_READ_MOSTLY int g_spu_ls_probe   = -1;  /* spu_ls_read_probe (SPU_LS_LOWREAD)      */
+-SPU_GATE SPU_READ_MOSTLY int g_spu_smc_watch  = -1;  /* spu_ls_write_probe_smc (SPU_SMC_WATCH)  */
+-SPU_GATE SPU_READ_MOSTLY int g_wws_code_probe = 0;   /* WWS code-buffer resolution, capped      */
+-SPU_GATE SPU_READ_MOSTLY int g_wws_read_probe = 0;
++extern int g_spu_ls_probe;  /* spu_ls_read_probe (SPU_LS_LOWREAD)      */
++extern int g_spu_smc_watch;  /* spu_ls_write_probe_smc (SPU_SMC_WATCH)  */
++extern int g_wws_code_probe;   /* WWS code-buffer resolution, capped      */
++extern int g_wws_read_probe;
+ #define SPU_LS_DIAG_GATES 1   /* KZ3 patch 1118 (PR #445): host tests key on it */
+-SPU_GATE SPU_READ_MOSTLY int g_spu_ls_rdiag   = -1;  /* any read diagnostic armed (see above)   */
+-SPU_GATE SPU_READ_MOSTLY int g_spu_ls_wdiag   = -1;  /* any write diagnostic armed              */
+-SPU_GATE SPU_READ_MOSTLY int g_spu_wws_probe  = -1;  /* SPU_WWS_PROBE: the WWS buffer/code logs */
++extern int g_spu_ls_rdiag;  /* any read diagnostic armed (see above)   */
++extern int g_spu_ls_wdiag;  /* any write diagnostic armed              */
++extern int g_spu_wws_probe;  /* SPU_WWS_PROBE: the WWS buffer/code logs */
+ static inline int spu_ls_wws_probe_on(void)
+ {
+     if (g_spu_wws_probe < 0) g_spu_wws_probe = getenv("SPU_WWS_PROBE") ? 1 : 0;
+@@ -1200,7 +1196,7 @@
+  * job manager waiting on an event) reports what it is waiting on every 2^22
+  * such dispatches. g_spu_irqwait_diag is -1 until the first call reads the
+  * variable, then 0/1, so with it off the dispatch loop pays one load. */
+-SPU_GATE int g_spu_irqwait_diag = -1;
++extern int g_spu_irqwait_diag;
+ void spu_irqwait_diag(spu_context* ctx);
+ 
+ /* Drain a translated call up to its explicit architectural return PC. */
+diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -554,6 +554,8 @@
+  * enough to see which event the guest is waiting for and that it never
+  * arrives. SPU_IRQWAIT_LS=<hex LS address> adds the 16 bytes there (the
+  * waiter's own state, once its layout is known). */
++/* KZ3 patch 1167: defined once and strong here (was a weak header definition; see spu_channels.c, the gates). */
++int g_spu_irqwait_diag = -1;
+ void spu_irqwait_diag(spu_context* ctx)
+ {
+     if (g_spu_irqwait_diag < 0) {
+diff --git a/runtime/spu/tests/spu_gate_stubs.c b/runtime/spu/tests/spu_gate_stubs.c
+new file mode 100644
+--- /dev/null
++++ b/runtime/spu/tests/spu_gate_stubs.c
+@@ -0,0 +1,16 @@
++/* KZ3 patch 1167: stand-in definitions of the SPU diagnostic gates for a target that includes spu_context.h but does
++ * not link spu_channels.c / spu_drain.c (host tests; the library and the game link the real ones, never both). The
++ * names and initial values match spu_channels.c and spu_drain.c; keep them in step. Strong, once per program.
++ * -DSPU_GATE_STUBS_NO_IRQWAIT when spu_drain.c is linked (it defines g_spu_irqwait_diag). */
++#include "spu_context.h"
++
++int g_spu_ls_probe   SPU_READ_MOSTLY = -1;
++int g_spu_smc_watch  SPU_READ_MOSTLY = -1;
++int g_wws_code_probe SPU_READ_MOSTLY = 0;
++int g_wws_read_probe SPU_READ_MOSTLY = 0;
++int g_spu_ls_rdiag   SPU_READ_MOSTLY = -1;
++int g_spu_ls_wdiag   SPU_READ_MOSTLY = -1;
++int g_spu_wws_probe  SPU_READ_MOSTLY = -1;
++#ifndef SPU_GATE_STUBS_NO_IRQWAIT   /* the target links spu_drain.c, which defines it */
++int g_spu_irqwait_diag = -1;
++#endif

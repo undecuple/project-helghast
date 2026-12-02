@@ -9,7 +9,7 @@ Run by public/.github/workflows/release-check.yml on `release: published`; stdli
 --release is the release JSON (GitHub REST: tag_name, name, draft, prerelease, body, assets[].name). Checks:
   1 tag = "v" + names.VERSION (names.py at the checked-out tag)
   2 published (not a draft), pre-release exactly while the version is 0.x, title = tag, body names the version
-  3 assets are exactly: setup.exe + .sha256, <ver>-portable.zip + .sha256, SHA256SUMS
+  3 assets are exactly: setup.exe + .sha256, <ver>-Windows-x64.zip + .sha256, SHA256SUMS
   4 (with --assets) every .sha256 matches its file and agrees with SHA256SUMS, and SHA256SUMS matches the files
   5 (with --root) README.md and site/index.html contain releases/tag/<tag>
 Prints one line per problem; exit 0 only when there are none.

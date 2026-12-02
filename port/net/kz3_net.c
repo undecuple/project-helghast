@@ -2,6 +2,7 @@
  * KZ3 port: online setup (see kz3_net.h). Pass 3 of the net work; plan: the RE notes section 5.
  */
 #include "kz3_net.h"
+#include "../kz3/kz3_config_dir.h"   /* KZ3_CONFIG_DIR: online.ini lives there when set */
 #include "kz3_online_cfg.h"
 #include "np_kz3.h"
 #include "net_policy.h"   /* ps3recomp libs/network, patch 4001 */
@@ -457,6 +458,12 @@ static FILE* open_config(char* shown, size_t shown_cap)
     wchar_t exe[1024], path[1100];
     const char* env = getenv("KZ3_NET_CONFIG");
     if (env && *env) { snprintf(shown, shown_cap, "%s", env); set_cfg_dir_from(env); return fopen(env, "rb"); }
+    {   /* KZ3_CONFIG_DIR (kz3_config_dir.h): the player's settings folder, when the launcher names one */
+        char cp[1100];
+        if (kz3_config_dir() && kz3_config_path(NULL, "online.ini", cp, sizeof cp)) {
+            snprintf(shown, shown_cap, "%s", cp); set_cfg_dir_from(cp); return fopen(cp, "rb");
+        }
+    }
     DWORD n = GetModuleFileNameW(NULL, exe, 1024);
     if (n > 0 && n < 1024) {
         for (int up = 0; up < 2; up++) {
@@ -490,7 +497,9 @@ static FILE* open_config(char* shown, size_t shown_cap)
 static FILE* open_config(char* shown, size_t shown_cap)
 {
     const char* env = getenv("KZ3_NET_CONFIG");
+    char cp[1100];
     const char* p = (env && *env) ? env : "online.ini";
+    if (!(env && *env) && kz3_config_dir() && kz3_config_path(NULL, "online.ini", cp, sizeof cp)) p = cp;   /* KZ3_CONFIG_DIR */
     snprintf(shown, shown_cap, "%s", p);
     set_cfg_dir_from(p);
     return fopen(p, "rb");

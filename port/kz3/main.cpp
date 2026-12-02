@@ -52,6 +52,7 @@
 #else
 #include <sys/stat.h>
 #endif
+#include "kz3_config_dir.h"   /* KZ3_CONFIG_DIR: the settings folder, fixed at startup */
 #include "kz3_ini.h"   /* kz3.ini next to the exe: no launch options needed (release pass 26) */
 #include "../net/kz3_discord.h" /* Discord Rich Presence, opt-in (network pass 33) */
 #include "../net/kz3_host_composed.h" /* every .gum key the port rewrites or generates (network pass 40) */
@@ -706,6 +707,15 @@ static int kz3_game_type(void);          /* 0 campaign, 1-3 multiplayer, -1 unkn
 #endif
 #ifdef _WIN32
 extern "C" int  pad_kb_sibling_path(const wchar_t* name, wchar_t* out, size_t n);   /* cellPad.c (patch 2095) */
+/* display.ini: KZ3_CONFIG_DIR when set (kz3_config_dir.h), else beside keybinds.ini exactly as before. */
+static int kz3_display_ini_path(wchar_t* out, size_t n, int for_write)
+{
+    if (!kz3_config_dir()) return pad_kb_sibling_path(L"display.ini", out, n);
+    char a[1100];
+    if (for_write) kz3_config_ensure_dir();
+    if (!kz3_config_path(NULL, "display.ini", a, sizeof a)) return 0;
+    return MultiByteToWideChar(CP_ACP, 0, a, -1, out, (int)n) > 0;
+}
 extern "C" void rsx_display_configure(int saved_mode, int saved_scaling, int saved_filter,
                                       int saved_vsync, void (*save)(int mode, int scaling, int filter, int vsync));   /* rsx_null_backend.c */
 extern "C" int  rsx_display_set_mode(int mode);
@@ -816,7 +826,7 @@ static void kz3_display_save(int mode, int scaling, int filter, int vsync)
     }
     char fb[16];
     bool ok = false;
-    if (pad_kb_sibling_path(L"display.ini", p, 1100)) {
+    if (kz3_display_ini_path(p, 1100, 1)) {
         FILE* f = _wfopen(p, L"wb");
         ok = f && fwrite(t, 1, (size_t)n, f) == (size_t)n;
         if (f) fclose(f);
@@ -839,7 +849,7 @@ static void kz3_display_load(void)
     wchar_t p[1100];
     char t[2048];
     int mode = -1, scaling = -1, filter = -1, vsync = -1, qini = -1;
-    if (pad_kb_sibling_path(L"display.ini", p, 1100)) {
+    if (kz3_display_ini_path(p, 1100, 0)) {
         FILE* f = _wfopen(p, L"rb");
         if (f) {
             const size_t n = fread(t, 1, sizeof t - 1, f);
@@ -944,6 +954,16 @@ extern "C" int kz3_motion_blur_on(void)
     return !s_mb_diag && !s_mb_seq.n ? 1 : kz3_seq_now(&s_mb_seq, (int)s_mb_eff) != 0;   /* patch 2121: diagnostics only */
 #else
     return 1;
+#endif
+}
+/* KZ3_SIXTY_STEP (port/spu/kz3_sixty.c): the frame-rate limit in force (30 / 60 / 120), asked every frame by the
+ * GameWorld::Update hooks in port/spu/kz3_ppu_overrides.cpp, which act only above 30. Off Windows: 30. */
+extern "C" int kz3_fps_limit_eff(void)
+{
+#ifdef _WIN32
+    return (int)s_fps_eff;
+#else
+    return 30;
 #endif
 }
 
@@ -1199,6 +1219,149 @@ static void kz3_pump_note(int fired)
 }
 
 extern "C" int cellGcm_park_idle_wait(unsigned ms);   /* patch 2129 */
+
+/* Patch 2234: KZ3_FRAME_CLOCK (read once in cellGcmSys.c, cellGcm_frame_clock_mode; default 0 = the loop in
+ * frame_clock below, unchanged). 1 = the vblank tick moves to its own thread on an absolute QPC schedule
+ * (kz3_fclock.h: 2 x the frame rate limit, 60/120/240 per second, today's backlog rules), and the frame thread,
+ * which is the walker, drains, presents and pumps, then waits on the walker's wake event (rsx_walker_wake.h: park
+ * and put coherency watches, kick sites, the vclock tick, the next publication slot of a queued fence). The flip
+ * completion (cellGcmTickFlip) stays on the frame thread, right before it presents, as in the old loop: on the vclock
+ * thread it could mark a flip done while the walker was still inside the pass that reached it. A failed renderer
+ * keeps the old loop. 2 = probe: this loop unchanged, the park watch records change -> seen (it adds the locked store
+ * path on the park lines), and the frame thread prints the [fclock] line.
+ * What it is NOT: a frame-rate change by itself. In the shipped configuration nothing paces frames on the vblank or
+ * flip tick (NV406E ACQUIRE does not block without GCM_SEMA_ACQUIRE, no flip handler, no flip-status poll; see the
+ * patch header), so the vclock half is pacing cleanliness; the measurable part is the park wake. */
+extern "C" int  cellGcm_frame_clock_mode(void);
+extern "C" int  cellGcm_walker_wait(unsigned ref_pace_ms);
+extern "C" void cellGcm_walker_kick(int src);
+extern "C" int  cellGcm_fclock_report(char* buf, size_t n, double win_s);
+#include "kz3_fclock.h"
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+enum { KZ3_WW_VBLANK = 4 };   /* RSX_WW_VBLANK (rsx_walker_wake.h; that header is C11-only) */
+
+static int kz3_fclock_catchup(void)
+{
+    static int s_catchup = -1;
+    if (s_catchup < 0) { const char* e = getenv("KZ3_VBLANK_CATCHUP"); s_catchup = !(e && *e == '0'); }
+    return s_catchup;
+}
+static volatile LONG s_fc_flip_beats;   /* vblank ticks since the frame thread last ran cellGcmTickFlip */
+static void kz3_vclock_tick(void* arg, int64_t now, int64_t deadline)
+{
+    (void)arg;
+    if (kz3_attrib_on()) kz3_vbd_late((long long)now, (long long)deadline);
+    cellGcmTickVBlank();
+    InterlockedIncrement(&s_fc_flip_beats);   /* cellGcmTickFlip runs on the frame thread (frame_clock_evented) */
+    cellGcm_walker_kick(KZ3_WW_VBLANK);
+}
+static int64_t kz3_vclock_now(void*) { LARGE_INTEGER q; QueryPerformanceCounter(&q); return (int64_t)q.QuadPart; }
+static DWORD WINAPI kz3_vclock_main(LPVOID)
+{
+    kz3_log_set_thread_label("vclock");
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+#endif
+    LARGE_INTEGER qf, q;
+    QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q);
+    /* ASSUMPTION: Wine/Proton honours CREATE_WAITABLE_TIMER_HIGH_RESOLUTION; the [fclock] line's timer= says which path ran. */
+#ifdef _WIN32
+    HANDLE tmr = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#else
+    HANDLE tmr = NULL;   /* the toolkit's shim has no high-resolution timer: Sleep against the same deadlines */
+#endif
+    const char* tname = tmr ? "hires" : "sleep";   /* sleep: Sleep against the same absolute deadlines (timeBeginPeriod(1) in main) */
+    kz3fc fc;
+    kz3fc_init(&fc, qf.QuadPart, q.QuadPart, (int)s_fps_eff, kz3_fclock_catchup());
+    LONGLONG win0 = q.QuadPart;
+    fprintf(stderr, "[fclock] vclock thread: %d vblanks/s (limit %d), timer %s, catch-up %s\n", 2 * fc.limit, fc.limit, tname,
+            fc.catchup ? "up to 240 then resync" : "backlog over 250 ms dropped (KZ3_VBLANK_CATCHUP=0)");
+    for (;;) {
+        unsigned fired = 0;
+        const int64_t until = kz3fc_round(&fc, (int)s_fps_eff, kz3_vclock_now, NULL, kz3_vclock_tick, NULL, &fired);
+        if (fired && kz3_attrib_on()) kz3_vbd_pass((int)fired);
+        QueryPerformanceCounter(&q);
+        if (q.QuadPart - win0 >= 10 * qf.QuadPart) {
+            const double win = (double)(q.QuadPart - win0) / (double)qf.QuadPart;
+            char wbuf[768];
+            cellGcm_fclock_report(wbuf, sizeof wbuf, win);
+            fprintf(stderr, "[fclock] mode=1 timer=%s vblanks/s=%.2f late_us p50/p99/max=%llu/%llu/%llu fired_catchup=%llu dropped=%llu resync=%llu | %s\n",
+                    tname, (double)fc.fired / win, (unsigned long long)kz3fc_late_pct(&fc, 0.50), (unsigned long long)kz3fc_late_pct(&fc, 0.99),
+                    (unsigned long long)fc.late_max_us, (unsigned long long)fc.fired_catchup, (unsigned long long)fc.dropped,
+                    (unsigned long long)fc.resyncs, wbuf);
+            kz3fc_window_reset(&fc);
+            win0 = q.QuadPart;
+        }
+        QueryPerformanceCounter(&q);
+        const LONGLONG rem = until - q.QuadPart;
+        if (rem <= 0) continue;
+#ifdef _WIN32
+        if (tmr) {
+            LARGE_INTEGER due;
+            due.QuadPart = -(LONGLONG)((rem * 10000000LL) / qf.QuadPart);   /* relative, 100 ns units, to the absolute deadline */
+            if (due.QuadPart == 0) due.QuadPart = -1;
+            if (SetWaitableTimer(tmr, &due, 0, NULL, NULL, FALSE)) { WaitForSingleObject(tmr, INFINITE); continue; }
+            CloseHandle(tmr); tmr = NULL; tname = "sleep";
+        }
+#endif
+        Sleep((DWORD)((rem * 1000 + qf.QuadPart - 1) / qf.QuadPart));
+    }
+    return 0;
+}
+/* KZ3_FRAME_CLOCK=2: the probe's [fclock] line from the old loop's thread, every 10 s. */
+static void kz3_fclock_probe_report(void)
+{
+    static LONGLONG s_win0;
+    LARGE_INTEGER q, qf; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&qf);
+    if (!s_win0) { s_win0 = q.QuadPart; return; }
+    if (q.QuadPart - s_win0 < 10 * qf.QuadPart) return;
+    const double win = (double)(q.QuadPart - s_win0) / (double)qf.QuadPart;
+    char wbuf[768];
+    cellGcm_fclock_report(wbuf, sizeof wbuf, win);
+    fprintf(stderr, "[fclock] mode=2 | %s\n", wbuf);
+    s_win0 = q.QuadPart;
+}
+/* KZ3_FRAME_CLOCK=1: the frame thread. Each round presents a pending flip before draining (as the old tick did),
+ * drains, pumps and presents on a flip change (as the old outer loop did), then waits for the walker's next wake;
+ * the wait returns at once when there is work (a pass that ended on a flip or on its word budget re-drains at once). */
+static DWORD frame_clock_evented(void)   /* only with a working renderer (frame_clock keeps the old loop otherwise) */
+{
+    unsigned last_flip = 0;
+    CreateThread(NULL, 256u * 1024, kz3_vclock_main, NULL, 0, NULL);
+    for (;;) {
+        /* The old tick's order: complete a flip the drain reached (one TickFlip covers every beat since the last
+         * round: no drain ran in between), then present a pending one before draining further. */
+        if (InterlockedExchange(&s_fc_flip_beats, 0)) cellGcmTickFlip();
+        if (cellGcm_take_flip_pending()) {
+            present_guest_frame();
+            last_flip = cellGcm_flip_request_count();
+        }
+        kz3_rsx_drain_timed();
+        if (kz3_rsx_pump_timed() != 0) {
+            kz3_exit_on_window_close();   /* does not return */
+            return 0;
+        }
+        kz3_pump_note(0);
+        kz3_close_ask_poll();
+        unsigned fc = cellGcm_flip_request_count();
+        if (fc != last_flip) {
+            cellGcm_take_flip_pending();
+            present_guest_frame();
+            last_flip = fc;
+        } else if (fc == 0) {
+            const LONGLONG t_sec = kz3_sec_begin();
+            kz3_rsx_present();
+            kz3_sec_end(KZ3_SEC_PRESENT, t_sec);
+        }
+        const LONGLONG t_idle = kz3_sec_begin();
+        cellGcm_walker_wait(kz3_vblank_tick_ms() < 16 ? 1u : 4u);   /* the old loop's idle sleep paces queued fences */
+        kz3_sec_end(KZ3_SEC_IDLE, t_idle);
+    }
+    return 0;
+}
+
 static DWORD WINAPI frame_clock(LPVOID)
 {
     kz3_log_set_thread_label("frame");
@@ -1208,6 +1371,9 @@ static DWORD WINAPI frame_clock(LPVOID)
     int rsx_ok = (kz3_rsx_init(WINDOW_WIDTH, WINDOW_HEIGHT, title) == 0);
     fprintf(stderr, "[rsx] %s backend init %s\n", RSX_BACKEND_NAME,
             rsx_ok ? "OK -- window open" : "FAILED");
+    const int fclock = cellGcm_frame_clock_mode();   /* patch 2234 */
+    if (fclock == 1 && rsx_ok) return frame_clock_evented();
+    if (fclock == 1) fprintf(stderr, "[fclock] renderer init failed: the old frame loop runs (no vclock thread)\n");
 
     unsigned  last_flip = 0;
     ULONGLONG next_tick = GetTickCount64();
@@ -1307,6 +1473,7 @@ static DWORD WINAPI frame_clock(LPVOID)
                 continue;
             }
             kz3_pump_note(fired);
+            if (fclock == 2) kz3_fclock_probe_report();   /* patch 2234 probe */
             kz3_close_ask_poll();   /* patch 2126: an ask the game did not answer closes */
             /* Present on a guest flip. A present on a fixed clock can catch the
              * drain mid-frame and flash a partial one. Before the first flip
@@ -4512,8 +4679,9 @@ static void kz3_mouse_opts_save(void)
 {
     static char in[16384], out[16384 + 512];
     char path[1100], tmp[1110];
-    snprintf(path, sizeof path, "%s/kz3.ini", s_exe_dir);
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    kz3_config_path(s_exe_dir, "kz3.ini", path, sizeof path);   /* KZ3_CONFIG_DIR, else <exe dir>/kz3.ini as before */
+    kz3_config_tmp_path(path, tmp, sizeof tmp);                  /* same folder as the target: the replace stays atomic */
+    kz3_config_ensure_dir();
     if (kz3_ini_read_file(path, in, sizeof in) < 0) in[0] = 0;
     float u, z; int inv;
     pad_mouse_opts_get(&u, &z, &inv);
@@ -4537,9 +4705,11 @@ static void kz3_mouse_opts_save(void)
     KZ3_LOGI("mouse", "options saved to %s: sensitivity=%s ads=%s invert=%d%s", path, vals[0], vals[1], inv, ok ? "" : " (WRITE FAILED)");
 }
 
+extern "C" const char* kz3_ppu_isa_line(void);   /* patch 2236: lifted PPU flags + -mfma self-test (ppu_isa_ref.cpp) */
 static void kz3_logging_start(void)
 {
     char* dir = s_exe_dir;
+    kz3_config_dir();   /* fixes KZ3_CONFIG_DIR as an absolute path now, before kz3.ini data_dir changes the working folder */
 #ifdef _WIN32
     /* ENHANCEMENT: kz3.exe is a GUI-subsystem program, so no console window opens beside the game. KZ3_CONSOLE=1 opens
      * one (log lines echoed to it unless KZ3_LOG_STDOUT says otherwise). A redirected stdout (the test runners) is
@@ -4567,6 +4737,7 @@ static void kz3_logging_start(void)
     kz3_log_init(dir, KZ3_LOG_F_STDERR_ERRORS);
     kz3_log_set_thread_label("main");
     kz3_log_set_fatal_hook(kz3_fatal_box, NULL);
+    fprintf(stderr, "%s\n", kz3_ppu_isa_line());
     if (getenv("KZ3_TEST_FATAL")) CreateThread(NULL, 0, kz3_test_fault, (LPVOID)0, 0, NULL);
     if (getenv("KZ3_TEST_CRASH")) CreateThread(NULL, 0, kz3_test_fault, (LPVOID)1, 0, NULL);
     if (getenv("KZ3_TEST_CLOSE")) CreateThread(NULL, 0, kz3_test_close, NULL, 0, NULL);
@@ -4594,7 +4765,7 @@ static const char* kz3_boot_inputs(int argc, char** argv)
 {
     static char eboot[1100], text[16384];
     char ini[1100], v[1024], abs[1100];
-    snprintf(ini, sizeof ini, "%s/kz3.ini", s_exe_dir);
+    kz3_config_path(s_exe_dir, "kz3.ini", ini, sizeof ini);   /* KZ3_CONFIG_DIR, else <exe dir>/kz3.ini as before */
     const int have_ini = kz3_ini_read_file(ini, text, sizeof text) >= 0;
     if (!have_ini) text[0] = 0;
     KZ3_LOGI("boot", "kz3.ini %s", have_ini ? "read" : "not found (optional)");

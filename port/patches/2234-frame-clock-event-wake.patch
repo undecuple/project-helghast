@@ -1,0 +1,665 @@
+KZ3 patch 2234 (frame-clock round, walker-plan thread-map item 1 / sixty-bugs #4): KZ3_FRAME_CLOCK=1 (default 0 = today's frame_clock loop and patches 1087/2129 unchanged; 2 = probe) gives the vblank tick its own QPC thread and lets the frame thread (the walker) sleep on an event woken by coherency watches on the park word and the control register, instead of ticking and polling parks in 1 ms slices.
+
+Cause (read from the code and the baseline log, NOT run in the game): (1) the vblank tick is a whole-millisecond GetTickCount64 grid (16 ms = 62.5 Hz at limit 30) driven from the frame thread's catch-up loop, which in the level never exits ([pump] idle=0.0/0.0, drain 45-55 ms per pass, [vblank] passes=1-4 per 10 s with max_fired=240), so the guest sees 31-45 vblanks/s in bursts. But nothing in KZ3 consumes that rate: label 72's only consumer is an NV406E ACQUIRE, which does not block (GCM_SEMA_ACQUIRE off), SetWaitFlip is a label-1 ACQUIRE (same), cellGcmSetFlipHandler is never called and flip status is never polled (flip_status_polls 0). So the vclock half is pacing cleanliness worth 0 fps at K4 limit 30, and the main.cpp comment "the vblank rate decides the cap" is wrong for the shipped configuration. (2) The wake latency that does exist is the in-pass park wait of patch 1087: WaitForSingleObject(ev, 1) slices that only gcm_note_spu_put (the plain SPU DMA PUT hook) signals; KZ2 found 0 of 86 parks ended through that hook (the park is patched by PUTLLC/PUTLLUC and PPU stores), an earlier run counted ~360 PUT wakes against ~900 timeouts a minute, so most parks are seen up to a 1 ms quantum plus Windows wait overshoot late. KZ2 7014 (wake on any write to the park line through the coherency notify path) took a park from 11.1 to 6.4 ms, +2.8 % fps.
+
+Change: new libs/video/rsx_walker_wake.h (pure C11 + one mutex/condvar): the single-consumer eventcount of kzr_event (prepare = seq_cst waiters++ then epoch, re-check ready(), wait while the epoch is unchanged, cancel), self-contained because the host fixtures that #include cellGcmSys.c build without libs/kzr; the park/put state the consumer publishes (word before EA, seq_cst); the writer-side checks rsx_ww_on_park_write / rsx_ww_on_put_write (seq_cst fence, then compare the guest word with the published one, kick); per-source kick counters, spurious and backstop_found counts, and a us histogram. cellGcmSys.c: cellGcm_frame_clock_mode() reads KZ3_FRAME_CLOCK once; in mode 1 gcm_park_wake_wait publishes the park (the fetched JUMP-to-self word) and arms an upstream v0.18.0 spu_coh_watch on its 128-byte line the first time that line is seen (never removed, as KZ2 7014; added under spu_lockline_lock, which takes every stripe and so excludes the notify walkers), then ends the pass on the park; cellGcmInit watches the control register line in mode 1 before the guest has it (no first-arm race there; the walker publishes the `put` it walked to before its own get/ref/recycle-put writes, so their callbacks compare equal and stay quiet, and the callback kicks once per new `put` value, so a ref publish on the line while `put` is unchanged does not count again); gcm_note_spu_put, the dry ref-poll kick, the ring-segment kick and a direct flip request also kick the walker; the pass publishes how it ended (parked / held on a semaphore or report hold / free) and the `put` it walked to, after the ring recycle and the stuck-get rule (both can move get) and before the GET_END write. The ready rule (rsx_ww_ready_rule) and the end-parked rule (rsx_ww_end_parked_rule) are in rsx_walker_wake.h so the host test runs them. While SET_REFERENCE values are queued (a pass publishes one, gcm_ref_publish_one), the wait ends at the next publication slot (last pass end + ref_pace_ms, the old loop's idle sleep: 1 ms, 4 ms at limit 30), so queued fences reach ctrl->ref at today's cadence instead of one per vblank (counted as ref_due). Exports cellGcm_walker_wait(ref_pace_ms) (the frame thread's wait: returns at once when ready), cellGcm_walker_kick, cellGcm_fclock_report (the walker half of the [fclock] line). Mode 2 arms the park watch in record-only mode (no kick), leaves the 1087 slices as they are and records the time from the write that changed the park word to the walker reading it (park_seen_us) and the slice split (woken / timed out). port/kz3 (direct commit, not in this patch): kz3_fclock.h (absolute integer schedule t0 + k*qpf/(2*limit), today's backlog rules: catch-up to 240 then resync, KZ3_VBLANK_CATCHUP=0 drops a backlog over 250 ms; lateness histogram) and main.cpp (mode 1: kz3_vclock_main at THREAD_PRIORITY_TIME_CRITICAL on a CREATE_WAITABLE_TIMER_HIGH_RESOLUTION timer, Sleep fallback against the same deadlines, ticks TickVBlank, counts a flip beat and kicks the walker; frame_clock_evented runs cellGcmTickFlip when a beat came (on the frame thread, as the old tick did: on the vclock thread it could mark a flip done while the pass that reached it was still walking), presents a pending flip, drains, pumps, presents on a flip change, then waits; a failed renderer keeps the old loop (the evented loop would spin on a ring nobody drains); mode 2: the old loop plus the probe's [fclock] line). Weak spu_coh_watch_add: the host fixtures link without spu_coherency.c.
+
+Expected effect (ESTIMATE, nothing here was run in the game): vclock half 0 ms walker / 0 fps at K4 limit 30 (a steady 60/120/240 vblanks/s instead of 31-45/s in bursts; limit 30 moves from 62.5 to 60.0 vblanks/s, which nothing consumes). Watch-wake half about -0.5 to -1.0 walker-ms per flip in the level (~+0.3 to +0.6 fps), from ~1 park per flip ([wacct] park:0 90-117 ms per 25-flip window) each released through a path the PUT hook misses and costing the rest of a 1 ms slice plus wait overshoot (overshoot ~0.5-1 ms is an ASSUMPTION). The per-park change -> seen latency has never been measured in KZ3: run mode 2 first (its waits are today's) and read park_seen_us. Mode 2 is NOT a clean null: its armed park lines take the locked store path (VM_WRITE_COH, notify walk; the SPU PUT path locks too) as in mode 1, and it does not watch the control line (mode 1 adds the locked path to every get/ref write and ref-poll publish there). So mode 0 vs mode 2 measures the park-watch cost, not zero; the control-line cost is only in mode 1. Gate for default-on: 3 alternating A/B pairs mode 0 vs mode 1; positive control backstop_found ~0 after warm-up and park_seen_us p50 < 100 us in mode 1; mode 0 vs mode 2 read as the park-watch cost.
+
+NOT verified: no Windows build, no game run, no Proton (the maintainer builds and runs); whether Wine/Proton honours CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (ASSUMPTION; [fclock] timer= says which path ran); that KZ3's park lines are a small fixed set (ASSUMPTION: patch 1007 parks at frame block + 0x2D8; 256 lines are watched at most, a park past that is counted as full= and left to the PUT hook and the vblank tick); the cost of the locked store path on the watched lines (the control line holds the walker's own get/ref writes; Edge holes write the park line ~200 times per park in KZ2), net positive in KZ2, unmeasured here. Known residual: the first-arm race (a PPU store or unlocked SPU PUT whose mark test ran before the line was armed and whose store lands after the walker's re-check) is not notified; it is bounded to once per line per run (marks are permanent) and rescued by the next vblank kick (<= 16.7 ms), counted as backstop_found / unstamped. GCM_SEMA_ACQUIRE and GCM_REPORT_SPU_HOLD_MS (both off by default, nothing sets them) are re-checked on the next kick in mode 1 (up to 16.7 ms), not on a 4 ms sleep: no watch covers the semaphore or report label that releases them; turning either on with mode 1 needs a watch on that label's line first. Host test: tools/smoke/test_frame_clock.sh.
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -737,6 +737,7 @@
+     vm_write32(GCM_CONTROL_GUEST_ADDR + 0, 0);
+     vm_write32(GCM_CONTROL_GUEST_ADDR + 4, 0);
+     vm_write32(GCM_CONTROL_GUEST_ADDR + 8, 0);
++    { void gcm_ww_control_watch_init_ext(void); gcm_ww_control_watch_init_ext(); }   /* patch 2234: KZ3_FRAME_CLOCK=1 put watch */
+ 
+     /* Watch SPU DMA for pushbuffers. A title that builds its command stream on
+      * an SPU never tells libgcm where that stream is, so the write is the only
+@@ -2235,8 +2236,242 @@
+ static volatile u32 s_park_idle_io = 0xFFFFFFFFu;
+ static volatile u32 s_park_idle_word;
+ static volatile LONG s_park_put_wakes;   /* PUTs that covered a published park (the in-pass waits of 1087 included) */
+-static int gcm_park_wake_wait(u32 park_io)
++
++/* KZ3 patch 2234: KZ3_FRAME_CLOCK (default 0 = the frame_clock loop and patches 1087/2129 unchanged).
++ * 1 = port/kz3/main.cpp runs a QPC vclock thread (TickVBlank/TickFlip at 2 x the frame rate limit) and the frame
++ *     thread (which is the walker) waits on an event (rsx_walker_wake.h) between passes instead of ticking. A park
++ *     does not wait in 1 ms slices any more: the pass ends on it and the wake comes from a coherency watch
++ *     (upstream v0.18.0 spu_coh_watch_add) on the park word's 128-byte line, which fires on every SPU or PPU write
++ *     that reaches the line after its bytes landed (SPU DMA PUT, PUTLLC/PUTLLUC, PPU stores through VM_WRITE_COH),
++ *     not only on the plain SPU DMA PUT the 1087 hook sees. A second watch on the control register's line wakes it
++ *     when `put` moves. The old kick-event sites and a direct flip request kick it too; the vclock tick is the
++ *     backstop (and keeps the 30 s park grace and stuck-get rules moving). While fences are queued for publication
++ *     the wait ends at the next publication slot (cellGcm_walker_wait's ref_pace_ms, the old loop's idle sleep), so
++ *     the queue drains at today's cadence. The flip completion (cellGcmTickFlip) stays on the frame thread.
++ * 2 = probe: the waits are today's; the park watch is armed in record-only mode, and [fclock] reports the time from
++ *     the write that changed the park word to the walker reading it (park_seen_us), and the 1087 slice split. NOT a
++ *     null of mode 1's cost: the armed park lines take the locked store path (VM_WRITE_COH, notify walk) as in mode 1,
++ *     and the control line (mode 1's put watch: every get/ref write and ref poll publish) is not watched here.
++ * Watches are never removed (lines stay marked, as KZ2 7014 does). Watch adds take spu_lockline_lock (every stripe),
++ * which excludes the stripe holders that walk the list in spu_coh_notify_write[_except]. */
++#include "rsx_walker_wake.h"
++/* weak: the host fixtures that #include this file link without spu_coherency.c (no watch there; the vblank kick still wakes) */
++extern void spu_coh_watch_add(spu_coh_watch* watch, uint32_t ea, void (*wake)(void*), void* opaque) __attribute__((weak));
++static int s_fclk_mode = -1;          /* read once (cellGcm_frame_clock_mode); -1 reads as 0 on hot paths */
++static rsx_ww s_ww;
++static volatile u32 s_ww_park_io = 0xFFFFFFFFu;   /* the published park's IO offset (the SPU PUT hook's test) */
++static u32 s_ww_armed_io = 0xFFFFFFFFu;           /* walker thread: the park published now */
++static int s_ww_end_parked, s_ww_end_held, s_ww_end_park_wait;   /* walker thread: how the last pass ended */
++static u64 s_ww_ref_pub_ns;                       /* walker thread: the last pass end (its fence publication slot) */
++static u64 s_ww_ref_pace_ns = 4000000u;           /* frame thread: the gap between two publication slots (cellGcm_walker_wait) */
++#define GCM_WW_MAXW 256
++static spu_coh_watch s_ww_watch[GCM_WW_MAXW], s_ww_put_watch;
++static u32 s_ww_line[GCM_WW_MAXW];
++static int s_ww_nlines, s_ww_full_logged;
++static u64 s_ww_chg_ns;                           /* first write that changed the published park word (0: none yet) */
++static rsx_ww_hist s_ww_seen_h;                   /* change -> walker reads it, us */
++static u64 s_ww_unstamped, s_ww_passes, s_ww_watch_full, s_ww_slice_woken, s_ww_slice_timeout;
++static void gcm_ww_seen_check(void);
++
++int cellGcm_frame_clock_mode(void)
++{
++    int m = __atomic_load_n(&s_fclk_mode, __ATOMIC_ACQUIRE);
++    if (m >= 0) return m;
++    static int s_once;
++    int z = 0;
++    if (__atomic_compare_exchange_n(&s_once, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++        const char* e = getenv("KZ3_FRAME_CLOCK");
++        m = (e && e[0] == '1') ? 1 : (e && e[0] == '2') ? 2 : 0;
++        rsx_ww_init(&s_ww);
++        if (m)
++            fprintf(stderr, "[fclock] KZ3_FRAME_CLOCK=%d (patch 2234): %s\n", m,
++                    m == 1 ? "QPC vclock thread, walker woken by park/put coherency watches, kicks and the vblank tick"
++                           : "probe: today's waits, park watch in record-only mode (park_seen_us in [fclock])");
++        __atomic_store_n(&s_fclk_mode, m, __ATOMIC_RELEASE);
++        return m;
++    }
++    while ((m = __atomic_load_n(&s_fclk_mode, __ATOMIC_ACQUIRE)) < 0) rsx_ww_yield();
++    return m;
++}
++
++static uint32_t gcm_ww_rd32(uint32_t ea) { return vm_read32(ea); }
++static uint64_t gcm_ww_now_ns(void) { return get_timestamp_ns(); }
++static void gcm_ww_kick(int src) { if (s_fclk_mode == 1) rsx_ww_kick(&s_ww, src); }
++
++/* Coherency watch callbacks (any thread, under the line's stripe lock, after the bytes landed). No guest state. */
++static void gcm_park_watch_wake(void* o)
++{
++    (void)o;
++    if (s_fclk_mode == 1) { if (!rsx_ww_on_park_write(&s_ww, gcm_ww_rd32)) return; }
++    else {   /* mode 2: record only */
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);
++        const u32 ea = __atomic_load_n(&s_ww.park_ea, __ATOMIC_SEQ_CST);
++        if (ea == RSX_WW_NONE || vm_read32(ea) == __atomic_load_n(&s_ww.park_word, __ATOMIC_SEQ_CST)) return;
++    }
++    u64 z = 0;
++    __atomic_compare_exchange_n(&s_ww_chg_ns, &z, get_timestamp_ns(), 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++}
++static void gcm_put_watch_wake(void* o)
++{
++    (void)o;
++    rsx_ww_on_put_write(&s_ww, GCM_CONTROL_GUEST_ADDR + 0, gcm_ww_rd32);
++}
++/* cellGcmInit, after the control register is zeroed and before the guest gets it: watch its line (put, get, ref).
++ * The walker's own get/ref writes take the locked path and run the callback, which compares `put` and stays quiet. */
++void gcm_ww_control_watch_init_ext(void)
++{
++    static int s_armed;
++    if (cellGcm_frame_clock_mode() != 1 || s_armed || !spu_coh_watch_add) return;
++    s_armed = 1;
++    rsx_ww_publish_put(&s_ww, vm_read32(GCM_CONTROL_GUEST_ADDR + 0));
++    spu_lockline_lock();
++    spu_coh_watch_add(&s_ww_put_watch, GCM_CONTROL_GUEST_ADDR + 0, gcm_put_watch_wake, NULL);
++    spu_lockline_unlock();
++}
++
++/* Walker thread: publish a new park (word = the JUMP-to-self the walker fetched) and watch its line once. */
++static void gcm_walker_arm_park(u32 park_io, u32 ea, u32 word)
+ {
++    gcm_ww_seen_check();   /* the previous park, if its change was not read yet */
++    __atomic_store_n(&s_ww_chg_ns, 0, __ATOMIC_RELAXED);
++    rsx_ww_publish_park(&s_ww, ea, word);
++    __atomic_store_n(&s_ww_park_io, park_io, __ATOMIC_RELEASE);
++    s_ww_armed_io = park_io;
++    const u32 line = ea & ~127u;
++    for (int i = 0; i < s_ww_nlines; i++) if (s_ww_line[i] == line) return;
++    if (s_ww_nlines >= GCM_WW_MAXW) {   /* ASSUMPTION: patch 1007 parks sit at frame block + 0x2D8, a small fixed set */
++        s_ww_watch_full++;
++        if (!s_ww_full_logged) { s_ww_full_logged = 1;
++            fprintf(stderr, "[fclock] %d park lines watched; park 0x%08X left to the SPU PUT hook and the vblank tick\n", GCM_WW_MAXW, park_io); }
++        return;
++    }
++    if (!spu_coh_watch_add) return;
++    s_ww_line[s_ww_nlines] = line;
++    spu_lockline_lock();
++    spu_coh_watch_add(&s_ww_watch[s_ww_nlines], ea, gcm_park_watch_wake, NULL);
++    spu_lockline_unlock();
++    s_ww_nlines++;
++}
++static void gcm_walker_disarm_park(void)
++{
++    if (s_ww_armed_io == 0xFFFFFFFFu) return;
++    rsx_ww_clear_park(&s_ww);
++    __atomic_store_n(&s_ww_park_io, 0xFFFFFFFFu, __ATOMIC_RELEASE);
++    s_ww_armed_io = 0xFFFFFFFFu;
++}
++/* Walker thread: the published park's word has changed and the walker reads it now: record change -> seen. */
++static void gcm_ww_seen_check(void)
++{
++    if (s_ww_armed_io == 0xFFFFFFFFu) return;
++    const u32 ea = __atomic_load_n(&s_ww.park_ea, __ATOMIC_RELAXED);
++    if (ea == RSX_WW_NONE || vm_read32(ea) == __atomic_load_n(&s_ww.park_word, __ATOMIC_RELAXED)) return;
++    const u64 t = __atomic_load_n(&s_ww_chg_ns, __ATOMIC_RELAXED), now = get_timestamp_ns();
++    if (t && now >= t) rsx_ww_hadd(&s_ww_seen_h, (now - t) / 1000u);
++    else __atomic_fetch_add(&s_ww_unstamped, 1, __ATOMIC_RELAXED);   /* changed by a write no watch saw (first-arm race, or a line past the cap) */
++    gcm_walker_disarm_park();
++}
++/* Walker thread, start of a pass. */
++static void gcm_ww_pass_begin(void)
++{
++    if (s_fclk_mode <= 0) return;
++    __atomic_fetch_add(&s_ww_passes, 1, __ATOMIC_RELAXED);
++    gcm_ww_seen_check();
++}
++/* Walker thread, end of a pass, before the stuck-get rule resets the pass flags: how it stopped. */
++static void gcm_ww_pass_end(const char* why, int held)
++{
++    if (s_fclk_mode <= 0) return;
++    s_ww_end_park_wait = strcmp(why, "park-wait") == 0;
++    s_ww_end_held = held;
++}
++/* Walker thread, after every step that can move get or put (stuck-get resync, ring recycle) and BEFORE the walker's
++ * own control-line writes (get, ref): the parked state the frame thread's wait checks, and the `put` it walked to
++ * (published first, so the put watch stays quiet on those writes). */
++static void gcm_ww_pass_publish(u32 put)
++{
++    if (s_fclk_mode <= 0) return;
++    s_ww_end_parked = rsx_ww_end_parked_rule(s_ww_end_park_wait, s_ww_armed_io, s_fifo_getoff);
++    if (!s_ww_end_parked) gcm_walker_disarm_park();
++    rsx_ww_publish_put(&s_ww, put);
++    s_ww_ref_pub_ns = get_timestamp_ns();
++}
++/* Frame thread (= the walker): is there work now? The rule is rsx_ww_ready_rule (rsx_walker_wake.h, host-tested). */
++static int gcm_ww_ready(void* a)
++{
++    (void)a;
++    rsx_ww_view v;
++    v.flip_pending = s_flip_pending != 0;
++    v.end_parked = s_ww_end_parked;
++    v.end_held = s_ww_end_held;   /* GCM_SEMA_ACQUIRE / GCM_REPORT_SPU_HOLD_MS (both off by default): the next kick re-checks */
++    v.ref_queued = s_ref_qhead != s_ref_qtail;
++    v.put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
++    v.getoff = s_fifo_getoff;
++    v.now_ns = get_timestamp_ns();
++    v.ref_due_ns = s_ww_ref_pub_ns + s_ww_ref_pace_ns;
++    return rsx_ww_ready_rule(&s_ww, &v, gcm_ww_rd32);
++}
++/* The next fence publication slot while fences are queued (a pass publishes one, gcm_ref_publish_one), else 0. */
++static uint64_t gcm_ww_due(void* a)
++{
++    (void)a;
++    return s_ref_qhead != s_ref_qtail ? s_ww_ref_pub_ns + s_ww_ref_pace_ns : 0;
++}
++/* port/kz3/main.cpp, KZ3_FRAME_CLOCK=1: the frame thread's wait between passes (returns 0 at once when there is work).
++ * ref_pace_ms: the old frame loop's idle sleep between passes (1 ms, 4 ms at limit 30), which paced the publication of
++ * queued fences; the wait keeps that cadence while the queue is not empty. */
++int cellGcm_walker_wait(unsigned ref_pace_ms)
++{
++    s_ww_ref_pace_ns = (u64)(ref_pace_ms ? ref_pace_ms : 1u) * 1000000u;
++    return rsx_ww_wait(&s_ww, gcm_ww_ready, gcm_ww_due, NULL, gcm_ww_now_ns);
++}
++void cellGcm_walker_kick(int src) { if (src >= 0 && src < RSX_WW_NSRC) gcm_ww_kick(src); }
++/* The walker half of the [fclock] line; resets the window. */
++int cellGcm_fclock_report(char* buf, size_t n, double win_s)
++{
++    rsx_ww* w = &s_ww;
++    uint64_t k[RSX_WW_NSRC];
++    for (int i = 0; i < RSX_WW_NSRC; i++) k[i] = atomic_exchange_explicit(&w->kicks[i], 0, memory_order_relaxed);
++    const uint64_t waits = atomic_exchange_explicit(&w->waits, 0, memory_order_relaxed);
++    const uint64_t wns = atomic_exchange_explicit(&w->wait_ns, 0, memory_order_relaxed);
++    const uint64_t spur = atomic_exchange_explicit(&w->spurious, 0, memory_order_relaxed);
++    const uint64_t bs = atomic_exchange_explicit(&w->backstop_found, 0, memory_order_relaxed);
++    const uint64_t rc = atomic_exchange_explicit(&w->ready_at_check, 0, memory_order_relaxed);
++    const uint64_t rd = atomic_exchange_explicit(&w->ref_due, 0, memory_order_relaxed);
++    const uint64_t p50 = rsx_ww_hpct(&s_ww_seen_h, 0.50), p99 = rsx_ww_hpct(&s_ww_seen_h, 0.99);
++    const uint64_t pmax = atomic_load_explicit(&s_ww_seen_h.max_us, memory_order_relaxed);
++    const uint64_t pn = atomic_load_explicit(&s_ww_seen_h.n, memory_order_relaxed);
++    rsx_ww_hreset(&s_ww_seen_h);
++    const uint64_t uns = __atomic_exchange_n(&s_ww_unstamped, 0, __ATOMIC_RELAXED);
++    const uint64_t ps = __atomic_exchange_n(&s_ww_passes, 0, __ATOMIC_RELAXED);
++    const uint64_t sw = __atomic_exchange_n(&s_ww_slice_woken, 0, __ATOMIC_RELAXED);
++    const uint64_t st = __atomic_exchange_n(&s_ww_slice_timeout, 0, __ATOMIC_RELAXED);
++    const double ws = win_s > 0 ? win_s : 1.0;
++    if (s_fclk_mode == 2)
++        return snprintf(buf, n, "park_seen_us p50/p99/max=%llu/%llu/%llu n=%llu unstamped=%llu watch_lines=%d full=%llu | "
++                        "1087 slices woken=%llu timeout=%llu put_wakes=%ld passes/s=%.1f",
++                        (unsigned long long)p50, (unsigned long long)p99, (unsigned long long)pmax, (unsigned long long)pn,
++                        (unsigned long long)uns, s_ww_nlines, (unsigned long long)s_ww_watch_full,
++                        (unsigned long long)sw, (unsigned long long)st, (long)s_park_put_wakes, (double)ps / ws);
++    return snprintf(buf, n, "walker waits=%llu wait_ms=%.1f ready_at_check=%llu wakes park_watch=%llu put_watch=%llu spu_put=%llu "
++                    "kick=%llu vblank=%llu ref_due=%llu spurious=%llu backstop_found=%llu | park_seen_us p50/p99/max=%llu/%llu/%llu n=%llu "
++                    "unstamped=%llu watch_lines=%d full=%llu passes/s=%.1f",
++                    (unsigned long long)waits, (double)wns / 1e6, (unsigned long long)rc,
++                    (unsigned long long)k[RSX_WW_PARK_WATCH], (unsigned long long)k[RSX_WW_PUT_WATCH], (unsigned long long)k[RSX_WW_SPU_PUT],
++                    (unsigned long long)k[RSX_WW_KICK], (unsigned long long)k[RSX_WW_VBLANK], (unsigned long long)rd, (unsigned long long)spur, (unsigned long long)bs,
++                    (unsigned long long)p50, (unsigned long long)p99, (unsigned long long)pmax, (unsigned long long)pn,
++                    (unsigned long long)uns, s_ww_nlines, (unsigned long long)s_ww_watch_full, (double)ps / ws);
++}
++
++static int gcm_park_wake_wait(u32 park_io, u32 park_word)
++{
++    /* Patch 2234: KZ3_FRAME_CLOCK=1 ends the pass on the park (the frame thread's event wait replaces the 1 ms
++     * slices); 2 arms the record-only watch and runs the slices below unchanged. */
++    const int fclk = s_fclk_mode;
++    if (fclk > 0) {
++        const u32 pea = gcm_io2ea(park_io);
++        if (pea && park_io != s_ww_armed_io) gcm_walker_arm_park(park_io, pea, park_word);
++        if (fclk == 1) return 0;
++    }
+     static int s_ms = -1;
+     static u32 s_slices, s_last_io = 0xFFFFFFFFu, s_word;
+     if (s_ms < 0) {
+@@ -2262,7 +2497,11 @@
+     if (s_slices == 0 && rsx_live_draw_enabled()) rsx_live_draw_submit_pending();
+     s_slices++;
+     __atomic_store_n(&s_park_wake_io, park_io, __ATOMIC_RELEASE);
+-    if (vm_read32(ea) == s_word) WaitForSingleObject(s_park_wake_ev, 1);   /* not patched between fetch and publish */
++    if (vm_read32(ea) == s_word) {   /* not patched between fetch and publish */
++        const DWORD wr = WaitForSingleObject(s_park_wake_ev, 1);
++        if (fclk == 2) { if (wr == WAIT_OBJECT_0) s_ww_slice_woken++; else s_ww_slice_timeout++; }   /* patch 2234 probe: the slice split */
++    }
++    if (fclk == 2) gcm_ww_seen_check();   /* patch 2234 probe: the walker re-reads the word now (the `continue`): change -> seen */
+     __atomic_store_n(&s_park_wake_io, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+     return 1;
+ }
+@@ -2313,6 +2552,9 @@
+     /* KZ3 patch 1087: this PUT patches the park the walker waits on: wake it (gcm_park_wake_wait) */
+     { const u32 pw = __atomic_load_n(&s_park_wake_io, __ATOMIC_ACQUIRE);
+       if (pw != 0xFFFFFFFFu && pw - io < size && s_park_wake_ev) { InterlockedIncrement(&s_park_put_wakes); SetEvent(s_park_wake_ev); } }
++    /* Patch 2234 (KZ3_FRAME_CLOCK=1): the same test against the park published for the event-woken frame thread */
++    if (s_fclk_mode == 1) { const u32 pw = __atomic_load_n(&s_ww_park_io, __ATOMIC_ACQUIRE);
++      if (pw != 0xFFFFFFFFu && pw - io < size) rsx_ww_kick(&s_ww, RSX_WW_SPU_PUT); }
+ 
+     /* Coalesce with the previous block when an SPU emits one buffer in several
+      * transfers -- otherwise only the last fragment is remembered and the
+@@ -2602,6 +2844,7 @@
+     ReleaseSRWLockExclusive(&s_ref_pub_lock);
+     if (dry && s_gcm_kick_ev)
+         SetEvent(s_gcm_kick_ev);       /* dry: ask the present thread to walk */
++    if (dry) gcm_ww_kick(RSX_WW_KICK);   /* patch 2234 */
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -4240,6 +4483,7 @@
+      * own command ring, so everything after the jump (including the reference
+      * writes its waits spin on) silently never executed. */
+     u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
++    gcm_ww_pass_begin();   /* patch 2234: KZ3_FRAME_CLOCK, park change -> seen */
+     { static int s_h_once; if (!s_h_once) { s_h_once = 1; gcm_sh_init_once(); } }   /* patch 2164: read the switches once */
+     if (g_rsx_fcap_cfg) gcm_fcap_pass_begin(put);
+     /* The words behind `put` were stored by another thread (the title, or the
+@@ -4556,7 +4800,7 @@
+                       if (pw > 0 && now - s_park_t0 < (u64)pw * 1000000ull) {
+                           const long long o_pk0 = s_perf_walk_on ? rsx_perf_now() : 0;   /* patch 2164: [perf-out] park */
+                           GCM_SPLIT_PUSH(o_pkt, RSX_SB_PARK);   /* patch 2188 */
+-                          const int o_pk = gcm_park_wake_wait(s_fifo_getoff);
++                          const int o_pk = gcm_park_wake_wait(s_fifo_getoff, w_raw);   /* patch 2234: the fetched JUMP-to-self */
+                           GCM_SPLIT_POP(o_pkt);
+                           if (o_pk0) { rsx_perf_add(RSX_PERF_O_PARK_T, rsx_perf_now() - o_pk0); rsx_perf_add(RSX_PERF_O_PARK_N, 1); }
+                           if (o_pk) continue;   /* KZ3 patch 1087: re-read the park */
+@@ -5109,6 +5353,7 @@
+      * ring start, and the resync dropped them: inFAMOUS 2 stopped presenting
+      * for good that way in about one New Marais run in five ("stuck-get" at a
+      * self-jump with no "jump-park" before it). */
++    gcm_ww_pass_end(why, s_sema_blocked_pass || s_report_hold_pass);   /* patch 2234: how the pass stopped (gcm_ww_pass_publish below) */
+     { static u32 last = 0xFFFFFFFFu; static int stuck = 0;
+       if (s_sema_blocked_pass || s_park_pass || s_report_hold_pass) {
+           stuck = 0; last = s_fifo_getoff;
+@@ -5211,6 +5456,7 @@
+             if (io_begin != 0xFFFFFFFFu) {
+                 u32 jmp_at = (cur <= end) ? cur : end;   /* `end` is the JUMP's own slot */
+                 /* patch 2190: E11 through the funnel; the writes keep their order (JUMP, current, put), the capture tags 12, 13, 14 of patch 2171 are emitted there */
++                if (s_fclk_mode > 0) rsx_ww_publish_put(&s_ww, io_begin);   /* patch 2234: before the walker's own put write below */
+                 gcm_guest_signal(RSX_GS_RING_JUMP, jmp_at, 0x20000000u | io_begin);   /* JUMP -> begin */
+                 gcm_guest_signal(RSX_GS_CTX_WORD, ctx + 0x8, begin);                  /* current = begin */
+                 gcm_guest_signal(RSX_GS_PUT_RECYCLE, GCM_CONTROL_GUEST_ADDR + 0, io_begin);  /* put */
+@@ -5235,6 +5481,7 @@
+     }
+ 
+     g_gcm_fifo_drained_ea = gcm_io2ea(s_fifo_getoff);
++    gcm_ww_pass_publish(put);   /* patch 2234: after the recycle and the stuck-get rule, before the get/ref writes */
+     /* GCM_GET_EQ_PUT=1: publish `get` as having reached `put` rather than where
+      * the walker actually is. A probe, not a fix -- it removes the back-pressure
+      * a title uses to avoid overwriting commands the GPU has not read. It exists
+@@ -5287,6 +5534,7 @@
+     atomic_thread_fence(memory_order_release);
+     gcm_guest_signal(RSX_GS_PUT_RECYCLE, GCM_CONTROL_GUEST_ADDR + 0, io_cur);   /* put: up to the JUMP; patch 2190 */
+     if (s_gcm_kick_ev) SetEvent(s_gcm_kick_ev);          /* start the walker now */
++    gcm_ww_kick(RSX_WW_KICK);                            /* patch 2234 */
+     /* The walker is a whole lap behind only if it is still inside the next
+      * segment. Bounded on no progress, like the recycle wait below. */
+     int idle = 0;
+@@ -5572,6 +5820,7 @@
+         s_flip_pending = 1;   /* ticker: present BEFORE the next drain */
+         s_flip_request_count++;
+         s_flip_direct_pending = 1;
++        gcm_ww_kick(RSX_WW_KICK);   /* patch 2234: the event-woken frame thread presents it */
+     }
+     /* Flip requested but not yet shown: a subsequent cellGcmSetWaitFlip blocks
+      * until the present thread's cellGcmTickFlip marks it done (vsync). */
+diff --git a/libs/video/rsx_walker_wake.h b/libs/video/rsx_walker_wake.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_walker_wake.h
+@@ -0,0 +1,307 @@
++/* KZ3 patch 2234: the walker's wake protocol for KZ3_FRAME_CLOCK=1 (event-woken frame thread), C11 + one OS mutex and
++ * condition variable (SRWLOCK/CONDITION_VARIABLE on Windows, pthreads elsewhere). cellGcmSys.c and
++ * tools/smoke/test_frame_clock.c both compile it. It is the prepare / re-check / wait / cancel eventcount of kzr_event
++ * (libs/kzr/include/kzr/kzr_platform.h, patch 2191), self-contained here because the twenty-odd host fixtures that
++ * #include cellGcmSys.c build without the kzr include path and sources. Single consumer, so no waiter list: the
++ * epoch is compared under the mutex the signaller bumps it under.
++ *
++ * One consumer (the frame thread, which is also the walker) waits; any thread kicks. Sources:
++ *   RSX_WW_PARK_WATCH  a write to the 128-byte line of the park word the walker is parked on (coherency watch callback)
++ *   RSX_WW_PUT_WATCH   a write to the control register line that moved `put` past what the walker has seen
++ *   RSX_WW_SPU_PUT     an SPU DMA PUT that covers the park word (the patch 1087 hook, kept for the counters)
++ *   RSX_WW_KICK        the old s_gcm_kick_ev sites (ring recycle, dry ref poll) and a direct flip request
++ *   RSX_WW_VBLANK      the vclock thread's tick (pump cadence, time-based walker rules, backstop for a missed wake)
++ * and one timed wake: while SET_REFERENCE values are queued for publication (one per pass, gcm_ref_publish_one), the
++ * wait ends at the next publication slot (the last pass end + the old frame loop's idle sleep: 1 ms, or 4 ms at limit
++ * 30), so the queue drains at today's cadence (counted as ref_due).
++ *
++ * The ready rule (rsx_ww_ready_rule) and the end-of-pass park rule (rsx_ww_end_parked_rule) live here, not in
++ * cellGcmSys.c, so the host test runs the shipped decisions.
++ *
++ * Ordering (why no wake is lost):
++ *   consumer: publish the state ready() compares against (park word, then park EA, or seen put; seq_cst)
++ *             seen = rsx_ww_ev_prepare  (seq_cst waiters++, then epoch)  -> ready()?  -> rsx_ww_ev_wait(seen) -> cancel
++ *   writer:   store the guest word; rsx_ww_on_*_write: seq_cst fence, read the published state and the word, kick
++ *             (rsx_ww_ev_signal: seq_cst fence, load waiters; when non-zero, bump the epoch under the mutex and wake)
++ *   Either the writer's loads see the consumer's publish and its waiter count (it kicks and wakes it), or the
++ *   consumer's ready() sees the writer's store. A ready() check BEFORE prepare loses that guarantee (the host test's
++ *   negative control). The fence in rsx_ww_on_*_write is for the VM_WRITE_COH path, where the guest store is a plain
++ *   memcpy that could otherwise pass the later load of the published EA.
++ */
++#ifndef RSX_WALKER_WAKE_H
++#define RSX_WALKER_WAKE_H
++#include <stdint.h>
++#include <stdatomic.h>
++#if defined(_WIN32)
++#  include <windows.h>
++#else
++#  include <errno.h>
++#  include <pthread.h>
++#  include <sched.h>
++#  include <time.h>
++#endif
++
++/* ---- the eventcount ---- */
++typedef struct rsx_ww_ev {
++    _Atomic uint32_t waiters;   /* seq_cst; > 0 while the consumer is between prepare and cancel */
++    _Atomic uint64_t epoch;     /* bumped (under the mutex) by every signal that found a waiter */
++    _Atomic uint64_t n_signal, n_wake;
++#if defined(_WIN32)
++    SRWLOCK m;
++    CONDITION_VARIABLE c;
++#else
++    pthread_mutex_t m;
++    pthread_cond_t c;
++#endif
++} rsx_ww_ev;
++static inline void rsx_ww_yield(void)
++{
++#if defined(_WIN32)
++    SwitchToThread();
++#else
++    sched_yield();
++#endif
++}
++static inline void rsx_ww_ev_init(rsx_ww_ev* e)
++{
++    atomic_init(&e->waiters, 0); atomic_init(&e->epoch, 0); atomic_init(&e->n_signal, 0); atomic_init(&e->n_wake, 0);
++#if defined(_WIN32)
++    InitializeSRWLock(&e->m); InitializeConditionVariable(&e->c);
++#else
++    pthread_mutex_init(&e->m, NULL);
++    pthread_condattr_t ca; pthread_condattr_init(&ca); pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
++    pthread_cond_init(&e->c, &ca); pthread_condattr_destroy(&ca);
++#endif
++}
++static inline uint64_t rsx_ww_ev_prepare(rsx_ww_ev* e)
++{
++    atomic_fetch_add_explicit(&e->waiters, 1, memory_order_seq_cst);
++    return atomic_load_explicit(&e->epoch, memory_order_seq_cst);
++}
++static inline void rsx_ww_ev_cancel(rsx_ww_ev* e) { atomic_fetch_sub_explicit(&e->waiters, 1, memory_order_seq_cst); }
++/* Blocks until the epoch differs from `seen` (returns at once when it already does). No timeout. */
++static inline void rsx_ww_ev_wait(rsx_ww_ev* e, uint64_t seen)
++{
++#if defined(_WIN32)
++    AcquireSRWLockExclusive(&e->m);
++    while (atomic_load_explicit(&e->epoch, memory_order_seq_cst) == seen) SleepConditionVariableSRW(&e->c, &e->m, INFINITE, 0);
++    ReleaseSRWLockExclusive(&e->m);
++#else
++    pthread_mutex_lock(&e->m);
++    while (atomic_load_explicit(&e->epoch, memory_order_seq_cst) == seen) pthread_cond_wait(&e->c, &e->m);
++    pthread_mutex_unlock(&e->m);
++#endif
++}
++/* As rsx_ww_ev_wait, but gives up after `ms` milliseconds. Returns 1 when the epoch moved, 0 on the timeout. */
++static inline int rsx_ww_ev_wait_ms(rsx_ww_ev* e, uint64_t seen, uint32_t ms)
++{
++    int moved;
++#if defined(_WIN32)
++    LARGE_INTEGER f, q; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q);
++    const LONGLONG end = q.QuadPart + (LONGLONG)ms * f.QuadPart / 1000;
++    AcquireSRWLockExclusive(&e->m);
++    while (!(moved = atomic_load_explicit(&e->epoch, memory_order_seq_cst) != seen)) {
++        QueryPerformanceCounter(&q);
++        if (q.QuadPart >= end) break;
++        const DWORD left = (DWORD)(((end - q.QuadPart) * 1000 + f.QuadPart - 1) / f.QuadPart);
++        SleepConditionVariableSRW(&e->c, &e->m, left ? left : 1, 0);
++    }
++    ReleaseSRWLockExclusive(&e->m);
++#else
++    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
++    ts.tv_sec += (time_t)(ms / 1000u); ts.tv_nsec += (long)(ms % 1000u) * 1000000L;
++    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
++    pthread_mutex_lock(&e->m);
++    while (!(moved = atomic_load_explicit(&e->epoch, memory_order_seq_cst) != seen))
++        if (pthread_cond_timedwait(&e->c, &e->m, &ts) == ETIMEDOUT) { moved = atomic_load_explicit(&e->epoch, memory_order_seq_cst) != seen; break; }
++    pthread_mutex_unlock(&e->m);
++#endif
++    return moved;
++}
++static inline void rsx_ww_ev_signal(rsx_ww_ev* e)
++{
++    atomic_fetch_add_explicit(&e->n_signal, 1, memory_order_relaxed);
++    atomic_thread_fence(memory_order_seq_cst);   /* the publish before this call vs the consumer's waiters++ (Dekker) */
++    if (!atomic_load_explicit(&e->waiters, memory_order_seq_cst)) return;
++    atomic_fetch_add_explicit(&e->n_wake, 1, memory_order_relaxed);
++#if defined(_WIN32)
++    AcquireSRWLockExclusive(&e->m);
++    atomic_fetch_add_explicit(&e->epoch, 1, memory_order_seq_cst);
++    ReleaseSRWLockExclusive(&e->m);
++    WakeAllConditionVariable(&e->c);
++#else
++    pthread_mutex_lock(&e->m);
++    atomic_fetch_add_explicit(&e->epoch, 1, memory_order_seq_cst);
++    pthread_mutex_unlock(&e->m);
++    pthread_cond_broadcast(&e->c);
++#endif
++}
++
++enum { RSX_WW_PARK_WATCH, RSX_WW_PUT_WATCH, RSX_WW_SPU_PUT, RSX_WW_KICK, RSX_WW_VBLANK, RSX_WW_NSRC };
++#define RSX_WW_NONE 0xFFFFFFFFu
++
++/* Latency histogram in microseconds: 0-3 exact, then four buckets per octave (top two bits after the leading one). */
++#define RSX_WW_HB 128
++typedef struct rsx_ww_hist {
++    _Atomic uint64_t b[RSX_WW_HB];
++    _Atomic uint64_t n, max_us;
++} rsx_ww_hist;
++static inline int rsx_ww_hbucket(uint64_t us)
++{
++    if (us < 4) return (int)us;
++    const int oct = 63 - __builtin_clzll(us);                 /* >= 2 */
++    const int b = 4 + (oct - 2) * 4 + (int)((us >> (oct - 2)) & 3u);
++    return b < RSX_WW_HB ? b : RSX_WW_HB - 1;
++}
++static inline uint64_t rsx_ww_hbound(int b)   /* largest value in bucket b, us */
++{
++    if (b < 4) return (uint64_t)b;
++    const int oct = (b - 4) / 4 + 2, sub = (b - 4) % 4;
++    return ((uint64_t)(4 + sub + 1) << (oct - 2)) - 1;
++}
++static inline void rsx_ww_hadd(rsx_ww_hist* h, uint64_t us)
++{
++    atomic_fetch_add_explicit(&h->b[rsx_ww_hbucket(us)], 1, memory_order_relaxed);
++    atomic_fetch_add_explicit(&h->n, 1, memory_order_relaxed);
++    uint64_t m = atomic_load_explicit(&h->max_us, memory_order_relaxed);
++    while (us > m && !atomic_compare_exchange_weak_explicit(&h->max_us, &m, us, memory_order_relaxed, memory_order_relaxed)) {}
++}
++/* p in [0,1]: the bucket bound at that rank; reads only (the reporter resets with rsx_ww_hreset). */
++static inline uint64_t rsx_ww_hpct(rsx_ww_hist* h, double p)
++{
++    const uint64_t n = atomic_load_explicit(&h->n, memory_order_relaxed);
++    if (!n) return 0;
++    const uint64_t want = (uint64_t)((double)n * p + 0.5) ? (uint64_t)((double)n * p + 0.5) : 1;
++    uint64_t c = 0;
++    for (int b = 0; b < RSX_WW_HB; b++) {
++        c += atomic_load_explicit(&h->b[b], memory_order_relaxed);
++        if (c >= want) return rsx_ww_hbound(b);
++    }
++    return atomic_load_explicit(&h->max_us, memory_order_relaxed);
++}
++static inline void rsx_ww_hreset(rsx_ww_hist* h)
++{
++    for (int b = 0; b < RSX_WW_HB; b++) atomic_store_explicit(&h->b[b], 0, memory_order_relaxed);
++    atomic_store_explicit(&h->n, 0, memory_order_relaxed);
++    atomic_store_explicit(&h->max_us, 0, memory_order_relaxed);
++}
++
++typedef struct rsx_ww {
++    rsx_ww_ev ev;
++    _Atomic uint32_t park_ea, park_word;   /* the park the walker waits on (RSX_WW_NONE: not parked) */
++    _Atomic uint32_t seen_put;             /* the `put` the walker last walked to (published before its own get/ref writes) */
++    _Atomic uint32_t kicked_put;           /* the last `put` value a put-watch callback kicked for (one kick per value) */
++    _Atomic uint32_t pending;              /* source bits kicked since the current wait began */
++    _Atomic uint64_t kicks[RSX_WW_NSRC];
++    _Atomic uint64_t waits, wait_ns, spurious, backstop_found, ready_at_check, ref_due;
++} rsx_ww;
++
++static inline void rsx_ww_init(rsx_ww* w)
++{
++    rsx_ww_ev_init(&w->ev);
++    atomic_init(&w->park_ea, RSX_WW_NONE); atomic_init(&w->park_word, 0); atomic_init(&w->seen_put, 0); atomic_init(&w->kicked_put, 0);
++    atomic_init(&w->pending, 0);
++    for (int i = 0; i < RSX_WW_NSRC; i++) atomic_init(&w->kicks[i], 0);
++    atomic_init(&w->waits, 0); atomic_init(&w->wait_ns, 0); atomic_init(&w->spurious, 0);
++    atomic_init(&w->backstop_found, 0); atomic_init(&w->ready_at_check, 0); atomic_init(&w->ref_due, 0);
++}
++
++/* Any thread: the walker may have work (src = RSX_WW_*). Cheap with no waiter: an RMW, a fence and a load. */
++static inline void rsx_ww_kick(rsx_ww* w, int src)
++{
++    atomic_fetch_or_explicit(&w->pending, 1u << src, memory_order_relaxed);
++    atomic_fetch_add_explicit(&w->kicks[src], 1, memory_order_relaxed);
++    rsx_ww_ev_signal(&w->ev);
++}
++
++/* Consumer side of the park and put states (the walker thread). Word before EA: a writer that reads the new EA then
++ * also reads the new word (both seq_cst). */
++static inline void rsx_ww_publish_park(rsx_ww* w, uint32_t ea, uint32_t word)
++{
++    atomic_store_explicit(&w->park_word, word, memory_order_seq_cst);
++    atomic_store_explicit(&w->park_ea, ea, memory_order_seq_cst);
++}
++static inline void rsx_ww_clear_park(rsx_ww* w) { atomic_store_explicit(&w->park_ea, RSX_WW_NONE, memory_order_seq_cst); }
++/* The walker publishes the `put` it walked to BEFORE its own writes to the control line (get, ref, a ring recycle's
++ * put), so their watch callbacks find put == seen_put and stay quiet. */
++static inline void rsx_ww_publish_put(rsx_ww* w, uint32_t put) { atomic_store_explicit(&w->seen_put, put, memory_order_seq_cst); }
++
++/* Writer side, called after the guest bytes landed (coherency watch callback, under the line's stripe lock).
++ * rd(ea) reads the guest word now. Returns 1 when it kicked. */
++static inline int rsx_ww_on_park_write(rsx_ww* w, uint32_t (*rd)(uint32_t))
++{
++    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /*FENCE_PARK*/
++    const uint32_t ea = atomic_load_explicit(&w->park_ea, memory_order_seq_cst);
++    if (ea == RSX_WW_NONE) return 0;
++    if (rd(ea) == atomic_load_explicit(&w->park_word, memory_order_seq_cst)) return 0;
++    rsx_ww_kick(w, RSX_WW_PARK_WATCH);
++    return 1;
++}
++static inline int rsx_ww_on_put_write(rsx_ww* w, uint32_t put_ea, uint32_t (*rd)(uint32_t))
++{
++    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /*FENCE_PUT*/
++    const uint32_t p = rd(put_ea);
++    if (p == atomic_load_explicit(&w->seen_put, memory_order_seq_cst)) return 0;
++    /* One kick per new value: the writer that stored `p` ran this check after its store, so it kicked (or found no
++     * waiter, and the consumer's ready() then reads `p`); a later write elsewhere on the line (a ref publish, get) while
++     * put still reads `p` adds nothing. */
++    if (atomic_exchange_explicit(&w->kicked_put, p, memory_order_seq_cst) == p) return 0;   /*PUT_ONCE*/
++    rsx_ww_kick(w, RSX_WW_PUT_WATCH);
++    return 1;
++}
++
++/* What the walker's state says right now (cellGcmSys.c gcm_ww_ready fills it after prepare). */
++typedef struct rsx_ww_view {
++    int flip_pending;         /* s_flip_pending: a flip to present */
++    int end_parked;           /* the last pass ended on the published park (rsx_ww_end_parked_rule) */
++    int end_held;             /* the last pass ended held on a semaphore or report (GCM_SEMA_ACQUIRE, GCM_REPORT_SPU_HOLD_MS) */
++    int ref_queued;           /* SET_REFERENCE values queued for publication */
++    uint32_t put, getoff;     /* guest `put` now, the walker's get */
++    uint64_t now_ns, ref_due_ns;   /* now, and the next publication slot of a queued fence */
++} rsx_ww_view;
++/* Is there work for a pass? rd(ea) reads a guest word. */
++static inline int rsx_ww_ready_rule(rsx_ww* w, const rsx_ww_view* v, uint32_t (*rd)(uint32_t))
++{
++    if (v->flip_pending) return 1;                                   /*R_FLIP*/
++    if (v->ref_queued && v->now_ns >= v->ref_due_ns) return 1;       /*R_REF*/
++    if (v->end_parked) {                                             /* only the park word's change frees a parked walker */
++        const uint32_t ea = atomic_load_explicit(&w->park_ea, memory_order_seq_cst);
++        return ea != RSX_WW_NONE && rd(ea) != atomic_load_explicit(&w->park_word, memory_order_seq_cst);   /*R_PARK*/
++    }
++    if (v->end_held) return 0;                                       /* the next kick re-checks */
++    return v->put != v->getoff;                                      /*R_PUT*/
++}
++/* The end of a pass, after every step that can move get (stuck-get resync, a ring recycle): parked only when the pass
++ * ended on the park wait AND get is still the published park. */
++static inline int rsx_ww_end_parked_rule(int ended_on_park_wait, uint32_t armed_io, uint32_t getoff)
++{
++    return ended_on_park_wait && armed_io != RSX_WW_NONE && armed_io == getoff;   /*R_ENDPARK*/
++}
++
++/* Consumer: returns 0 when ready() held at the check (no sleep), 1 after one wake. due_ns(arg) gives an absolute
++ * now_ns() time at which ready() turns true by itself (0: none), and bounds the wait to it (needs now_ns). now_ns may
++ * be NULL. The caller loops (it drains after every return, so a spurious wake costs one cheap pass). Single consumer. */
++static inline int rsx_ww_wait(rsx_ww* w, int (*ready)(void*), uint64_t (*due_ns)(void*), void* arg, uint64_t (*now_ns)(void))
++{
++    atomic_store_explicit(&w->pending, 0, memory_order_relaxed);
++    uint64_t seen = rsx_ww_ev_prepare(&w->ev);   /*PREPARE*/
++    if (ready(arg)) { rsx_ww_ev_cancel(&w->ev); atomic_fetch_add_explicit(&w->ready_at_check, 1, memory_order_relaxed); return 0; }   /*CHECK*/
++    const uint64_t t0 = now_ns ? now_ns() : 0;
++    const uint64_t due = (due_ns && now_ns) ? due_ns(arg) : 0;   /*DUE*/
++    if (due) {
++        const uint64_t n = now_ns();
++        if (!rsx_ww_ev_wait_ms(&w->ev, seen, due > n ? (uint32_t)((due - n + 999999u) / 1000000u) : 0u))
++            atomic_fetch_add_explicit(&w->ref_due, 1, memory_order_relaxed);   /* the publication slot came, no kick */
++    } else rsx_ww_ev_wait(&w->ev, seen);
++    rsx_ww_ev_cancel(&w->ev);
++    if (now_ns) atomic_fetch_add_explicit(&w->wait_ns, now_ns() - t0, memory_order_relaxed);
++    atomic_fetch_add_explicit(&w->waits, 1, memory_order_relaxed);
++    const uint32_t src = atomic_exchange_explicit(&w->pending, 0, memory_order_relaxed);
++    if (!ready(arg)) atomic_fetch_add_explicit(&w->spurious, 1, memory_order_relaxed);
++    /* Work found on a wake only the vblank backstop signalled: a would-be missed wake (the first-arm race, or a
++     * writer whose kick is still in flight; approximate by that window). */
++    else if (src == (1u << RSX_WW_VBLANK)) atomic_fetch_add_explicit(&w->backstop_found, 1, memory_order_relaxed);
++    return 1;
++}
++
++#endif

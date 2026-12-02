@@ -82,6 +82,7 @@ add_library(kz3_spu OBJECT
     kz3_ts_interp.c       # KZ3_TS_INTERP=1: TextureStreaming job (module 42) interpreted, lift vs inputs (K2, SPU pass 55)
     kz3_stall_diag.c      # KZ3_STALL_DIAG=1: SPU runs / 0x220A78 PPU waits not returned for 3 s (patch 1081, SPU pass 63)
     kz3_cpu_check.c       # KZ3_SPU_FMA: refuses to start on a CPU without AVX/FMA3, with a message (SPU pass 72)
+    kz3_sixty.c           # KZ3_SIXTY_STEP=1: physics drain on due frames + input latch in logic slots (limit > 30, host-tested)
     kz3_rail_probe.c      # KZ3_RAIL_PROBE=1: path-mover SetPath / Update / LogicStep counts (K2 Hammer rail, RE pass 114 s.2, SPU pass 52)
     # Indirect-branch fast path (musttail). The runtime library excludes it on purpose; the port compiles it
     # with its lifted SPU code (ps3recomp templates/project does the same). GCC >= 15 accepts musttail in C.

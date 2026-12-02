@@ -33,6 +33,19 @@ done
 
 [[ -z "$MAXSKIP" || "$MAXSKIP" =~ ^[0-9]+$ ]] || { echo "--max-skip needs a number" >&2; exit 2; }
 [[ -z "$SKIPALLOW" || -f "$SKIPALLOW" ]] || { echo "skip allowlist $SKIPALLOW not found" >&2; exit 2; }
+# An exact marker in the first ten lines identifies a manual check that uses a live service.
+# Keep this in sync with the live-test rule of the merge tooling.
+for list in tools/host-tests{,-extra,-private,-linux}.txt; do
+  [[ -f "$list" ]] || continue
+  while read -r t || [[ -n "$t" ]]; do
+    t="${t%$'\r'}"
+    [[ -z "$t" || "$t" == \#* || ! -f "$t" ]] && continue
+    if head -n 10 -- "$t" | grep -Fxq -e '# kz3-test: live' -e $'# kz3-test: live\r'; then
+      echo "FAIL $t (live check listed in $list)" >&2
+      exit 1
+    fi
+  done < "$list"
+done
 # Many tests read the patched toolkit (work/ps3recomp-patched, built by tools/ps3recomp-patched.sh, untracked). In a fresh
 # clone or worktree it does not exist yet. Only the stamp file is checked here (not that it matches the patch set): the
 # tests that need a patch SKIP themselves (exit 77) when it is absent, the rest may fail; the SKIP count in the summary shows it.

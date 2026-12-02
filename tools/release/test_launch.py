@@ -28,6 +28,10 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import firstrun as fr  # noqa: E402
+
+# These fixtures exercise Windows release paths; native Linux is covered by test_state_root.py.
+from unittest.mock import patch as _platform_patch
+_platform_patch("launch.on_linux", return_value=False).start()
 import launch as la  # noqa: E402
 import test_firstrun_check as tfc  # noqa: E402  (fixture: a complete update folder)
 
@@ -584,6 +588,98 @@ def main():
                   "12d neither: empty, data stays in the install folder")
         finally:
             la.known_folder = saved_kf
+        # 14: RecompLauncher (recomplauncher.json): its rules, release pass 1126. A fresh tree in the built state.
+        rtmp = os.path.join(tmp, "rl")
+        rroot, rdump, rupdate, reboot, rhdd0 = make_tree(rtmp)
+        rc_ = record(rroot, rdump, rupdate, reboot)
+        stamp(rc_)
+        check(la.decide(rroot) == ("run", ""), "14 fixture is built")
+        rdata = os.path.join(rtmp, "install", "recompdata")
+        renv = {"RECOMPLAUNCHER": "1", "RECOMPLAUNCHER_DATA": rdata, "APPDATA": os.path.join(rtmp, "AppData"),
+                "LOCALAPPDATA": os.path.join(rtmp, "Local"), "PATH": "/bin"}
+        # 14a: the folder counts only when the launcher said it is one (RECOMPLAUNCHER=1) and it is an absolute path
+        check(la.launcher_data(renv) == rdata and la.under_launcher(renv), "14a RECOMPLAUNCHER_DATA is taken")
+        for what, e in (("no RECOMPLAUNCHER", {k: v for k, v in renv.items() if k != "RECOMPLAUNCHER"}),
+                        ("RECOMPLAUNCHER=0", {**renv, "RECOMPLAUNCHER": "0"}),
+                        ("a relative folder", {**renv, "RECOMPLAUNCHER_DATA": "recompdata"}),
+                        ("an empty folder", {**renv, "RECOMPLAUNCHER_DATA": ""})):
+            check(la.launcher_data(e) == "" and la.data_dir(rroot, False, e) == os.path.join(rtmp, "AppData", la.SAVE_FOLDER),
+                  f"14a negative: {what} -> the usual folder")
+        check(la.data_dir(rroot, False, renv) == rdata and la.data_dir(rroot, True, renv) == rdata
+              and la.cache_dir(rroot, False, renv) == rdata, "14b data_dir and cache_dir are {data}")
+        # 14c: what the game gets: working folder, caches, bindings, online.ini and shared folder all in {data}; a player's own stay
+        p = printed(rroot, environ=renv)
+        e = p["env"]
+        check(p["cwd"] == rdata and e["RSX_SHADER_CACHE_DIR"] == os.path.join(rdata, "cache", "shaders")
+              and e["KZ3_KEYBINDS"] == os.path.join(rdata, "keybinds.ini")
+              and e["KZ3_NET_CONFIG"] == os.path.join(rdata, "online.ini") and e["KZ3_SHARED_DIR"] == os.path.join(rdata, "shared")
+              and p["data_rule"] == la.RL_RULE and p["version_check_due"] is False, f"14c print {p['cwd']} {e}")
+        check(p["ini"]["data_dir"] == la.ini_rel(rdata, rroot) and p["ini"]["shader_cache"] == la.ini_rel(e["RSX_SHADER_CACHE_DIR"], rroot),
+              f"14c kz3.ini paths {p['ini']['data_dir']} {p['ini']['shader_cache']}")
+        mine = printed(rroot, environ={**renv, "KZ3_NET_CONFIG": "N:/n.ini", "KZ3_SHARED_DIR": "N:/s"})["env"]
+        check("KZ3_NET_CONFIG" not in mine and "KZ3_SHARED_DIR" not in mine, "14c negative: the player's own online.ini / shared folder stay theirs")
+        penv = {"APPDATA": os.path.join(rtmp, "AppData"), "LOCALAPPDATA": os.path.join(rtmp, "Local"), "PATH": "/bin"}   # no launcher
+        plain = printed(rroot, environ=penv)["env"]
+        check("KZ3_NET_CONFIG" not in plain and "KZ3_SHARED_DIR" not in plain, "14c negative: without the launcher nothing is added")
+        # 14d: a real start: nothing leaves the install folder and {data}; the child gets the two variables; no AppData folder is made
+        calls = []
+
+        def rrun(argv, **kw):
+            calls.append((argv, kw))
+            return 0
+        vc14 = os.path.join(rroot, "logs", "version-check.txt")
+        write(vc14, "VERSION status=newer current=0.1.0 latest=v99.0.0 url=-\n")   # an old result must not be announced
+        write_ini_ = os.path.join(rroot, "kz3-install.ini")
+        write(write_ini_, "[online]\ncheck_updates = 1\n")
+        ui14, started = FakeUI([]), []
+        rc = la.main(["--root", rroot, "--portable", "--game", "Z:/x", "--update", "Z:/y"], ui=ui14, run=rrun, environ=renv,
+                     start=lambda a, **k: started.append(a), today=datetime.date(2026, 11, 26))
+        k = calls[0][1] if calls else {}
+        check(rc == 0 and k.get("cwd") == rdata and k["env"].get("KZ3_NET_CONFIG") == os.path.join(rdata, "online.ini")
+              and k["env"].get("KZ3_SHARED_DIR") == os.path.join(rdata, "shared"), f"14d game starts with {{data}} {k.get('cwd')}")
+        check(calls[0][0] == [os.path.join(rroot, "build", "kz3.exe")], f"14d --game/--update are not passed on to the game {calls[0][0]}")
+        check(os.path.isdir(os.path.join(rdata, "cache", "shaders")) and not os.path.exists(renv["APPDATA"])
+              and not os.path.exists(renv["LOCALAPPDATA"]), "14d {data}/cache/shaders made; no AppData or LocalAppData folder")
+        check(not started and not ui14.asked and not ui14.urls, f"14d no version check started, nothing announced {started} {ui14.asked}")
+        with open(os.path.join(rroot, "logs", "launcher.log"), encoding="utf-8") as f:
+            llog = f.read()
+        check("started by RecompLauncher" in llog and f"data: RecompLauncher folder ({la.RL_RULE})" in llog
+              and "ignored (the recorded folders stand)" in llog, "14d the log says it")
+        started2 = []
+        ui_nl = FakeUI([False])
+        la.main(["--root", rroot], ui=ui_nl, run=rrun, environ=penv, start=lambda a, **k: started2.append(a),
+                today=datetime.date(2026, 11, 26))
+        check(len(started2) == 1 and any("is out" in q for q in ui_nl.asked),
+              f"14d negative: without the launcher the opt-in check starts and the old result is announced {started2} {ui_nl.asked}")
+        # 14e: --switch-data does nothing under the launcher, --portable is no one-run data folder
+        ui_sw = FakeUI([True])
+        la.main(["--root", rroot, "--switch-data"], ui=ui_sw, run=rrun, environ=renv)
+        check(not ui_sw.asked and ui_sw.infos and not os.path.exists(os.path.join(rroot, la.PORTABLE_FILE)),
+              f"14e --switch-data refused under the launcher {ui_sw.infos}")
+        # 14f: --game / --update answer the first build and missing inputs, and nothing else
+        shutil.rmtree(os.path.join(rroot, "build"))
+        G, U = os.path.join(rtmp, "My Game"), os.path.join(rtmp, "upd")
+        fb = printed(rroot, ["--game", G, "--update", U], environ=renv)["build"]
+        check("--check-first" in fb and fb[fb.index("--dump") + 1] == G and fb[fb.index("--update") + 1] == U,
+              f"14f both: checked first {fb}")
+        fb = printed(rroot, ["--game=" + G], environ=renv)["build"]
+        check("--check-first" not in fb and fb[fb.index("--dump") + 1] == G and "--update" not in fb and "--interactive" in fb,
+              f"14f --game alone: offered, the console asks the rest {fb}")
+        fb = printed(rroot, [], environ=renv)["build"]
+        check("--dump" not in fb and "--update" not in fb, f"14f without them: unchanged {fb}")
+        write(os.path.join(rroot, "kz3-install.ini"), "[paths]\ndump = %s\nupdate = %s\n" % (rdump, rupdate))
+        fb = printed(rroot, ["--game", G], environ=renv)["build"]
+        check(fb[fb.index("--dump") + 1] == G and fb[fb.index("--update") + 1] == rupdate, f"14f --game wins over the installer's folder {fb}")
+        for act in ("resume", "rebuild"):
+            cmd = la.firstrun_cmd(rroot, act, {"dump": rdump, "update": rupdate, "eboot": reboot}, False, "py", G, U)
+            check("--bar" in cmd and cmd[cmd.index("--dump") + 1] == rdump and G not in cmd and U not in cmd,
+                  f"14f negative: {act} keeps the recorded folders {cmd}")
+        # 14g: --print-file writes the same JSON for a Wine test
+        out14 = os.path.join(rtmp, "report.json")
+        printed(rroot, ["--print-file", out14], environ=renv)
+        with open(out14, encoding="utf-8") as f:
+            rep14 = json.load(f)
+        check(rep14["action"] == "first-build" and rep14["data_rule"] == la.RL_RULE, f"14g --print-file {list(rep14)}")
         real = REAL_KNOWN_FOLDER("AppData")
         check(real == "" if sys.platform != "win32" else os.path.isabs(real) and os.path.isdir(real),
               f"12e real known_folder: empty off Windows, an existing absolute folder on Windows ({real!r})")

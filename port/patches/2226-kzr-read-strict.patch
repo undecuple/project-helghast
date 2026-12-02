@@ -1,0 +1,96 @@
+KZ3 patch 2226: KZR_READ_STRICT (default off, read once). The vertex fetch plan was the only renderer
+reader of guest bytes handed the raw host provider (g.guest_ptr); every other read goes through guest_ptr(), which first drains a pending
+2185 (LD_WB_DEFER) write-back store that covers the span. With LD_WB_DEFER on, a vertex span a deferred surface store targets could be read
+before the store landed. KZR_READ_STRICT=1 hands the plan ld_fetch_guest_ptr (= guest_ptr()); the choice is the pure header rsx_read_strict.h
+(rsx_read_strict_env_on, rsx_read_strict_pick). Unset or 0 = unchanged (raw provider, today's values). Prints [kzr-read] once at the switch and
+a pending-read count with the [wb-defer] summary. No pub-log (rsx_pub_touch) call: no held record kind is a vertex source (2197 note).
+Host test tools/smoke/test_kzr_read_raw.sh.
+Rebased 2026-11-24 from branch o5-7 (2aaa5482, numbered 2209 there) onto 2209-2225 as 2226: placement only. With 2218 (RSX_W0_PROBES) on, the strict
+provider goes through guest_ptr and so is counted by its guest_ptr probe as well.
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -150,6 +150,7 @@
+ #include "rsx_ceil.h"   /* KZ3 patch 2183: LD_CEIL ceiling probes (diagnostic) */
+ #include "rsx_wb_probe.h"   /* KZ3 patch 2184: LD_WB_READ / LD_WB_SKIP / LD_WB_HASH (diagnostic) */
+ #include "rsx_wb_defer.h"   /* KZ3 patch 2185: LD_WB_DEFER pending-store queue */
++#include "rsx_read_strict.h"   /* KZ3 patch 2226: KZR_READ_STRICT picks the fetch plan's guest provider */
+ #include "rsx_pub.h"   /* KZ3 patch 2197: the publisher owns the walker-side ordering; this file asserts its thread rules */
+ /* patch 2185 state (walker thread, except the published snapshot and the two SPU counters; see guest_ptr below) */
+ static rsx_wbd g_wbd;
+@@ -1824,6 +1825,25 @@
+     if (__builtin_expect(g_wbd.n != 0, 0)) ld_wbd_touch(location, offset, min_bytes, RSX_WBD_R_TOUCH);
+     return g.guest_ptr(g.guest_user, location, offset, min_bytes);
+ }
++/* Patch 2226 (KZR_READ_STRICT, default off, read once): the vertex fetch plan used to get the raw g.guest_ptr, which skips the 2185
++ * drain above. Strict hands it ld_fetch_guest_ptr, which is guest_ptr(): a pending write-back store that covers the span lands first
++ * [kzr-read] counts the plan reads that found a pending store. Off = unchanged. */
++static int g_krs_mode = -1;
++static volatile LONG g_krs_pending_reads;
++static int ld_read_strict(void)
++{
++    if (g_krs_mode < 0) {
++        g_krs_mode = rsx_read_strict_env_on(getenv("KZR_READ_STRICT")) ? 1 : 0;
++        if (g_krs_mode) fprintf(stderr, "[kzr-read] KZR_READ_STRICT=1: the vertex fetch plan reads through the drained provider\n");
++    }
++    return g_krs_mode;
++}
++static const u8* ld_fetch_guest_ptr(void* user, u32 location, u32 offset, u32 min_bytes)
++{
++    (void)user;
++    if (__builtin_expect(g_wbd.n != 0, 0)) InterlockedIncrement(&g_krs_pending_reads);
++    return guest_ptr(location, offset, min_bytes);
++}
+ static u64 fnv1a(const void* data, u32 n, u64 h);
+ static u64 ld_dump_surface_ppm(const char* path, const surface_t* surface);
+ static u64 live_legacy_pso_key(void);
+@@ -12442,7 +12462,7 @@
+     dc.layout = *layout;
+     rsx_vertex_fetch_plan_init(
+         &dc.fetch_plan, &g.rsx, layout,
+-        (rsx_vertex_guest_ptr_fn)g.guest_ptr, g.guest_user);
++        (rsx_vertex_guest_ptr_fn)rsx_read_strict_pick(ld_read_strict(), (rsx_rs_ptr_fn)g.guest_ptr, ld_fetch_guest_ptr), g.guest_user);   /* patch 2226 */
+     rsx_vertex_fetch_plan_set_inline(&dc.fetch_plan, &g.rsx, dc.inl, dc.inl_bytes);
+     rsx_vertex_fetch_plan_prepare(&dc.fetch_plan, dc.refs, dc.n_refs);
+     for (u32 slot = 0; slot < layout->count; slot++) {
+@@ -20660,6 +20680,7 @@
+         rsx_wbd_fmt(&g_wbd, g_ld_frames, line, sizeof line);
+         fprintf(stderr, "%s\n", line);
+         const rsx_wbd_ver* v = &g_wbd.ver;
++        if (g_krs_mode > 0) fprintf(stderr, "[kzr-read] strict: fetch-plan reads with a store pending=%ld\n", (long)g_krs_pending_reads);   /* patch 2226 */
+         for (u32 k = 0; k < v->nfirst; k++) fprintf(stderr, "[wb-defer] mismatch #%u surface 0x%08X offset %u\n", k, v->first[k].tag, v->first[k].off);
+         fprintf(stderr, "[wb-defer] 4097: releases_deferred=%u labels_held=%llu labels_published=%llu by usercmd=%llu flip=%llu slot=%llu full=%llu touch=%llu nv0039=%llu nosubmit=%llu other=%llu (the 0x4A label store goes out after its bytes landed; held=published must hold)\n",
+                 g_wbd_rel4097, (unsigned long long)g_wbd_hold.held, (unsigned long long)g_wbd_hold.published,
+
+diff --git a/libs/video/rsx_read_strict.h b/libs/video/rsx_read_strict.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_read_strict.h
+@@ -0,0 +1,26 @@
++/* KZ3 patch 2226 (KZR_READ_STRICT): which guest-byte provider the vertex fetch plan is handed.
++ *
++ * Every renderer read of guest bytes goes through guest_ptr() in rsx_live_draw.c, which first drains a pending 2185 write-back store
++ * (LD_WB_DEFER) that covers the span. The vertex fetch plan was the one reader that got the raw host provider (g.guest_ptr) instead,
++ * so with LD_WB_DEFER on a vertex span that an earlier surface write-back targets could be read before the store landed (design
++ * With KZR_READ_STRICT=1 the plan gets the draining provider. Default off: the plan keeps the raw provider
++ * and today's values. Pure C, no D3D12; host test tools/smoke/test_kzr_read_raw.sh.
++ */
++#ifndef RSX_READ_STRICT_H
++#define RSX_READ_STRICT_H
++#include <stdint.h>
++
++typedef const uint8_t* (*rsx_rs_ptr_fn)(void* user, uint32_t location, uint32_t offset, uint32_t min_bytes);
++
++/* KZR_READ_STRICT: unset, "" or "0" = off; anything else = on. Read once by the caller. */
++static inline int rsx_read_strict_env_on(const char* v)
++{
++    return v && v[0] && v[0] != '0';
++}
++
++/* The provider the fetch plan reads through: the draining one when strict, else the raw one. */
++static inline rsx_rs_ptr_fn rsx_read_strict_pick(int strict, rsx_rs_ptr_fn raw, rsx_rs_ptr_fn draining)
++{
++    return strict ? draining : raw;
++}
++#endif

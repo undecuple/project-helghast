@@ -185,9 +185,10 @@ int main(void)
       memset(g_mem[1] + 0x30000, 0, 0x10000); check(&pm, "fp-no-end", 0, 1, 0x30000, 1); check(&pm, "fp-no-end", 0, 1, 0x30000, 1);
       check(&pm, "fp-unmapped", 0, 1, ARENA - 8, 1);
     }
-    /* 5. fuzz: random programs rewritten at random addresses with direct-mapped conflicts, all N, verify mode on and off */
-    for (int vm = 0; vm < 2; vm++) for (uint32_t n = 1; n <= 16; n *= 2) {
-        rsx_pm_init(&pm, n, vm);
+    /* 5. fuzz: random programs rewritten at random addresses with direct-mapped conflicts, all N, verify mode on and off,
+     * second level (patch 2282) off and on */
+    for (int l2 = 0; l2 < 2; l2++) for (int vm = 0; vm < 2; vm++) for (uint32_t n = 1; n <= 16; n *= 2) {
+        rsx_pm_init(&pm, n, vm); if (l2) rsx_pm_l2_enable(&pm);
         static uint8_t pf[40][2048], pvp[40][2048]; static uint32_t pfn[40], pvn[40];
         for (int i = 0; i < 40; i++) { pfn[i] = 4 + rnd() % 60; pvn[i] = 3 + rnd() % 120; make_fp(pf[i], pfn[i], 1); make_vp(pvp[i], pvn[i], 1); }
         for (int it = 0; it < 6000; it++) {
@@ -197,6 +198,43 @@ int main(void)
             check(&pm, "fuzz", vs, 1, fo, mode_of[rnd() & 1]);
         }
         if (vm && pm.mismatch) { printf("[FAIL] verify mode reported %llu mismatches on honest data\n", (unsigned long long)pm.mismatch); g_fail++; }
+        if (l2 && n <= 4 && pm.l2_fp_hit + pm.l2_vp_hit == 0) { printf("[FAIL] fuzz n=%u: second level never hit\n", n); g_fail++; }
+    }
+    /* 5b. patch 2282: capacity. 200 programs (more than 16 L1 slots), each at its own address, cycled; then the same
+     * programs copied to other addresses (the ring: same content, new place); then one-instruction programs, then rewrites. */
+    {
+        enum { NPROG = 200 };
+        static uint8_t cf[NPROG][1024], cv[NPROG][1024]; static uint32_t cfn[NPROG], cvn[NPROG];
+        for (int i = 0; i < NPROG; i++) { cfn[i] = (i % 17 == 0) ? 1 : 2 + rnd() % 40; cvn[i] = (i % 19 == 0) ? 1 : 2 + rnd() % 60; make_fp(cf[i], cfn[i], 1); make_vp(cv[i], cvn[i], 1); }
+        for (int l2 = 0; l2 < 2; l2++) {
+            rsx_pm_init(&pm, 16, 0); if (l2) rsx_pm_l2_enable(&pm);
+            for (int round = 0; round < 6; round++) {
+                for (int i = 0; i < NPROG; i++) {
+                    const uint32_t fo = 0x80000 + (uint32_t)((i + round * 7) % NPROG) * 0x400;   /* a different address each round */
+                    memcpy(g_mem[1] + fo, cf[i], cfn[i] * 16);
+                    memset(g_mem[1] + fo + cfn[i] * 16, round & 1 ? 0xA5 : 0x00, 64);   /* the bytes after the program change too */
+                    const uint32_t vs = (uint32_t)(i % 7) * 20;
+                    memcpy(g_vp + vs * 16, cv[i], cvn[i] * 16);
+                    check(&pm, l2 ? "capacity-l2" : "capacity", vs, 1, fo, mode_of[round & 1]);
+                }
+            }
+            const uint64_t l1 = pm.fp_hit + pm.vp_hit, l2h = pm.l2_fp_hit + pm.l2_vp_hit, ms = pm.fp_miss + pm.vp_miss;
+            printf("[test_pso_memo] capacity l2=%d: l1 hits %llu, l2 hits %llu, misses %llu, l2 mem %llu B\n", l2, (unsigned long long)l1,
+                   (unsigned long long)l2h, (unsigned long long)ms, (unsigned long long)pm.l2_mem);
+            if (l2 && l2h < 500) { printf("[FAIL] capacity: second level hit only %llu times\n", (unsigned long long)l2h); g_fail++; }
+            if (!l2 && l2h) { printf("[FAIL] capacity: second level off but %llu hits\n", (unsigned long long)l2h); g_fail++; }
+            if (l2 && pm.l2_mem > (uint64_t)RSX_PM_L2_SETS * RSX_PM_L2_WAYS * (sizeof(rsx_pm_fp) + sizeof(rsx_pm_vp))) { printf("[FAIL] L2 memory not bounded\n"); g_fail++; }
+        }
+        /* a rewrite of a program that L2 holds: same address, other bytes, and the same first 32 bytes with a different tail */
+        rsx_pm_init(&pm, 1, 0); rsx_pm_l2_enable(&pm);
+        static uint8_t t1[2048], t2[2048];
+        make_fp(t1, 10, 1); memcpy(t2, t1, 10 * 16); t2[9 * 16 + 1] &= ~1u; { static uint8_t ex[256]; make_fp(ex, 4, 1); memcpy(t2 + 160, ex, 64); }   /* same head, longer, other tail */
+        memcpy(g_mem[1] + 0xC0000, t1, 160); check(&pm, "l2-tail", 0, 1, 0xC0000, 1);
+        memcpy(g_mem[1] + 0xC1000, t2, 224); check(&pm, "l2-tail", 0, 1, 0xC1000, 1);   /* L1 (1 slot) evicts t1 into L2 */
+        memcpy(g_mem[1] + 0xC1000, t1, 160); memset(g_mem[1] + 0xC1000 + 160, 0, 64); check(&pm, "l2-tail", 0, 1, 0xC1000, 1);
+        memcpy(g_mem[1] + 0xC0000, t2, 224); check(&pm, "l2-tail", 0, 1, 0xC0000, 1);
+        for (int i = 0; i < 8; i++) { check(&pm, "l2-tail", 0, 1, (i & 1) ? 0xC0000 : 0xC1000, 1); }
+        /* the L2 buffer of a program is never read for a different program: poison the guest bytes after each hit */
     }
     printf("[test_pso_memo] %d checks, %d failures\n", g_checks, g_fail);
     if (g_fail) return 1;

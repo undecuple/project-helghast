@@ -212,6 +212,15 @@ static uint8_t* psarc_read(ovl_psarc* a, uint32_t idx, size_t* len)
     const ovl_entry* e = &a->e[idx];
     uint8_t* out = (uint8_t*)malloc(e->size ? (size_t)e->size : 1);
     uint8_t* in = (uint8_t*)malloc(a->block_size);
+    {   /* KZ3_PSARC_PAR (RE-08): block-parallel inflate; FALLBACK reruns the serial walk below, ERROR fails like it would */
+        const int w = g_cfg.par_read ? g_cfg.par_workers : 0;
+        if (w >= 2 && out && e->size) {
+            const int r = g_cfg.par_read(a->f, e->offset, a->blocks, a->nblocks, e->block, a->block_size, e->size,
+                                             g_cfg.inflate, w, out);
+            if (r == 0) { free(in); *len = (size_t)e->size; return out; }
+            if (r < 0) goto fail;                       /* 1 = fallback to the serial walk */
+        }
+    }
     if (!out || !in || kz3_sf_seek(a->f, (int64_t)e->offset) != 0) goto fail;
     size_t got = 0;
     for (uint32_t b = e->block; got < e->size; b++) {

@@ -1,0 +1,1064 @@
+KZ3 patch 2223: LD_EMIT_SPLIT=1 splits the live draw sink into prepare and emit through a draw packet (default off; off = unchanged).
+New libs/video/rsx_draw_packet.h (pure C, no D3D12 types): ldp_packet (ops: barrier, clear RTV/DSV, render-target bind, state bind, occlusion query, draw; plus the
+values the binds read), the backend vtable (ldp_backend), ldp_emit (checks the view generation, resolves the per-list caps, counts), be_null (op-stream hash and call
+log for host tests and L2), ldp_vring (private RTV/DSV copy ring), ldp_cursor/ldp_latch (the vertex/index cursors latched at commit), ldp_oqt (occlusion-query chunk
+tracker). rsx_live_draw.c: the tail of sink_end_impl is the prepare half: every decision and g.* write stays where it was, and each list call becomes a packet op under
+`split` (the legacy call stays in the else branch and is the oracle); ld_draw_emit replays the packet through be_d3d12 (ldb_*) at the legacy draw position; the return
+transitions are a second packet; sink_clear_impl's two clears go through one-op packets. The RTV/DSV a packet binds are private copies in CPU-only rings (ld_pv_view,
+LD_PV_RTV_N/LD_PV_DSV_N) stamped with g_ld_view_gen (bumped at the four RTV/DSV create sites through LD_VIEW_INVALIDATE); a ring wrap invalidates the state memo.
+The ring cursors are latched at commit (after the last drop) and advanced there; the legacy advance at the end is skipped under split. Query Begin/End are checked
+to land in one chunk (g_ld_chunk advances at every list Reset; [emit-bad] if not). Depth bounds and per-face stencil refs read g_ld_list_caps[list_id], filled in
+ld_caps_init beside the list. ld_blend_floats is a copy of the blend-colour decode for the packet (ld_set_blend_factor is untouched: test_blend_color2.sh cuts it out). Forced serial (ld_emit_split_on() = 0) while LD_GEOM_CAPTURE's gc_bind or the GPU timing
+stamps are on (they record into the list at the draw position). Not kept under split: the perf sub-bucket timers of the barrier, render-target and descriptor-table
+segments, and the LD_RS_LOG print. [emit] stat line at the first flip with packets and every 600th. Host test tools/smoke/test_draw_emit_calllog.sh (call log against the
+serial path, be_null, view_gen, OQ chunks, per-list caps, cursor latch, ring; a negative control for each; structure checks on rsx_live_draw.c). Not run: Proton, GPU, kz3.exe.
+Rebased 2026-11-24 from branch o5-4 (740b1826, numbered 2209 there) onto patches 2209-2219 as 2223: patch 2217 moved the chunk submit's Close/Execute/Signal
+into ld_submit_core, so the chunk counter (g_ld_chunk++) now follows the list Reset in ld_submit_nowait_body; every other hunk is placement only.
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -36,6 +36,7 @@
+ #include "rsx_ui_provenance.h"
+ #include "rsx_cb_reuse.h"
+ #include "rsx_const_delta.h"   /* patch 2216 */
++#include "rsx_draw_packet.h"   /* patch 2223 */
+ #include "ps3emu/yz_runtime_config.h"
+ #include "ps3emu/yz_frontier_trace.h"
+ #include "ps3emu/log_first.h"
+@@ -2070,6 +2071,9 @@
+     void* list8;             /* ID3D12GraphicsCommandList8 (no MinGW declaration; see ld_set_stencil_refs) */
+     int logged_face_fallback;
+ } g_ld_caps;
++/* Patch 2223 (M9): the capabilities of the command list a packet records into, filled where the list is created (ld_caps_init), never read
++ * from g_ld_caps by the emit side. Index = ldp_packet.list_id (0 = the walker's list g.list). */
++static ldp_list_caps g_ld_list_caps[LDP_MAX_LISTS];
+ 
+ static void decode_render_state(render_state_t* rs)
+ {
+@@ -2315,6 +2319,7 @@
+ static void ld_caps_init(void)
+ {
+     memset(&g_ld_caps, 0, sizeof(g_ld_caps));
++    memset(g_ld_list_caps, 0, sizeof(g_ld_list_caps));   /* patch 2223 */
+     if (getenv("LD_NO_PSO_STREAM")) {
+         fprintf(stderr, "[caps] LD_NO_PSO_STREAM: depth bounds and per-face stencil masks off\n");
+         return;
+@@ -2338,6 +2343,8 @@
+     g_ld_caps.depth_bounds = g_ld_caps.dev2 && g_ld_caps.list1 && have_o2 && o2.DepthBoundsTestSupported;
+     g_ld_caps.per_face_stencil = g_ld_caps.dev2 && g_ld_caps.list8 && have_o14 &&
+                                  o14.IndependentFrontAndBackStencilRefMaskSupported;
++    g_ld_list_caps[0].list1 = g_ld_caps.list1; g_ld_list_caps[0].list8 = g_ld_caps.list8;   /* patch 2223: this list's caps */
++    g_ld_list_caps[0].depth_bounds = g_ld_caps.depth_bounds; g_ld_list_caps[0].per_face_stencil = g_ld_caps.per_face_stencil;
+     D3D12_FEATURE_DATA_D3D12_OPTIONS13 o13;
+     memset(&o13, 0, sizeof(o13));
+     g_ld_alpha_factor = SUCCEEDED(g.dev->lpVtbl->CheckFeatureSupport(
+@@ -2374,6 +2381,20 @@
+     }
+     g.list->lpVtbl->OMSetBlendFactor(g.list, f);
+ }
++/* Patch 2223: the same decode for the draw packet (the packet carries the floats; the list call is emit's). ld_set_blend_factor above stays
++ * byte for byte as it was: test_blend_color2.sh cuts it out of this file. */
++static void ld_blend_floats(int fp16, float f[4])
++{
++    const u32 c = rsx_dsp_reg(&g.rsx, M_BLEND_COLOR);
++    if (fp16) {
++        const u32 c2 = rsx_dsp_reg(&g.rsx, M_BLEND_COLOR2);
++        f[0] = ld_half(c & 0xFFFFu); f[1] = ld_half(c >> 16);
++        f[2] = ld_half(c2 & 0xFFFFu); f[3] = ld_half(c2 >> 16);
++    } else {
++        f[0] = (float)((c >> 16) & 0xFFu) / 255.0f; f[1] = (float)((c >> 8) & 0xFFu) / 255.0f;
++        f[2] = (float)(c & 0xFFu) / 255.0f;         f[3] = (float)(c >> 24) / 255.0f;
++    }
++}
+ 
+ /* Front and back stencil reference. Two-sided stencil has its own back reference (0x354); without
+  * ID3D12GraphicsCommandList8 both faces use the front one. */
+@@ -2574,6 +2595,11 @@
+     if (on < 0) on = getenv("LD_NO_STATE_MEMO") ? 0 : 1;
+     return on;
+ }
++/* KZ3 patch 2223: a render-target or depth view was (re)written in the live heaps. g_ld_view_gen is stamped into every draw packet
++ * (LD_EMIT_SPLIT=1); the packet's private copies are made at that generation, and emit counts a mismatch. The memo goes with it. */
++static u32 g_ld_view_gen = 1;
++static u32 g_ld_chunk = 1;   /* the command list generation: advances at every list Reset; a query must end in the chunk it began in */
++#define LD_VIEW_INVALIDATE() ((void)g_ld_view_gen++, LD_SM_INVALIDATE())
+ /* KZ3 patch 2045: texture units the current fragment program never samples (patch 2042's mask) get no SRV and
+  * no sampler (SRV_WHITE / SMP_DEFAULT) instead of the stale texture left bound on them: the sampler table then
+  * varies only with the sampled units, so the 128-table shader-visible sampler ring (D3D12's 2,048-descriptor
+@@ -3815,7 +3841,7 @@
+           if (g.calloc) g.calloc->lpVtbl->Reset(g.calloc);   /* patch 2053 */
+           ld_fx_add(LD_FX_ALLOC, fx); }
+         { LD_FX_T0(fx);
+-          g.list->lpVtbl->Reset(g.list, g.alloc, NULL); LD_SM_INVALIDATE(); ld_gt_begin();   /* patches 2045, 2052 */
++          g.list->lpVtbl->Reset(g.list, g.alloc, NULL); LD_SM_INVALIDATE(); g_ld_chunk++; ld_gt_begin();   /* patches 2045, 2052 */
+           ld_fx_add(LD_FX_LIST, fx); }
+         ld_fx_frame_end();
+         if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_smp_reset(&g_rsx_w0, RSX_W0_RC_PRESENT);   /* patch 2218 */
+@@ -3846,7 +3872,7 @@
+     if (g.calloc) g.calloc->lpVtbl->Reset(g.calloc);   /* patch 2053 */
+     ld_fx_add(LD_FX_ALLOC, fx); }
+     { LD_FX_T0(fx);
+-    g.list->lpVtbl->Reset(g.list, g.alloc, NULL); LD_SM_INVALIDATE(); ld_gt_begin();   /* patches 2045, 2052 */
++    g.list->lpVtbl->Reset(g.list, g.alloc, NULL); LD_SM_INVALIDATE(); g_ld_chunk++; ld_gt_begin();   /* patches 2045, 2052 */
+     ld_fx_add(LD_FX_LIST, fx); }
+     if (reason == LD_FLUSH_PRESENT) ld_fx_frame_end();
+     ld_ring_reset(RR_SITE_FLUSH, rsx_rr_site_mask(RR_SITE_FLUSH));   /* patch 2217: the upload ring */
+@@ -7138,7 +7164,7 @@
+ #endif
+     ld_surface_note_write(slot, LD_SURFACE_WRITE_CREATE);
+     /* RTVs for surfaces live above the swap-chain backbuffer RTVs */
+-    LD_SM_INVALIDATE(), g.dev->lpVtbl->CreateRenderTargetView(g.dev, s->tex,
++    LD_VIEW_INVALIDATE(), g.dev->lpVtbl->CreateRenderTargetView(g.dev, s->tex,
+         NULL, rtv_handle(LD_SWAP_BUFFERS + slot));
+     srv_write(SRV_SURFACE_BASE + slot, s->tex);
+     if (slot == g.n_surfaces) g.n_surfaces++;
+@@ -8011,7 +8037,7 @@
+     D3D12_DEPTH_STENCIL_VIEW_DESC dsvd = {0};
+     dsvd.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+     dsvd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+-    LD_SM_INVALIDATE(), g.dev->lpVtbl->CreateDepthStencilView(
++    LD_VIEW_INVALIDATE(), g.dev->lpVtbl->CreateDepthStencilView(
+         g.dev, z->tex, &dsvd, dsv_handle(1 + slot));
+ 
+     /* D3D12 forbids a partial CopyTextureRegion from a depth/stencil
+@@ -15228,9 +15254,13 @@
+     return -1;
+ }
+ 
++static ldp_oqt g_ld_oqt;   /* patch 2223: a query must end in the chunk it began in (counted; ldp_oqt_end) */
+ static void ld_oq_close(void)
+ {
+     if (!g_oq.open) return;
++    if (!ldp_oqt_end(&g_ld_oqt, g_ld_chunk) && g_ld_oqt.split <= 8)
++        fprintf(stderr, "[emit-bad] occlusion query %llu began in chunk %u, ended in chunk %u\n",
++                (unsigned long long)g_oq.open_serial, g_ld_oqt.chunk, g_ld_chunk);
+     g.list->lpVtbl->EndQuery(g.list, g_oq.heap, D3D12_QUERY_TYPE_OCCLUSION,
+                              (UINT)(g_oq.open_serial % LD_OQ_N));
+     g_oq.last_serial = g_oq.open_serial;
+@@ -15308,6 +15338,7 @@
+     if (g.rsx.regs[0x17CCu >> 2] && !g_oq.open) {
+         g.list->lpVtbl->BeginQuery(g.list, g_oq.heap, D3D12_QUERY_TYPE_OCCLUSION,
+                                    (UINT)(g_oq.serial % LD_OQ_N));
++        ldp_oqt_begin(&g_ld_oqt, g_ld_chunk, (u32)g_oq.serial);   /* patch 2223 */
+         g_oq.open = 1; g_oq.open_serial = g_oq.serial++; g_oq.segs++; g_oq.n_segments++;
+     }
+     return ret;
+@@ -15319,6 +15350,307 @@
+         g.list->lpVtbl->SetPredication(g.list, NULL, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+ }
+ 
++/* ===========================================================================================================================
++ * KZ3 patch 2223: LD_EMIT_SPLIT=1 splits the draw sink into prepare and emit.
++ *
++ * Prepare is the tail of sink_end_impl: it makes every decision and every g.* write exactly where it always did, and records what the
++ * draw does to the command list as a packet (rsx_draw_packet.h) instead of calling g.list. Emit (ld_draw_emit, below) replays the
++ * packet through be_d3d12 inline, at the legacy draw position, with today's values. The legacy calls stay in the `else` of each
++ * `split` test and are the oracle (LD_EMIT_SPLIT=0 is byte-identical to before).
++ *
++ *  - the RTV/DSV a packet binds are private copies in a CPU-only ring (ld_pv_view), stamped with g_ld_view_gen;
++ *  - the vertex/index cursors are latched at commit (ldp_latch), after the last drop, and advanced there;
++ *  - the occlusion-query ops go through the packet, BeginQuery/EndQuery are checked to land in one chunk (ldp_oqt);
++ *  - depth bounds and per-face stencil refs read the caps of the list the packet records into (g_ld_list_caps), not g_ld_caps.
++ * Diagnostics that record into the list at the draw position (LD_GEOM_CAPTURE's gc_bind, the GPU timing stamps) keep the serial
++ * path: ld_emit_split_on() is 0 while they are on. Perf sub-bucket timers of the bar/omrt/srvtbl segments are not kept under split.
++ * =========================================================================================================================== */
++#define LD_PV_RTV_N 256u
++#define LD_PV_DSV_N 64u
++static ldp_packet g_ld_pk, g_ld_pk2;
++static u64 g_ld_pk_seq;
++static ldp_emit_stats g_ld_emit_st;
++static ldp_backend g_ld_be;
++static ldp_vring g_ld_rtvring, g_ld_dsvring;
++static ID3D12DescriptorHeap *g_ld_prtv_heap, *g_ld_pdsv_heap;
++static u32 g_ld_emit_ring_fail;
++
++static D3D12_RESOURCE_STATES ldb_state(int u)
++{
++    switch (u) {
++    case LDP_U_SHADER_READ:  return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    case LDP_U_PREDICATION:  return D3D12_RESOURCE_STATE_PREDICATION;
++    case LDP_U_COPY_DEST:    return D3D12_RESOURCE_STATE_COPY_DEST;
++    default:                 return D3D12_RESOURCE_STATE_RENDER_TARGET;
++    }
++}
++static void ldb_barrier(void* u, uint32_t surf, int from, int to)
++{
++    (void)u;
++    D3D12_RESOURCE_BARRIER b = {0};
++    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    b.Transition.pResource = g.surfaces[surf].tex;
++    b.Transition.StateBefore = ldb_state(from);
++    b.Transition.StateAfter = ldb_state(to);
++    g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
++}
++static void ldb_clear_rtv(void* u, const ldp_op* o)
++{
++    (void)u;
++    D3D12_CPU_DESCRIPTOR_HANDLE h; h.ptr = (SIZE_T)o->view.h;
++    D3D12_RECT rc = { (LONG)o->rc[0], (LONG)o->rc[1], (LONG)o->rc[2], (LONG)o->rc[3] };
++    g.list->lpVtbl->ClearRenderTargetView(g.list, h, o->f, o->n_rect, o->n_rect ? &rc : NULL);
++}
++static void ldb_clear_dsv(void* u, const ldp_op* o)
++{
++    (void)u;
++    D3D12_CPU_DESCRIPTOR_HANDLE h; h.ptr = (SIZE_T)o->view.h;
++    D3D12_RECT rc = { (LONG)o->rc[0], (LONG)o->rc[1], (LONG)o->rc[2], (LONG)o->rc[3] };
++    D3D12_CLEAR_FLAGS cf = (D3D12_CLEAR_FLAGS)0;
++    if (o->flags & 1u) cf = (D3D12_CLEAR_FLAGS)(cf | D3D12_CLEAR_FLAG_DEPTH);
++    if (o->flags & 2u) cf = (D3D12_CLEAR_FLAGS)(cf | D3D12_CLEAR_FLAG_STENCIL);
++    g.list->lpVtbl->ClearDepthStencilView(g.list, h, cf, o->f[0], (UINT8)o->b, o->n_rect, o->n_rect ? &rc : NULL);
++}
++static void ldb_bind_rt(void* u, const ldp_packet* p)
++{
++    (void)u;
++    const int sm_on = ld_state_memo_on();
++    if (sm_on && g_ld_sm.gen != g_ld_sm_gen) { memset(&g_ld_sm, 0, sizeof g_ld_sm); g_ld_sm.gen = g_ld_sm_gen; }
++    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[4], dsv; dsv.ptr = (SIZE_T)p->dsv.h;
++    const u32 n_mrt = p->n_mrt; const int have_dsv = p->have_dsv;
++    for (u32 r = 0; r < n_mrt; r++) rtvs[r].ptr = (SIZE_T)p->rtv[r].h;
++    int same = sm_on && g_ld_sm.n_mrt == n_mrt && g_ld_sm.have_dsv == have_dsv && (!have_dsv || g_ld_sm.dsv == dsv.ptr);
++    for (u32 r = 0; same && r < n_mrt; r++) if (g_ld_sm.rtv[r] != rtvs[r].ptr) same = 0;
++    if (!same) {
++        g.list->lpVtbl->OMSetRenderTargets(g.list, n_mrt, rtvs, FALSE, have_dsv ? &dsv : NULL);
++        g_ld_sm.n_mrt = n_mrt; g_ld_sm.have_dsv = have_dsv; g_ld_sm.dsv = have_dsv ? dsv.ptr : 0;
++        for (u32 r = 0; r < n_mrt; r++) g_ld_sm.rtv[r] = rtvs[r].ptr;
++    } else if (rsx_perf_walk_on()) rsx_perf_add(RSX_PERF_W_D_SM_HIT_N, 1);
++}
++static void ldb_bind_state(void* u, const ldp_packet* p, const ldp_list_caps* caps)
++{
++    (void)u;
++    const int sm_on = ld_state_memo_on();
++    if (sm_on && g_ld_sm.gen != g_ld_sm_gen) { memset(&g_ld_sm, 0, sizeof g_ld_sm); g_ld_sm.gen = g_ld_sm_gen; }
++    ID3D12DescriptorHeap* heaps[] = {g.srv_heap, g.smp_heap};
++    if (!sm_on || g_ld_sm.h0 != heaps[0] || g_ld_sm.h1 != heaps[1]) {
++        g.list->lpVtbl->SetDescriptorHeaps(g.list, 2, heaps);
++        g_ld_sm.h0 = heaps[0]; g_ld_sm.h1 = heaps[1];
++    }
++    ID3D12PipelineState* pso = (ID3D12PipelineState*)(uintptr_t)p->pso;
++    if (!sm_on || g_ld_sm.pso != pso) { g.list->lpVtbl->SetPipelineState(g.list, pso); g_ld_sm.pso = pso; }
++    if (!sm_on || !g_ld_sm.rootsig) { g.list->lpVtbl->SetGraphicsRootSignature(g.list, g.rootsig_x); g_ld_sm.rootsig = 1; }
++    g.list->lpVtbl->SetGraphicsRootConstantBufferView(g.list, 0, p->cb_va);
++    if (p->have_ps_cb) g.list->lpVtbl->SetGraphicsRootConstantBufferView(g.list, 4, p->ps_cb_va);
++    D3D12_GPU_DESCRIPTOR_HANDLE t; t.ptr = p->srv_table; g.list->lpVtbl->SetGraphicsRootDescriptorTable(g.list, 1, t);
++    t.ptr = p->smp_table; g.list->lpVtbl->SetGraphicsRootDescriptorTable(g.list, 2, t);
++    if (p->have_vtex) { t.ptr = p->vtex_table; g.list->lpVtbl->SetGraphicsRootDescriptorTable(g.list, 3, t); }
++    D3D12_VIEWPORT dvp = {0, 0, p->vp_w, p->vp_h, 0.0f, 1.0f};
++    D3D12_RECT sc = { (LONG)p->sc[0], (LONG)p->sc[1], (LONG)p->sc[2], (LONG)p->sc[3] };
++    g.list->lpVtbl->RSSetViewports(g.list, 1, &dvp);
++    g.list->lpVtbl->RSSetScissorRects(g.list, 1, &sc);
++    /* stencil reference: per-face only where this list has it (the caps are the packet's list's, not g_ld_caps) */
++    if (p->stencil_back != p->stencil_front && caps->per_face_stencil && caps->list8) {
++        enum { LD_LIST7_SLOTS = sizeof(ID3D12GraphicsCommandList7Vtbl) / sizeof(void*) };
++        void** vtbl = *(void***)caps->list8;
++        ((ld_om_set_front_back_ref_fn)vtbl[LD_LIST7_SLOTS])(caps->list8, p->stencil_front, p->stencil_back);
++    } else {
++        if (p->stencil_back != p->stencil_front && !g_ld_caps.logged_face_fallback++)
++            fprintf(stderr, "[stencil] back reference %02X != front %02X; device has no per-face reference, "
++                    "using the front one\n", p->stencil_back, p->stencil_front);
++        g.list->lpVtbl->OMSetStencilRef(g.list, p->stencil_front);
++    }
++    g.list->lpVtbl->OMSetBlendFactor(g.list, p->blend);
++    if (p->db_on && caps->depth_bounds && caps->list1)
++        ((ID3D12GraphicsCommandList1*)caps->list1)->lpVtbl->OMSetDepthBounds((ID3D12GraphicsCommandList1*)caps->list1, p->db_lo, p->db_hi);
++    if (p->have_vb) {
++        D3D12_VERTEX_BUFFER_VIEW vbv;
++        vbv.BufferLocation = p->vb_va; vbv.StrideInBytes = p->vb_stride; vbv.SizeInBytes = p->vb_size;
++        g.list->lpVtbl->IASetVertexBuffers(g.list, 0, 1, &vbv);
++    }
++    if (p->have_vg) {
++        g.list->lpVtbl->SetGraphicsRootShaderResourceView(g.list, p->vg_root, p->vg_va0);
++        g.list->lpVtbl->SetGraphicsRootShaderResourceView(g.list, p->vg_root + 1, p->vg_va1);
++    }
++    g.list->lpVtbl->IASetPrimitiveTopology(g.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++}
++static void ldb_oq_pred_state(void* u, int copy_dest)
++{
++    (void)u;
++    D3D12_RESOURCE_BARRIER b = {0};
++    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    b.Transition.pResource = g_oq.pred;
++    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    b.Transition.StateBefore = copy_dest ? D3D12_RESOURCE_STATE_PREDICATION : D3D12_RESOURCE_STATE_COPY_DEST;
++    b.Transition.StateAfter  = copy_dest ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_PREDICATION;
++    g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
++}
++static void ldb_oq_resolve(void* u, uint32_t serial, uint32_t slot)
++{
++    (void)u;
++    g.list->lpVtbl->ResolveQueryData(g.list, g_oq.heap, D3D12_QUERY_TYPE_OCCLUSION, (UINT)(serial % LD_OQ_N), 1, g_oq.pred, (UINT64)slot * 8u);
++}
++static void ldb_oq_set_pred(void* u, uint32_t slot)
++{
++    (void)u;
++    g.list->lpVtbl->SetPredication(g.list, g_oq.pred, (UINT64)slot * 8u, D3D12_PREDICATION_OP_EQUAL_ZERO);
++}
++static void ldb_oq_begin(void* u, uint32_t serial)
++{
++    (void)u;
++    g.list->lpVtbl->BeginQuery(g.list, g_oq.heap, D3D12_QUERY_TYPE_OCCLUSION, (UINT)(serial % LD_OQ_N));
++    ldp_oqt_begin(&g_ld_oqt, g_ld_chunk, serial);
++}
++static void ldb_oq_pred_clear(void* u) { (void)u; g.list->lpVtbl->SetPredication(g.list, NULL, 0, D3D12_PREDICATION_OP_EQUAL_ZERO); }
++static void ldb_oq_end(void* u, uint32_t serial)
++{
++    (void)u;
++    g.list->lpVtbl->EndQuery(g.list, g_oq.heap, D3D12_QUERY_TYPE_OCCLUSION, (UINT)(serial % LD_OQ_N));
++}
++static void ldb_draw(void* u, const ldp_packet* p)
++{
++    (void)u;
++    if (p->indexed) {
++        D3D12_INDEX_BUFFER_VIEW ibv;
++        ibv.BufferLocation = p->ib_va; ibv.SizeInBytes = p->ib_size; ibv.Format = DXGI_FORMAT_R32_UINT;
++        g.list->lpVtbl->IASetIndexBuffer(g.list, &ibv);
++        g.list->lpVtbl->DrawIndexedInstanced(g.list, p->n_tri, 1, 0, 0, 0);
++    } else {
++        g.list->lpVtbl->DrawInstanced(g.list, p->n_tri, 1, 0, 0);
++    }
++}
++
++/* LD_EMIT_SPLIT: read once. 1 = on. The private view heaps are created at the first use; failing to create them keeps the serial path. */
++static int ld_pv_ready(void)
++{
++    static int st = -1;
++    if (st >= 0) return st;
++    st = 0;
++    if (!g.dev || !g.rtv_heap || !g.dsv_heap) { st = -1; return 0; }   /* not created yet: ask again at the next draw */
++    D3D12_DESCRIPTOR_HEAP_DESC hd = {0};
++    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = LD_PV_RTV_N; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
++    const HRESULT h1 = g.dev->lpVtbl->CreateDescriptorHeap(g.dev, &hd, &IID_ID3D12DescriptorHeap, (void**)&g_ld_prtv_heap);
++    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV; hd.NumDescriptors = LD_PV_DSV_N;
++    const HRESULT h2 = g.dev->lpVtbl->CreateDescriptorHeap(g.dev, &hd, &IID_ID3D12DescriptorHeap, (void**)&g_ld_pdsv_heap);
++    if (FAILED(h1) || FAILED(h2) || !g_ld_prtv_heap || !g_ld_pdsv_heap) {
++        fprintf(stderr, "[emit] private view heaps failed (0x%08lX/0x%08lX): LD_EMIT_SPLIT stays off\n", (unsigned long)h1, (unsigned long)h2);
++        return 0;
++    }
++    ldp_vring_init(&g_ld_rtvring, LD_PV_RTV_N); ldp_vring_init(&g_ld_dsvring, LD_PV_DSV_N);
++    memset(&g_ld_be, 0, sizeof g_ld_be);
++    memcpy(g_ld_be.lists, g_ld_list_caps, sizeof g_ld_be.lists);
++    g_ld_be.barrier = ldb_barrier; g_ld_be.clear_rtv = ldb_clear_rtv; g_ld_be.clear_dsv = ldb_clear_dsv; g_ld_be.bind_rt = ldb_bind_rt;
++    g_ld_be.bind_state = ldb_bind_state; g_ld_be.oq_pred_state = ldb_oq_pred_state; g_ld_be.oq_resolve = ldb_oq_resolve;
++    g_ld_be.oq_set_pred = ldb_oq_set_pred; g_ld_be.oq_begin = ldb_oq_begin; g_ld_be.draw = ldb_draw;
++    g_ld_be.oq_pred_clear = ldb_oq_pred_clear; g_ld_be.oq_end = ldb_oq_end;
++    fprintf(stderr, "[emit] LD_EMIT_SPLIT=1: draws and clears go through packets (rtv ring %u, dsv ring %u, list caps db=%d pf=%d)\n",
++            LD_PV_RTV_N, LD_PV_DSV_N, g_ld_list_caps[0].depth_bounds, g_ld_list_caps[0].per_face_stencil);
++    st = 1;
++    return 1;
++}
++static int ld_emit_split_on(void)
++{
++    static int env = -1;
++    if (env < 0) { const char* e = getenv("LD_EMIT_SPLIT"); env = (e && e[0] == '1' && !e[1]) ? 1 : 0; }
++    if (!env) return 0;
++    if (ld_gc_enabled() || g_gt.on > 0) return 0;   /* diagnostics that record into the list at the draw position keep the serial path */
++    return ld_pv_ready();
++}
++static void ld_draw_emit(const ldp_packet* pk) { ldp_emit(&g_ld_be, pk, g_ld_view_gen, &g_ld_emit_st); }
++
++/* copy a live RTV/DSV into the private ring (once per (slot, view_gen) since the last wrap) and fill the packet view */
++static void ld_pv_view(ldp_view* v, int is_dsv, u32 live)
++{
++    ldp_vring* r = is_dsv ? &g_ld_dsvring : &g_ld_rtvring;
++    ID3D12DescriptorHeap* heap = is_dsv ? g_ld_pdsv_heap : g_ld_prtv_heap;
++    const D3D12_DESCRIPTOR_HEAP_TYPE ty = is_dsv ? D3D12_DESCRIPTOR_HEAP_TYPE_DSV : D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
++    const D3D12_CPU_DESCRIPTOR_HANDLE src = is_dsv ? dsv_handle(live) : rtv_handle(live);
++    int fresh = 0;
++    const u32 i = ldp_vring_get(r, live, g_ld_view_gen, &fresh);
++    v->src = live; v->gen = g_ld_view_gen;
++    if (i == (u32)-1) { g_ld_emit_ring_fail++; v->h = (u64)src.ptr; return; }   /* the reserve at packet start makes this unreachable */
++    D3D12_CPU_DESCRIPTOR_HANDLE dst;
++    heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap, &dst);
++    dst.ptr += (size_t)i * (is_dsv ? g.dsv_step : g.rtv_step);
++    if (fresh) g.dev->lpVtbl->CopyDescriptorsSimple(g.dev, 1, dst, src, ty);
++    v->h = (u64)dst.ptr;
++}
++static void ld_pv_reserve(u32 n_rtv, u32 n_dsv)
++{
++    int w = ldp_vring_reserve(&g_ld_rtvring, n_rtv);
++    w |= ldp_vring_reserve(&g_ld_dsvring, n_dsv);
++    if (w) LD_SM_INVALIDATE();   /* the memo holds private handles that the wrap reuses */
++}
++
++/* The packet side of ld_oq_before_draw (patch 2025): the same decisions and g_oq writes, the list calls become ops. */
++static int ld_oq_prepare_draw(ldp_packet* pk)
++{
++    if (!ld_oq_enabled()) return 0;
++    int ret = 0;
++    const u32 re = g.rsx.regs[0x1E98u >> 2];
++    if ((re >> 24) == 2u) {
++        const int i = ld_oq_slot(re & 0xFFFFFFu, 0);
++        u8 st = i < 0 ? OQ_ALWAYS : g_oq.slot[i].state;
++        if (st == OQ_PENDING) {
++            if (g_oq.slot[i].serial + LD_OQ_N <= g_oq.serial) st = OQ_ALWAYS;   /* query index reused */
++            else {
++                if (g_oq.pred_copy_dest != 1) { ldp_op* o = ldp_add(pk, LDP_OP_OQ_PRED_STATE); if (o) o->flag = 1; g_oq.pred_copy_dest = 1; }
++                ldp_op* o = ldp_add(pk, LDP_OP_OQ_RESOLVE); if (o) { o->a = (u32)g_oq.slot[i].serial; o->b = (u32)i; }
++                g_oq.n_resolve++;
++                st = OQ_RESOLVED;
++            }
++            g_oq.slot[i].state = st;
++        }
++        if (st == OQ_NEVER) { g_oq.n_skip++; return -1; }
++        if (st == OQ_RESOLVED) {
++            if (g_oq.pred_copy_dest != 0) { ldp_op* o = ldp_add(pk, LDP_OP_OQ_PRED_STATE); if (o) o->flag = 0; g_oq.pred_copy_dest = 0; }
++            ldp_op* o = ldp_add(pk, LDP_OP_OQ_SET_PRED); if (o) o->b = (u32)i;
++            g_oq.n_pred++; ret = 1;
++        } else g_oq.n_always++;
++    }
++    if (g.rsx.regs[0x17CCu >> 2] && !g_oq.open) {
++        ldp_op* o = ldp_add(pk, LDP_OP_OQ_BEGIN); if (o) o->a = (u32)g_oq.serial;
++        g_oq.open = 1; g_oq.open_serial = g_oq.serial++; g_oq.segs++; g_oq.n_segments++;
++    }
++    return ret;
++}
++
++/* a clear through a one-op packet (sink_clear_impl); the rectangle is the scissor/clip rectangle it computed */
++static void ld_emit_clear_rtv(u32 target, const float col[4], UINT n_rect, const D3D12_RECT* rc)
++{
++    ldp_packet* pk = &g_ld_pk2;
++    ldp_reset(pk, ++g_ld_pk_seq, 0, g_ld_chunk, g_ld_view_gen);
++    ld_pv_reserve(1, 0);
++    ldp_op* o = ldp_add(pk, LDP_OP_CLEAR_RTV);
++    ld_pv_view(&o->view, 0, LD_SWAP_BUFFERS + target);
++    memcpy(o->f, col, 16);
++    o->n_rect = n_rect;
++    if (n_rect) { o->rc[0] = rc->left; o->rc[1] = rc->top; o->rc[2] = rc->right; o->rc[3] = rc->bottom; }
++    ld_draw_emit(pk);
++}
++static void ld_emit_clear_dsv(u32 zslot, u32 flags, float depth, u8 stencil, UINT n_rect, const D3D12_RECT* rc)
++{
++    ldp_packet* pk = &g_ld_pk2;
++    ldp_reset(pk, ++g_ld_pk_seq, 0, g_ld_chunk, g_ld_view_gen);
++    ld_pv_reserve(0, 1);
++    ldp_op* o = ldp_add(pk, LDP_OP_CLEAR_DSV);
++    ld_pv_view(&o->view, 1, zslot);
++    o->flags = flags; o->f[0] = depth; o->b = stencil; o->n_rect = n_rect;
++    if (n_rect) { o->rc[0] = rc->left; o->rc[1] = rc->top; o->rc[2] = rc->right; o->rc[3] = rc->bottom; }
++    ld_draw_emit(pk);
++}
++static void ld_emit_stat_line(void)
++{
++    const ldp_emit_stats* s = &g_ld_emit_st;
++    fprintf(stderr, "[emit] packets=%llu ops=%llu draws=%llu bar=%llu clears=%llu oq=%llu stale_gen=%llu bad_list=%llu | oq begins=%llu ends=%llu split=%llu "
++            "| rtv copies=%u hits=%u wraps=%u dsv copies=%u hits=%u wraps=%u ring_fail=%u\n",
++            (unsigned long long)s->packets, (unsigned long long)s->ops, (unsigned long long)s->draws, (unsigned long long)s->barriers,
++            (unsigned long long)s->clears, (unsigned long long)s->oq_ops, (unsigned long long)s->stale_view_gen, (unsigned long long)s->bad_list,
++            (unsigned long long)g_ld_oqt.begins, (unsigned long long)g_ld_oqt.ends, (unsigned long long)g_ld_oqt.split,
++            g_ld_rtvring.copies, g_ld_rtvring.hits, g_ld_rtvring.wraps, g_ld_dsvring.copies, g_ld_dsvring.hits, g_ld_dsvring.wraps, g_ld_emit_ring_fail);
++}
++
+ void rsx_live_draw_debug_cond_render_stats(u64 out[6])
+ {
+     out[0] = g_oq.n_pred; out[1] = g_oq.n_skip; out[2] = g_oq.n_always;
+@@ -15359,7 +15691,7 @@
+     if (!ld_submit_core(" (chunk)", &v)) return;   /* patch 2217 */
+     (void)v;
+     g_o5m.submit_chunk++;
+-    g.list->lpVtbl->Reset(g.list, g.alloc, NULL); LD_SM_INVALIDATE(); ld_gt_begin();   /* patches 2045, 2052 */
++    g.list->lpVtbl->Reset(g.list, g.alloc, NULL); LD_SM_INVALIDATE(); g_ld_chunk++; ld_gt_begin();   /* patches 2045, 2052 */
+     g_ld_unsubmitted = 0;
+     g_ld_chunk_submits++;
+     LDS_POP(s_sub2);
+@@ -16758,11 +17090,26 @@
+         if (srv_ring_full) ld_smpk_reset(); else ld_smpk_real_wrap();   /* patch 2214: an SRV wrap resets both policies alike */
+     }
+ 
++    /* Patch 2223: commit point. Everything above can still drop the draw (LD_SKIP_SAMPLING, the PSO skip, !g.ready); from here it
++     * cannot. With LD_EMIT_SPLIT=1 the ring cursors are latched into the packet and advanced now, and the list calls below record into the
++     * packet (ops) instead of g.list; ld_draw_emit replays them at the draw. vb_cur/ib_cur are the cursors this draw uses: equal to
++     * g.vb_used/g.ib_used in the legacy path, where the advance stays at the end of the function. */
++    const int split = ld_emit_split_on();
++    ldp_packet* const pk = &g_ld_pk;
++    const u32 vb_cur = g.vb_used, ib_cur = g.ib_used;
++    if (split) {
++        ldp_reset(pk, ++g_ld_pk_seq, 0, g_ld_chunk, g_ld_view_gen);
++        ldp_cursor cur = { g.vb_used, g.ib_used };
++        ldp_latch(&cur, pk, draw_vb_bytes, draw_ib_bytes, vd_hit);
++        g.vb_used = cur.vb_used; g.ib_used = cur.ib_used;
++        ld_pv_reserve(LDP_MAX_MRT, 1);
++    }
+     D3D12_RESOURCE_BARRIER bar = {0};
+     bar.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+     bar.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+     LDW_T0(bar_t0);   /* patch 2045 */
+     for (u32 k = 0; k < n_surf_used; k++) {
++        if (split) { ldp_add_barrier(pk, surf_used[k], LDP_U_RENDER_TARGET, LDP_U_SHADER_READ); continue; }
+         bar.Transition.pResource = g.surfaces[surf_used[k]].tex;
+         bar.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+         bar.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+@@ -16780,6 +17127,10 @@
+         if (current_zslot) {
+             zdepth_t* z = &g.zdepths[current_zslot - 1];
+             if (!z->cleared) {
++                if (split) {
++                    ldp_op* co = ldp_add(pk, LDP_OP_CLEAR_DSV);
++                    if (co) { ld_pv_view(&co->view, 1, current_zslot); co->flags = 3u; co->f[0] = 1.0f; co->b = 0; }
++                } else
+                 g.list->lpVtbl->ClearDepthStencilView(
+                     g.list, dsv,
+                     D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+@@ -16789,12 +17140,24 @@
+                 g_ld_stats.implicit_depth_clears++;
+             }
+         } else if (!g.depth_cleared) {
++            if (split) {
++                ldp_op* co = ldp_add(pk, LDP_OP_CLEAR_DSV);
++                if (co) { ld_pv_view(&co->view, 1, 0); co->flags = 3u; co->f[0] = 1.0f; co->b = 0; }
++            } else
+             g.list->lpVtbl->ClearDepthStencilView(g.list, dsv,
+                 D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, NULL);
+             g.depth_cleared = 1;
+             g_ld_stats.implicit_depth_clears++;
+         }
+     }
++    if (split) {   /* patch 2223: the bind records the private copies of the views */
++        pk->n_mrt = n_mrt;
++        ld_pv_view(&pk->rtv[0], 0, LD_SWAP_BUFFERS + target);
++        for (u32 r = 1; r < n_mrt; r++) ld_pv_view(&pk->rtv[r], 0, LD_SWAP_BUFFERS + mrt[r]);
++        pk->have_dsv = have_dsv;
++        if (have_dsv) ld_pv_view(&pk->dsv, 1, current_zslot);
++        ldp_add(pk, LDP_OP_BIND_RT);
++    } else
+     {
+         D3D12_CPU_DESCRIPTOR_HANDLE rtvs[4];
+         rtvs[0] = rtv;
+@@ -16837,7 +17200,7 @@
+                   rsx_dsp_reg(&g.rsx, M_BLEND_COLOR), rsx_dsp_reg(&g.rsx, M_ALPHA_TEST_ENABLE) & 1u);
+       } }
+     ID3D12DescriptorHeap* heaps[] = {g.srv_heap, g.smp_heap};
+-    if (!sm_on || g_ld_sm.h0 != heaps[0] || g_ld_sm.h1 != heaps[1]) {
++    if (!split && (!sm_on || g_ld_sm.h0 != heaps[0] || g_ld_sm.h1 != heaps[1])) {
+         g.list->lpVtbl->SetDescriptorHeaps(g.list, 2, heaps);
+         g_ld_sm.h0 = heaps[0]; g_ld_sm.h1 = heaps[1];
+     }
+@@ -16959,6 +17322,14 @@
+     LDW_ADD(RSX_PERF_W_CONST_T, vcb_t0);
+     if (rsx_perf_walk_on()) rsx_perf_add(cb_reused ? RSX_PERF_W_CB_REUSE_N : RSX_PERF_W_CB_COPY_N, 1);
+ 
++    if (split) {   /* patch 2223: the binds become the packet's BIND_STATE fields */
++        pk->pso = (u64)(uintptr_t)pso;
++        pk->cb_va = g.cb->lpVtbl->GetGPUVirtualAddress(g.cb) + cb_slot;
++        pk->have_ps_cb = ld_fp_constants_buffered();
++        if (pk->have_ps_cb) pk->ps_cb_va = g.ps_cb->lpVtbl->GetGPUVirtualAddress(g.ps_cb) + ps_cb_offset;
++        pk->srv_table = table.ptr; pk->smp_table = stbl.ptr;
++        pk->have_vtex = vtex_mask != 0; pk->vtex_table = vtex_table.ptr;
++    } else {
+     if (!sm_on || g_ld_sm.pso != pso) { g.list->lpVtbl->SetPipelineState(g.list, pso); g_ld_sm.pso = pso; }
+     if (!sm_on || !g_ld_sm.rootsig) { g.list->lpVtbl->SetGraphicsRootSignature(g.list, g.rootsig_x); g_ld_sm.rootsig = 1; }
+     g.list->lpVtbl->SetGraphicsRootConstantBufferView(
+@@ -16973,6 +17344,7 @@
+     if (vtex_mask)
+         g.list->lpVtbl->SetGraphicsRootDescriptorTable(
+             g.list, 3, vtex_table);
++    }
+     if (!cb_reused) g.cb_used += CB_BLOCK_ALIGNED;
+ 
+     D3D12_VIEWPORT dvp = {0, 0, W, H, 0.0f, 1.0f};
+@@ -17013,11 +17385,34 @@
+             sc.right = (LONG)rr[2] * ax; sc.bottom = (LONG)rr[3] * ay;
+         }
+     }
+-    g.list->lpVtbl->RSSetViewports(g.list, 1, &dvp);
++    if (!split) g.list->lpVtbl->RSSetViewports(g.list, 1, &dvp);
+     {   /* patch 2118 diagnostics: KZ3_H169_SKIP256=1 empties the scissor of every draw sampling a 256x256 surface */
+         const int sk = g_ld_cfg.h169_skip256;   /* patch 2217 */
+         if (sk && g_h169_rt256) { sc.right = sc.left; sc.bottom = sc.top; }
+     }
++    if (split) {   /* patch 2223: the dynamic state as values; emit applies it with the packet's list caps */
++        pk->vp_w = dvp.Width; pk->vp_h = dvp.Height;
++        pk->sc[0] = sc.left; pk->sc[1] = sc.top; pk->sc[2] = sc.right; pk->sc[3] = sc.bottom;
++        pk->stencil_front = rsx_dsp_reg(&g.rsx, M_STENCIL_FUNC_REF) & 0xFFu;
++        pk->stencil_back = pk->stencil_front;
++        if ((rsx_dsp_reg(&g.rsx, M_TWO_SIDED_STENCIL) & 1u) && g.rsx.seen[M_BACK_STENCIL_FUNC_REF >> 2])
++            pk->stencil_back = rsx_dsp_reg(&g.rsx, M_BACK_STENCIL_FUNC_REF) & 0xFFu;
++        rsx_dsp_surface bsf;
++        rsx_dsp_get_surface(&g.rsx, &bsf);
++        ld_blend_floats(bsf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16, pk->blend);
++        pk->db_on = (rsx_dsp_reg(&g.rsx, M_DEPTH_BOUNDS_ENABLE) & 1u) != 0;
++        if (pk->db_on) {
++            const u32 lo_bits = rsx_dsp_reg(&g.rsx, M_DEPTH_BOUNDS_MIN);
++            const u32 hi_bits = g.rsx.seen[M_DEPTH_BOUNDS_MAX >> 2] ? rsx_dsp_reg(&g.rsx, M_DEPTH_BOUNDS_MAX) : 0x3F800000u;
++            float lo, hi;
++            memcpy(&lo, &lo_bits, 4); memcpy(&hi, &hi_bits, 4);
++            if (!(lo >= 0.0f)) lo = 0.0f;
++            if (lo > 1.0f) lo = 1.0f;
++            if (!(hi <= 1.0f)) hi = 1.0f;
++            if (hi < lo) hi = lo;
++            pk->db_lo = lo; pk->db_hi = hi;
++        }
++    } else {
+     g.list->lpVtbl->RSSetScissorRects(g.list, 1, &sc);
+     /* Dynamic stencil reference (kept out of the PSO key on purpose); back reference for two-sided. */
+     ld_set_stencil_refs();
+@@ -17039,13 +17434,21 @@
+         if (hi < lo) hi = lo;
+         g_ld_caps.list1->lpVtbl->OMSetDepthBounds(g_ld_caps.list1, lo, hi);
+     }
++    }
+ 
+     D3D12_VERTEX_BUFFER_VIEW vbv;
+-    ID3D12Resource* vb_src = vd_hit ? NULL : vertex_stride ? ld_vbd_vb(g.vb_used, draw_vb_bytes) : g.vb;   /* 2053 */
++    ID3D12Resource* vb_src = vd_hit ? NULL : vertex_stride ? ld_vbd_vb(vb_cur, draw_vb_bytes) : g.vb;   /* 2053 */
+     vbv.BufferLocation = vd_hit ? g_vd.va + vc_hit->dev_off   /* patch 2092 */
+-                                : vb_src->lpVtbl->GetGPUVirtualAddress(vb_src) + g.vb_used;
++                                : vb_src->lpVtbl->GetGPUVirtualAddress(vb_src) + vb_cur;
+     vbv.StrideInBytes = vertex_stride;
+     vbv.SizeInBytes = (u32)draw_payload_bytes;   /* patch 2076: the block after it is not vertex data */
++    if (split) {
++        pk->have_vb = vertex_stride != 0; pk->vb_va = vbv.BufferLocation; pk->vb_stride = vbv.StrideInBytes; pk->vb_size = vbv.SizeInBytes;
++        pk->have_vg = dc.vg != 0;
++        if (dc.vg) { pk->vg_root = (u32)g_vg.root; pk->vg_va0 = vbv.BufferLocation + vg_block_off;
++                     pk->vg_va1 = g_vg.lut->lpVtbl->GetGPUVirtualAddress(g_vg.lut); }
++        ldp_add(pk, LDP_OP_BIND_STATE);
++    } else {
+     if (vertex_stride)
+         g.list->lpVtbl->IASetVertexBuffers(g.list, 0, 1, &vbv);
+     if (dc.vg) {   /* patch 2076: t20 = this draw's table + raw spans, t21 = the decode table */
+@@ -17054,6 +17457,7 @@
+                                                           g_vg.lut->lpVtbl->GetGPUVirtualAddress(g_vg.lut));
+     }
+     g.list->lpVtbl->IASetPrimitiveTopology(g.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    }
+     LDW_T0(recent_t0);   /* patch 2045 */
+     {
+         const u64 serial = ++g_ld_recent_draw_total;
+@@ -17085,32 +17489,43 @@
+         draw->srv_ring_used = g.srv_ring_used;
+         draw->sampler_ring_used = g.smp_ring_used;
+         draw->cb_used = g.cb_used;
+-        draw->vb_used = g.vb_used;
++        draw->vb_used = vb_cur;
+     }
+     LDW_ADD(RSX_PERF_W_D_RECENT_T, recent_t0);
+     if (ld_gc_enabled())   /* patch 2024 */
+         ld_gc_bind(g_zd_dir != NULL, indexed ? dc.n_verts : n_tri, n_tri,
+-                   indexed ? (const u32*)((u8*)g.ib_mapped + g.ib_used) : NULL,
++                   indexed ? (const u32*)((u8*)g.ib_mapped + ib_cur) : NULL,
+                    target, current_zslot, &sf, prim, indexed);
+-    const int oq_pred = ld_oq_before_draw();   /* patch 2025 */
++    const int oq_pred = split ? ld_oq_prepare_draw(pk) : ld_oq_before_draw();   /* patch 2025 */
+     if (oq_pred < 0) {
+         /* conditional render: the report says 0 samples, the RSX skips the draw */
+     } else if (indexed) {
+         D3D12_INDEX_BUFFER_VIEW ibv;
+         if (vd_hit) ibv.BufferLocation = g_vd.va + vc_hit->dev_off + vc_hit->dev_vb;   /* patch 2092 */
+         else {
+-        ID3D12Resource* ib_src = ld_vbd_ib(g.ib_used, draw_ib_bytes);   /* patch 2053 */
++        ID3D12Resource* ib_src = ld_vbd_ib(ib_cur, draw_ib_bytes);   /* patch 2053 */
+         ibv.BufferLocation =
+-            ib_src->lpVtbl->GetGPUVirtualAddress(ib_src) + g.ib_used;
++            ib_src->lpVtbl->GetGPUVirtualAddress(ib_src) + ib_cur;
+         }
+         ibv.SizeInBytes = (u32)draw_ib_bytes;
+         ibv.Format = DXGI_FORMAT_R32_UINT;
++        if (split) {
++            pk->indexed = 1; pk->ib_va = ibv.BufferLocation; pk->ib_size = ibv.SizeInBytes; pk->n_tri = n_tri;
++            ldp_add(pk, LDP_OP_DRAW);
++        } else {
+         g.list->lpVtbl->IASetIndexBuffer(g.list, &ibv);
+         g.list->lpVtbl->DrawIndexedInstanced(
+             g.list, n_tri, 1, 0, 0, 0);
++        }
+     } else {
++        if (split) { pk->indexed = 0; pk->n_tri = n_tri; ldp_add(pk, LDP_OP_DRAW); }
++        else
+         g.list->lpVtbl->DrawInstanced(g.list, n_tri, 1, 0, 0);
+     }
++    if (split) {
++        if (oq_pred == 1) ldp_add(pk, LDP_OP_OQ_PRED_CLEAR);
++        ld_draw_emit(pk);   /* patch 2223: the packet replays here, where the legacy calls were */
++    } else
+     ld_oq_after_draw(oq_pred);
+     if (g_gt.on > 0) ld_gt_draw(target, n_mrt, mrt, current_zslot, n_tri, sf.clip_w * sf.clip_h, (u32)__builtin_popcount(texture_mask));   /* patch 2052 */
+     LDS_POP(s_rec);
+@@ -17174,6 +17589,12 @@
+     g_ld_profile.total.vertex_upload_bytes += draw_vb_bytes;
+ #endif
+ 
++    if (split && n_surf_used) {   /* patch 2223: the return transitions are a packet of their own */
++        ldp_packet* const pk2 = &g_ld_pk2;
++        ldp_reset(pk2, ++g_ld_pk_seq, 0, g_ld_chunk, g_ld_view_gen);
++        for (u32 k = 0; k < n_surf_used; k++) ldp_add_barrier(pk2, surf_used[k], LDP_U_SHADER_READ, LDP_U_RENDER_TARGET);
++        ld_draw_emit(pk2);
++    } else
+     for (u32 k = 0; k < n_surf_used; k++) {
+         bar.Transition.pResource = g.surfaces[surf_used[k]].tex;
+         bar.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+@@ -17220,7 +17641,7 @@
+     }
+     LDS_POP(s_post);
+     LDW_ADD(RSX_PERF_W_D_POST_T, post_t0);
+-    if (!vd_hit) {   /* patch 2092: a device-cache hit used no ring bytes */
++    if (!vd_hit && !split) {   /* patch 2092: a device-cache hit used no ring bytes; patch 2223: the split path advanced at commit */
+     g.vb_used += (u32)draw_vb_bytes;
+     g.ib_used += (u32)draw_ib_bytes;
+     }
+@@ -17436,6 +17857,8 @@
+         { static int ct = -1;
+           if (ct < 0) ct = getenv("LD_CLEAR_TEST") ? 1 : 0;
+           if (ct) { col[0] = 1.0f; col[1] = 0.0f; col[2] = 1.0f; col[3] = 1.0f; } }
++        if (ld_emit_split_on()) ld_emit_clear_rtv(target, col, n_crect, &crect);   /* patch 2223 */
++        else
+         g.list->lpVtbl->ClearRenderTargetView(g.list, rtv, col, n_crect, n_crect ? &crect : NULL);
+         ld_surface_note_write(target, LD_SURFACE_WRITE_CLEAR);
+         ld_ui_note_clear(target, !n_crect || (crect.left <= 0 && crect.top <= 0 &&
+@@ -17482,6 +17905,9 @@
+                             zs_seen ? "" : " (unset)", cd, cs, mask);
+                 }
+             }
++            if (ld_emit_split_on())   /* patch 2223 */
++                ld_emit_clear_dsv(zslot, (u32)(((mask & RSX_CLEAR_DEPTH) ? 1u : 0u) | ((mask & RSX_CLEAR_STENCIL) ? 2u : 0u)), cd, cs, n_crect, &crect);
++            else
+             g.list->lpVtbl->ClearDepthStencilView(g.list, dsv,
+                 clear_flags, cd, (UINT8)cs, n_crect, n_crect ? &crect : NULL);
+             ld_gt_other(LD_GT_CLEAR);   /* patch 2052 */
+@@ -17548,6 +17974,10 @@
+         if (ll) fprintf(stderr, "%s\n", lb);
+         if (wl) fwrite(wb, 1, wl, stderr);
+     }
++    if (g_ld_emit_st.packets) {   /* patch 2223: LD_EMIT_SPLIT counters, the first flip with packets and then every 600th */
++        static u32 emit_flips;
++        if (emit_flips++ % 600u == 0) ld_emit_stat_line();
++    }
+     if (__builtin_expect(g_rsx_fcap_cfg, 0)) rsx_fcap_flip(buffer_id, 0);   /* patch 2164 */
+     gcm_guest_signal_note(RSX_GS_FLIP, buffer_id, 0u);   /* patch 2190: E6, the renderer sees the flip request */
+     g_ld_flip_requested++;
+@@ -17950,7 +18380,7 @@
+                         i, (unsigned long)gb);
+             continue;
+         }
+-        LD_SM_INVALIDATE(), g.dev->lpVtbl->CreateRenderTargetView(g.dev, g.backbuf[i], NULL, rtv_handle(i));
++        LD_VIEW_INVALIDATE(), g.dev->lpVtbl->CreateRenderTargetView(g.dev, g.backbuf[i], NULL, rtv_handle(i));
+     }
+ }
+ 
+@@ -18738,7 +19168,7 @@
+                 D3D12_RESOURCE_STATE_DEPTH_WRITE, &dcv, &IID_ID3D12Resource, (void**)&g.depth))) {
+             D3D12_CPU_DESCRIPTOR_HANDLE dh;
+             g.dsv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(g.dsv_heap, &dh);
+-            LD_SM_INVALIDATE(), g.dev->lpVtbl->CreateDepthStencilView(g.dev, g.depth, NULL, dh);
++            LD_VIEW_INVALIDATE(), g.dev->lpVtbl->CreateDepthStencilView(g.dev, g.depth, NULL, dh);
+         } else {
+             g.depth = NULL;
+         }
+
+diff --git a/libs/video/rsx_draw_packet.h b/libs/video/rsx_draw_packet.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_draw_packet.h
+@@ -0,0 +1,313 @@
++/* rsx_draw_packet.h - the draw packet, the backend vtable, be_null and the emit-side helpers (KZ3 patch 2223).
++ *
++ * The live draw sink decides what a draw does (prepare: everything that writes g.* or reads guest
++ * state) and records the result as a packet of neutral ops; emit replays the ops through a backend vtable with API calls only.
++ * With LD_EMIT_SPLIT=1 emit runs inline on the walker thread at the legacy position, with today's values; the packet and the ops
++ * are the contract the later rounds (worker threads, the Vulkan backend) hang on.
++ *
++ * Pure C11, no D3D12 or Win32 types: the host test tools/smoke/test_draw_emit_calllog.sh drives the same code with a mock backend
++ * and with be_null (a call log plus an op-stream hash). Everything here is static inline so a test includes it without linking.
++ *
++ * Pieces
++ *   ldp_packet / ldp_op   the ops of one draw (barrier, clear, render-target bind, state bind, occlusion query, draw) plus the
++ *                         values the bind and draw ops read (PSO, tables, viewport, vertex/index views, latched ring offsets)
++ *   ldp_backend           one function per op kind; be_d3d12 lives in rsx_live_draw.c, be_null below
++ *   ldp_emit              replays a packet through a backend: checks view_gen, resolves the per-list caps, counts
++ *   ldp_vring             private RTV/DSV copy ring: the packet carries handles into a CPU-only ring, never the live heap entries,
++ *                         so a view recreated after prepare cannot change a prepared packet (PRR blocker 1)
++ *   ldp_cursor            the vertex/index ring cursors latched at commit (after the last drop), advanced by the packet's bytes
++ *   ldp_oqt               occlusion-query chunk tracker: EndQuery must land in the chunk that holds its BeginQuery (PRR M8)
++ */
++#ifndef RSX_DRAW_PACKET_H
++#define RSX_DRAW_PACKET_H
++
++#include <stdint.h>
++#include <string.h>
++
++#define LDP_MAX_MRT   4
++#define LDP_MAX_BAR   16    /* SRV_TABLE_SIZE: one barrier pair per sampled render target */
++#define LDP_MAX_OPS   64
++#define LDP_MAX_LISTS 4
++
++enum { LDP_OP_NONE = 0, LDP_OP_BARRIER, LDP_OP_CLEAR_RTV, LDP_OP_CLEAR_DSV, LDP_OP_BIND_RT, LDP_OP_BIND_STATE,
++       LDP_OP_OQ_PRED_STATE, LDP_OP_OQ_RESOLVE, LDP_OP_OQ_SET_PRED, LDP_OP_OQ_BEGIN, LDP_OP_DRAW, LDP_OP_OQ_PRED_CLEAR,
++       LDP_OP_OQ_END, LDP_OP_KINDS };
++
++/* barrier usages (the D3D12 backend maps them to resource states; Vulkan maps them to sync2 stages) */
++enum { LDP_U_RENDER_TARGET = 1, LDP_U_SHADER_READ = 2, LDP_U_PREDICATION = 3, LDP_U_COPY_DEST = 4 };
++
++/* a render-target or depth view carried by a packet: the live slot it came from, the view generation it was copied at, and the
++ * private handle (a CPU descriptor value). `src` is the heap index of the live view; `h` the value the backend binds. */
++typedef struct ldp_view { uint32_t src; uint32_t gen; uint64_t h; } ldp_view;
++
++typedef struct ldp_op {
++    uint8_t  kind;
++    uint8_t  flag;          /* OQ_PRED_STATE: 1 = copy dest; CLEAR_DSV: unused */
++    uint16_t pad;
++    uint32_t a, b;          /* BARRIER: a = surface slot, b = (from << 8) | to; OQ_*: a = query serial, b = slot index */
++    uint32_t flags;         /* CLEAR_DSV: 1 depth, 2 stencil */
++    uint32_t n_rect;        /* clears: 0 = whole view, 1 = rc[] */
++    ldp_view view;          /* CLEAR_RTV / CLEAR_DSV */
++    float    f[4];          /* CLEAR_RTV colour; CLEAR_DSV f[0] = depth (the stencil value is in b) */
++    int32_t  rc[4];         /* left, top, right, bottom */
++} ldp_op;
++
++typedef struct ldp_packet {
++    uint64_t seq;
++    uint32_t list_id;       /* the command list this packet records into: emit takes caps from it, never from a global (M9) */
++    uint32_t chunk;         /* the chunk (list generation) it was prepared for */
++    uint32_t view_gen;      /* g_ld_view_gen when the views were copied; emit asserts it is unchanged */
++    uint32_t n_ops;
++    ldp_op   ops[LDP_MAX_OPS];
++
++    /* LDP_OP_BIND_RT */
++    uint32_t n_mrt; ldp_view rtv[LDP_MAX_MRT]; int have_dsv; ldp_view dsv;
++    /* LDP_OP_BIND_STATE */
++    uint64_t pso;           /* opaque id (the backend owns the table) */
++    uint64_t cb_va, ps_cb_va; int have_ps_cb;
++    uint64_t srv_table, smp_table, vtex_table; int have_vtex;
++    float    vp_w, vp_h;
++    int32_t  sc[4];
++    uint32_t stencil_front, stencil_back;
++    float    blend[4];
++    int      db_on; float db_lo, db_hi;   /* depth bounds requested by the guest; emit applies them only if the list has the cap */
++    int      have_vb; uint64_t vb_va; uint32_t vb_stride, vb_size;
++    int      have_vg; uint32_t vg_root; uint64_t vg_va0, vg_va1;
++    /* LDP_OP_DRAW */
++    uint32_t n_tri; int indexed; uint64_t ib_va; uint32_t ib_size;
++    /* the ring offsets latched at commit (cursor latch) and the bytes this packet consumed */
++    uint32_t vb_off, ib_off; uint64_t vb_bytes, ib_bytes;
++} ldp_packet;
++
++static inline void ldp_reset(ldp_packet* p, uint64_t seq, uint32_t list_id, uint32_t chunk, uint32_t view_gen)
++{
++    /* only the header and the op count: ops are filled on append, and the bind/draw fields are written by prepare */
++    p->seq = seq; p->list_id = list_id; p->chunk = chunk; p->view_gen = view_gen; p->n_ops = 0;
++    p->n_mrt = 0; p->have_dsv = 0; p->have_ps_cb = 0; p->have_vtex = 0; p->db_on = 0; p->have_vb = 0; p->have_vg = 0;
++    p->indexed = 0; p->n_tri = 0; p->vb_off = p->ib_off = 0; p->vb_bytes = p->ib_bytes = 0;
++}
++static inline ldp_op* ldp_add(ldp_packet* p, int kind)
++{
++    if (p->n_ops >= LDP_MAX_OPS) return 0;      /* callers size LDP_MAX_OPS for the worst draw: 16 barrier pairs + ~12 */
++    ldp_op* o = &p->ops[p->n_ops++];
++    memset(o, 0, sizeof *o); o->kind = (uint8_t)kind;
++    return o;
++}
++static inline void ldp_add_barrier(ldp_packet* p, uint32_t surf, int from, int to)
++{
++    ldp_op* o = ldp_add(p, LDP_OP_BARRIER);
++    if (o) { o->a = surf; o->b = ((uint32_t)from << 8) | (uint32_t)to; }
++}
++
++/* ---- per-list caps (M9) ---------------------------------------------------------------------------------------------- */
++typedef struct ldp_list_caps {
++    void* list1;            /* ID3D12GraphicsCommandList1 (depth bounds); NULL = none */
++    void* list8;            /* ID3D12GraphicsCommandList8 (per-face stencil refs); NULL = none */
++    int   depth_bounds;     /* device supports it AND this list exposes list1 */
++    int   per_face_stencil; /* device supports it AND this list exposes list8 */
++} ldp_list_caps;
++
++/* ---- backend --------------------------------------------------------------------------------------------------------- */
++typedef struct ldp_backend {
++    void* user;
++    ldp_list_caps lists[LDP_MAX_LISTS];                       /* indexed by packet.list_id */
++    void (*barrier)(void* u, uint32_t surf, int from, int to);
++    void (*clear_rtv)(void* u, const ldp_op* op);
++    void (*clear_dsv)(void* u, const ldp_op* op);
++    void (*bind_rt)(void* u, const ldp_packet* p);
++    void (*bind_state)(void* u, const ldp_packet* p, const ldp_list_caps* caps);
++    void (*oq_pred_state)(void* u, int copy_dest);
++    void (*oq_resolve)(void* u, uint32_t serial, uint32_t slot);
++    void (*oq_set_pred)(void* u, uint32_t slot);
++    void (*oq_begin)(void* u, uint32_t serial);
++    void (*draw)(void* u, const ldp_packet* p);
++    void (*oq_pred_clear)(void* u);
++    void (*oq_end)(void* u, uint32_t serial);
++} ldp_backend;
++
++typedef struct ldp_emit_stats {
++    uint64_t packets, ops, draws, barriers, clears, oq_ops;
++    uint64_t stale_view_gen;    /* a view stamped at another generation than the one live at emit (must stay 0 inline) */
++    uint64_t bad_list;          /* list_id outside the backend's lists */
++} ldp_emit_stats;
++
++#ifdef LDP_MUTANT_DROP_BARRIER   /* host-test control: emit loses the barrier ops */
++#define LDP_DROP_BARRIER 1
++#else
++#define LDP_DROP_BARRIER 0
++#endif
++#ifdef LDP_MUTANT_NO_GEN_CHECK   /* host-test control: emit does not look at the view generation */
++#define LDP_GEN_CHECK 0
++#else
++#define LDP_GEN_CHECK 1
++#endif
++#ifdef LDP_MUTANT_GLOBAL_CAPS    /* host-test control: caps come from list 0 whatever the packet says (the pre-M9 global) */
++#define LDP_CAPS_LIST(p) 0u
++#else
++#define LDP_CAPS_LIST(p) ((p)->list_id)
++#endif
++
++/* Replays a packet. view_gen_now is the live generation (g_ld_view_gen); a view stamped at another generation is counted
++ * (stale_view_gen) and the op is still replayed with its private copy, which is what a worker would do. Returns the op count. */
++static inline uint32_t ldp_emit(const ldp_backend* be, const ldp_packet* p, uint32_t view_gen_now, ldp_emit_stats* st)
++{
++    ldp_emit_stats dummy; if (!st) st = &dummy;
++    st->packets++;
++    if (LDP_GEN_CHECK && p->view_gen != view_gen_now) st->stale_view_gen++;
++    const uint32_t lid = LDP_CAPS_LIST(p);
++    const ldp_list_caps* caps = lid < LDP_MAX_LISTS ? &be->lists[lid] : 0;
++    if (!caps) { st->bad_list++; caps = &be->lists[0]; }
++    uint32_t n = 0;
++    for (uint32_t i = 0; i < p->n_ops; i++) {
++        const ldp_op* o = &p->ops[i];
++        switch (o->kind) {
++        case LDP_OP_BARRIER:
++            if (LDP_DROP_BARRIER) break;
++            st->barriers++; be->barrier(be->user, o->a, (int)(o->b >> 8), (int)(o->b & 0xFFu)); n++; break;
++        case LDP_OP_CLEAR_RTV:  st->clears++; be->clear_rtv(be->user, o); n++; break;
++        case LDP_OP_CLEAR_DSV:  st->clears++; be->clear_dsv(be->user, o); n++; break;
++        case LDP_OP_BIND_RT:    be->bind_rt(be->user, p); n++; break;
++        case LDP_OP_BIND_STATE: be->bind_state(be->user, p, caps); n++; break;
++        case LDP_OP_OQ_PRED_STATE: st->oq_ops++; be->oq_pred_state(be->user, o->flag); n++; break;
++        case LDP_OP_OQ_RESOLVE:    st->oq_ops++; be->oq_resolve(be->user, o->a, o->b); n++; break;
++        case LDP_OP_OQ_SET_PRED:   st->oq_ops++; be->oq_set_pred(be->user, o->b); n++; break;
++        case LDP_OP_OQ_BEGIN:      st->oq_ops++; be->oq_begin(be->user, o->a); n++; break;
++        case LDP_OP_DRAW:       st->draws++; be->draw(be->user, p); n++; break;
++        case LDP_OP_OQ_PRED_CLEAR: st->oq_ops++; be->oq_pred_clear(be->user); n++; break;
++        case LDP_OP_OQ_END:        st->oq_ops++; be->oq_end(be->user, o->a); n++; break;
++        default: break;
++        }
++    }
++    st->ops += n;
++    return n;
++}
++
++/* ---- be_null: hashes and logs the op stream (L2 and the host tests) ---------------------------------------------------- */
++#define LDP_NULL_LOG 4096
++typedef struct ldp_null_entry { uint32_t kind, a, b, c; uint64_t h; } ldp_null_entry;
++typedef struct ldp_null {
++    uint64_t hash; uint32_t n; ldp_null_entry log[LDP_NULL_LOG];
++    uint32_t last_caps_depth_bounds, last_caps_per_face;   /* what the latest bind_state saw as the list's caps */
++} ldp_null;
++
++static inline uint64_t ldp_fnv(uint64_t h, const void* d, size_t n)
++{
++    const uint8_t* p = (const uint8_t*)d;
++    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
++    return h;
++}
++static inline void ldp_null_put(ldp_null* z, uint32_t kind, uint32_t a, uint32_t b, uint32_t c, uint64_t x)
++{
++    uint64_t h = z->hash ? z->hash : 1469598103934665603ull;
++    h = ldp_fnv(h, &kind, 4); h = ldp_fnv(h, &a, 4); h = ldp_fnv(h, &b, 4); h = ldp_fnv(h, &c, 4); h = ldp_fnv(h, &x, 8);
++    z->hash = h;
++    if (z->n < LDP_NULL_LOG) { z->log[z->n].kind = kind; z->log[z->n].a = a; z->log[z->n].b = b; z->log[z->n].c = c; z->log[z->n].h = x; }
++    z->n++;
++}
++static void ldp_nb_barrier(void* u, uint32_t s, int f, int t) { ldp_null_put((ldp_null*)u, LDP_OP_BARRIER, s, (uint32_t)f, (uint32_t)t, 0); }
++static void ldp_nb_clear_rtv(void* u, const ldp_op* o) { uint64_t h = ldp_fnv(1469598103934665603ull, o->f, 16); ldp_null_put((ldp_null*)u, LDP_OP_CLEAR_RTV, o->view.src, o->view.gen, o->n_rect, o->view.h ^ h); }
++static void ldp_nb_clear_dsv(void* u, const ldp_op* o) { uint64_t h = ldp_fnv(1469598103934665603ull, o->f, 4); h = ldp_fnv(h, &o->b, 4); ldp_null_put((ldp_null*)u, LDP_OP_CLEAR_DSV, o->view.src, o->view.gen, o->flags, o->view.h ^ h); }
++static void ldp_nb_bind_rt(void* u, const ldp_packet* p)
++{
++    uint64_t h = 0; for (uint32_t i = 0; i < p->n_mrt; i++) h = ldp_fnv(h ? h : 1, &p->rtv[i], sizeof p->rtv[i]);
++    if (p->have_dsv) h = ldp_fnv(h ? h : 1, &p->dsv, sizeof p->dsv);
++    ldp_null_put((ldp_null*)u, LDP_OP_BIND_RT, p->n_mrt, (uint32_t)p->have_dsv, p->view_gen, h);
++}
++static void ldp_nb_bind_state(void* u, const ldp_packet* p, const ldp_list_caps* c)
++{
++    ldp_null* z = (ldp_null*)u;
++    uint64_t h = 1469598103934665603ull;
++    h = ldp_fnv(h, &p->pso, 8); h = ldp_fnv(h, &p->cb_va, 8); h = ldp_fnv(h, &p->ps_cb_va, 8);
++    h = ldp_fnv(h, &p->srv_table, 8); h = ldp_fnv(h, &p->smp_table, 8); h = ldp_fnv(h, &p->vtex_table, 8);
++    h = ldp_fnv(h, &p->vp_w, 4); h = ldp_fnv(h, &p->vp_h, 4); h = ldp_fnv(h, p->sc, 16);
++    h = ldp_fnv(h, &p->stencil_front, 4); h = ldp_fnv(h, &p->stencil_back, 4); h = ldp_fnv(h, p->blend, 16);
++    h = ldp_fnv(h, &p->vb_va, 8); h = ldp_fnv(h, &p->vb_stride, 4); h = ldp_fnv(h, &p->vb_size, 4);
++    h = ldp_fnv(h, &p->vg_va0, 8); h = ldp_fnv(h, &p->vg_va1, 8);
++    z->last_caps_depth_bounds = (uint32_t)(c->depth_bounds != 0); z->last_caps_per_face = (uint32_t)(c->per_face_stencil != 0);
++    /* depth bounds and the per-face reference count only where the list can take them (what the D3D12 backend does) */
++    const uint32_t db = (uint32_t)(p->db_on && c->depth_bounds), pf = (uint32_t)(p->stencil_back != p->stencil_front && c->per_face_stencil);
++    if (db) { h = ldp_fnv(h, &p->db_lo, 4); h = ldp_fnv(h, &p->db_hi, 4); }
++    ldp_null_put(z, LDP_OP_BIND_STATE, db, pf, (uint32_t)p->have_vtex | ((uint32_t)p->have_vg << 1), h);
++}
++static void ldp_nb_oq_pred_state(void* u, int cd) { ldp_null_put((ldp_null*)u, LDP_OP_OQ_PRED_STATE, (uint32_t)cd, 0, 0, 0); }
++static void ldp_nb_oq_resolve(void* u, uint32_t s, uint32_t i) { ldp_null_put((ldp_null*)u, LDP_OP_OQ_RESOLVE, s, i, 0, 0); }
++static void ldp_nb_oq_set_pred(void* u, uint32_t i) { ldp_null_put((ldp_null*)u, LDP_OP_OQ_SET_PRED, i, 0, 0, 0); }
++static void ldp_nb_oq_begin(void* u, uint32_t s) { ldp_null_put((ldp_null*)u, LDP_OP_OQ_BEGIN, s, 0, 0, 0); }
++static void ldp_nb_draw(void* u, const ldp_packet* p) { ldp_null_put((ldp_null*)u, LDP_OP_DRAW, p->n_tri, (uint32_t)p->indexed, p->ib_size, p->ib_va); }
++static void ldp_nb_oq_pred_clear(void* u) { ldp_null_put((ldp_null*)u, LDP_OP_OQ_PRED_CLEAR, 0, 0, 0, 0); }
++static void ldp_nb_oq_end(void* u, uint32_t s) { ldp_null_put((ldp_null*)u, LDP_OP_OQ_END, s, 0, 0, 0); }
++
++static inline void ldp_be_null_init(ldp_backend* be, ldp_null* z)
++{
++    memset(be, 0, sizeof *be); memset(z, 0, sizeof *z);
++    be->user = z;
++    be->barrier = ldp_nb_barrier; be->clear_rtv = ldp_nb_clear_rtv; be->clear_dsv = ldp_nb_clear_dsv;
++    be->bind_rt = ldp_nb_bind_rt; be->bind_state = ldp_nb_bind_state;
++    be->oq_pred_state = ldp_nb_oq_pred_state; be->oq_resolve = ldp_nb_oq_resolve; be->oq_set_pred = ldp_nb_oq_set_pred;
++    be->oq_begin = ldp_nb_oq_begin; be->draw = ldp_nb_draw; be->oq_pred_clear = ldp_nb_oq_pred_clear; be->oq_end = ldp_nb_oq_end;
++}
++
++/* ---- private RTV/DSV copy ring -------------------------------------------------------------------------------------- */
++/* A CPU-only descriptor ring the packets point into. `get` returns the private index for (live slot, view_gen): the cached copy
++ * when the same pair was copied since the last wrap, else a fresh entry (the caller copies the descriptor into it). A wrap bumps
++ * `epoch`, so every cached index is dropped, and reports it (the caller drops anything that memoised a private handle). The
++ * caller reserves the worst case of one packet first, so a wrap never falls inside a packet. */
++#define LDP_VRING_MAP 256u
++typedef struct ldp_vring {
++    uint32_t cap, head, epoch, wraps, copies, hits;
++    struct { uint32_t idx, gen, epoch; uint8_t valid; } map[LDP_VRING_MAP];   /* by live slot */
++} ldp_vring;
++static inline void ldp_vring_init(ldp_vring* r, uint32_t cap) { memset(r, 0, sizeof *r); r->cap = cap; r->epoch = 1; }
++/* make room for n fresh entries; returns 1 when the ring wrapped (everything cached is invalid) */
++static inline int ldp_vring_reserve(ldp_vring* r, uint32_t n)
++{
++    if (r->head + n <= r->cap) return 0;
++    r->head = 0; r->wraps++;
++#ifndef LDP_MUTANT_RING_STALE   /* host-test control: a wrap keeps the cached indices (they would point at overwritten entries) */
++    r->epoch++;
++#endif
++    return 1;
++}
++/* returns the private index; *fresh = 1 when the caller must copy the live descriptor into it; (uint32_t)-1 = no room/bad slot */
++static inline uint32_t ldp_vring_get(ldp_vring* r, uint32_t src, uint32_t gen, int* fresh)
++{
++    *fresh = 0;
++    if (src >= LDP_VRING_MAP) return (uint32_t)-1;
++    if (r->map[src].valid && r->map[src].epoch == r->epoch && r->map[src].gen == gen) { r->hits++; return r->map[src].idx; }
++    if (r->head >= r->cap) return (uint32_t)-1;
++    const uint32_t i = r->head++;
++    r->map[src].valid = 1; r->map[src].epoch = r->epoch; r->map[src].gen = gen; r->map[src].idx = i;
++    r->copies++; *fresh = 1;
++    return i;
++}
++
++/* ---- cursor latch ---------------------------------------------------------------------------------------------------- */
++/* The vertex and index ring cursors. `latch` is called at commit, after the last point where the draw can still be dropped
++ * (LD_SKIP_SAMPLING, a PSO skip, !g.ready): it stores the offsets in the packet and advances by the packet's bytes (a device-cache
++ * hit consumed no ring bytes). A draw dropped before commit leaves the cursors where they were. */
++typedef struct ldp_cursor { uint32_t vb_used, ib_used; } ldp_cursor;
++static inline void ldp_latch(ldp_cursor* c, ldp_packet* p, uint64_t vb_bytes, uint64_t ib_bytes, int device_hit)
++{
++    p->vb_off = c->vb_used; p->ib_off = c->ib_used;
++    p->vb_bytes = device_hit ? 0 : vb_bytes; p->ib_bytes = device_hit ? 0 : ib_bytes;
++#ifndef LDP_MUTANT_NO_ADVANCE   /* host-test control: the latch forgets to advance */
++    c->vb_used += (uint32_t)p->vb_bytes; c->ib_used += (uint32_t)p->ib_bytes;
++#endif
++}
++
++/* ---- occlusion-query chunk tracker ----------------------------------------------------------------------------------- */
++typedef struct ldp_oqt { int open; uint32_t chunk, serial; uint64_t begins, ends, split; } ldp_oqt;
++static inline void ldp_oqt_begin(ldp_oqt* t, uint32_t chunk, uint32_t serial) { t->open = 1; t->chunk = chunk; t->serial = serial; t->begins++; }
++/* returns 0 when the End is in another chunk than its Begin (a split query: the guest would count two segments) */
++static inline int ldp_oqt_end(ldp_oqt* t, uint32_t chunk)
++{
++    (void)chunk;
++    if (!t->open) return 1;
++    t->open = 0; t->ends++;
++#ifndef LDP_MUTANT_OQ_SPLIT_OK   /* host-test control: a split query goes unnoticed */
++    if (t->chunk != chunk) { t->split++; return 0; }
++#endif
++    return 1;
++}
++
++#endif /* RSX_DRAW_PACKET_H */

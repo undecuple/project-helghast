@@ -1,0 +1,321 @@
+KZ3 patch 2214 (walker plan W1, step 0): KZ3_SMP_KEYED=2 (default off; any non-zero value counts the same way) counts how many sampler tables a flip would need if a table could be reused by every draw that matches it on the units the draw samples. Counting only: the real table choice, the ring, every wrap and every fence are unchanged.
+
+Cause (read from the code and the series-1124 logs, NOT run in the game): W1 proposed keying the sampler-table cache on the used-unit mask to stop the 128-table sampler ring wrapping. Two of its premises do not hold. (1) Patch 2045 (default on) already binds SMP_DEFAULT on every unit the fragment program does not sample (g_ld_fp_units_cur from get_pso), so today's 16-slot memcmp already compares unused units as constants; [perf-walk2] unit-skips 228k-387k/s. (2) With patch 2213 the wrap no longer drains (desc 82 -> 34 ms/s, gpuwait other 0.0 ms) and fps did not move (series 1124: 2213 no effect); smptbl itself is 1.8-3.8 ms/s (0.08-0.17 ms/flip) and sampler_table_needs_flush scans only when the ring is full. What is left of W1 with 2213 on is under 0.1 ms/flip. The one part that could still cut the number of distinct tables is COMPATIBLE reuse: a table T can serve draw D when T[u] == D[u] for every unit u D samples (today an unused unit must also match exactly: a table made by a draw that sampled u cannot serve a draw that leaves u DEFAULT). Nobody has measured how many tables that saves; this patch measures it before any behaviour change is funded.
+
+Change: new pure header rsx_smp_keyed.h: a ring-sized table store with a 256-entry open-addressed u16 index keyed by fnv1a(mask, slots & mask) (home bucket from the hash's top bits), an exact-key probe, then a compatible linear scan, a take, and a needs_flush preflight that uses the same lookup as the take (so the preflight and sampler_table cannot disagree); a reset clears the index. Tables are never merged. rsx_smpk_probe runs two such rings beside the real one on the same draws: "today" (all 16 units compared, = the memcmp; it must wrap exactly when the real ring wraps on the sampler side, real_wraps is the self-check) and "keyed" (the draw's used-unit mask). rsx_live_draw.c: ld_smpk_note(smp_slots) just before sampler_table() with mask g_ld_fp_units_cur, outside the smptbl/desc timers (so a KZ3_SMP_KEYED=2 run does not inflate the [perf-walk2] smptbl and TLS desc numbers that step 1 would be judged by); both shadows reset next to the real resets that the keyed policy would share (frame recycle in ld_flush, ld_movie_reset_rings, vertex-ring overflow, a draw-path wrap forced by the SRV ring, new frame in ld_present_body); a sampler-only wrap only counts real_wraps; a failed real take (LD_TAKE_FAIL in sampler_table) counts take_fail, because the shadows then ran one take ahead and real_wraps may trail today.wraps until the next reset. One line per second, counters per second:
+  [smp-keyed] t=Ns flips=F today{tables= hit= wraps= real_wraps= take_fail= peak_per_flip=} keyed{tables= hit_exact= hit_compat= wraps= peak_per_flip=} flips_wrapped= fewer_wraps_keyed= idx_collisions= add_fail=
+tables = takes (a table taken again after a wrap counts again); wraps = sampler wraps of each shadow; flips_wrapped = flips in which today's shadow wrapped at least once; fewer_wraps_keyed = of those, flips in which the keyed shadow wrapped fewer times; add_fail = shadow takes refused by a full index (a bug, must be 0). peak_per_flip = most takes in one flip, INFORMATIONAL only: the ring also resets inside a flip (vertex-ring overflow, SRV wrap), so takes per flip are summed across those resets and say nothing about whether the sampler ring wrapped. The gate is counted in wraps for that reason.
+
+Gate for step 1 (mode 1, the compatible lookup for the real ring, NOT in this patch): step 1 can only save sampler wraps, so fund it only if a K4 run with KZ3_SMP_KEYED=2 shows, in the seconds with today.wraps > 0, keyed.wraps < today.wraps (fewer_wraps_keyed > 0), with the self-check holding in those seconds (real_wraps == today.wraps where take_fail == 0, add_fail == 0); the size of the saving is today.wraps - keyed.wraps per second. Even then the A/B for step 1 is with 2213 off, because with 2213 on there is under 0.05 ms/flip left to win. Step 1 as designed: per-table mask, index cleared at every ring reset, needs_flush through the same lookup, the descriptor signature (fnv1a over smp_slots after sampler_table) hashing the chosen table base instead of smp_slots, ld_smp_bind on compatible hits (2213), mask passed in explicitly; risk: an under-reported fp_units would hand a unit a wrong sampler (2045 already trusts the same mask), so a pixel-identical screenshot A/B is required.
+
+Expected effect: none on fps or output (counting only). Off: one getenv on the first draw, then an int test per draw, reset and flip. On: two lookups per draw (an index probe and, on a miss, a scan of at most 128 tables per shadow); ASSUMPTION: well under 0.1 ms/flip at K4 draw counts, not measured.
+NOT verified: no game run, no Windows build; the probe's numbers at K4; that ld_present_body runs exactly once per flip (ASSUMPTION, taken from the "new frame" comment there); real_wraps == today.wraps in a real run (equal in the host model only). Host test: tools/smoke/test_smp_keyed.sh.
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -2706,6 +2706,71 @@
+     ld_smp_bind(g.smp_ring_used);                                      /* patch 2213: the draw that takes it binds it */
+     return g.smp_ring_used++ * SMP_TABLE_SIZE;
+ }
++/* Patch 2214: KZ3_SMP_KEYED=2 (default off) counts how many sampler tables a flip would need if a table could serve every
++ * draw that matches it on the units the draw samples (rsx_smp_keyed.h), beside today's all-16-slot compare. Counting only:
++ * the real table choice, the ring and every fence are unchanged. One `[smp-keyed]` line per second. Any other non-zero value
++ * also counts only (mode 1, the compatible lookup for the real ring, is not in this patch). */
++#include "rsx_smp_keyed.h"
++static rsx_smpk_probe g_ld_smpk;
++static int g_ld_smpk_mode = -1;
++static ULONGLONG g_ld_smpk_t0, g_ld_smpk_tstart;
++static int ld_smpk_on(void)
++{
++    if (g_ld_smpk_mode < 0) {
++        const char* e = getenv("KZ3_SMP_KEYED");
++        g_ld_smpk_mode = (e && e[0] && e[0] != '0') ? 2 : 0;
++        rsx_smpk_probe_init(&g_ld_smpk);
++        if (g_ld_smpk_mode)
++            fprintf(stderr, "[smp-keyed] KZ3_SMP_KEYED=%s: counting sampler tables per flip, exact vs used-unit-compatible (no behaviour change%s; patch 2214)\n",
++                    e, e[0] == '2' ? "" : ", only mode 2 exists");
++    }
++    return g_ld_smpk_mode;
++}
++/* The draw about to call sampler_table(slots); its used-unit mask is the one get_pso stored (patch 2045). */
++static void ld_smpk_note(const u32 slots[SMP_TABLE_SIZE])
++{
++    if (ld_smpk_on() > 0) rsx_smpk_probe_note(&g_ld_smpk, g_ld_fp_units_cur & RSX_SMPK_ALL, slots);
++}
++/* The real cursor went back to 0 for a reason the compatible policy would share (frame, movie, vertex-ring overflow, SRV-ring wrap). */
++static void ld_smpk_reset(void)
++{
++    if (g_ld_smpk_mode > 0) rsx_smpk_probe_reset(&g_ld_smpk);
++}
++/* The real ring wrapped because the sampler side was full (self-check: the exact shadow must have wrapped at the same draw). */
++static void ld_smpk_real_wrap(void)
++{
++    if (g_ld_smpk_mode > 0) g_ld_smpk.real_wraps++;
++}
++/* The real take failed (failed wait, lost device): the shadows took a table the real ring did not, so real_wraps may trail
++ * today.wraps until the next reset; the line prints take_fail so such seconds are left out of the self-check. */
++static void ld_smpk_take_fail(void)
++{
++    if (g_ld_smpk_mode > 0) g_ld_smpk.real_take_fail++;
++}
++static void ld_smpk_flip(void)
++{
++    if (ld_smpk_on() <= 0) return;
++    rsx_smpk_probe* p = &g_ld_smpk;
++    rsx_smpk_probe_flip(p);
++    const ULONGLONG now = GetTickCount64();
++    if (!g_ld_smpk_t0) { g_ld_smpk_t0 = g_ld_smpk_tstart = now; return; }
++    if (now - g_ld_smpk_t0 < 1000) return;
++    fprintf(stderr, "[smp-keyed] t=%llus flips=%llu today{tables=%llu hit=%llu wraps=%llu real_wraps=%llu take_fail=%llu peak_per_flip=%u} "
++            "keyed{tables=%llu hit_exact=%llu hit_compat=%llu wraps=%llu peak_per_flip=%u} flips_wrapped=%llu fewer_wraps_keyed=%llu "
++            "idx_collisions=%llu add_fail=%llu\n",
++            (unsigned long long)((now - g_ld_smpk_tstart) / 1000u), (unsigned long long)p->flips,
++            (unsigned long long)p->take_ex, (unsigned long long)p->hit_ex, (unsigned long long)p->wraps_ex,
++            (unsigned long long)p->real_wraps, (unsigned long long)p->real_take_fail, p->peak_ex,
++            (unsigned long long)p->take_co, (unsigned long long)p->hit_exact, (unsigned long long)p->hit_compat,
++            (unsigned long long)p->wraps_co, p->peak_co, (unsigned long long)p->flips_wrap_ex, (unsigned long long)p->flips_fewer_co,
++            (unsigned long long)(p->ex.idx_collisions + p->co.idx_collisions), (unsigned long long)p->add_fail);
++    g_ld_smpk_t0 = now;
++    /* per-second counters restart; the shadows keep their tables */
++    p->hit_ex = p->take_ex = p->wraps_ex = p->hit_exact = p->hit_compat = p->take_co = p->wraps_co = p->real_wraps = 0;
++    p->real_take_fail = p->add_fail = 0;
++    p->peak_ex = p->peak_co = 0; p->flips = p->flips_wrap_ex = p->flips_fewer_co = 0;
++    p->ex.idx_collisions = p->co.idx_collisions = 0;
++}
+ 
+ static D3D12_GPU_DESCRIPTOR_HANDLE srv_table(const u32 slots[SRV_TABLE_SIZE])
+ {
+@@ -2831,7 +2896,7 @@
+         return invalid;
+     }
+     const u32 base = ld_smp_take();
+-    if (base == LD_TAKE_FAIL) { D3D12_GPU_DESCRIPTOR_HANDLE invalid = {0}; return invalid; }   /* patch 2157 */
++    if (base == LD_TAKE_FAIL) { ld_smpk_take_fail(); D3D12_GPU_DESCRIPTOR_HANDLE invalid = {0}; return invalid; }   /* patch 2157; 2214 */
+     memcpy(g.smp_ring_slots[base / SMP_TABLE_SIZE], slots,
+            sizeof(g.smp_ring_slots[0]));
+     D3D12_CPU_DESCRIPTOR_HANDLE dst;
+@@ -3598,6 +3663,7 @@
+         if (g_rsx_s7p.on) rsx_s7p_ring_reset(&g_rsx_s7p);   /* patch 2204: ring cursor reset (frame slot) */
+         g.vb_used = 0; g.ib_used = 0; g.cb_used = 0; g.ps_cb_used = 0; ld_cbr_invalidate(&g_ld_cbr);
+         g.srv_ring_used = 0; g_srv_desc_gen++;   /* patch 2045: the memo's bases are reused */ g.smp_ring_used = 0;
++        ld_smpk_reset();   /* patch 2214 */
+         ld_rb_drain();   /* patch 2027: frame N-1 is done */
+         return;
+     }
+@@ -13102,6 +13168,7 @@
+     g.ps_cb_used = 0;
+     g.srv_ring_used = 0; g_srv_desc_gen++;   /* patch 2045: the memo's bases are reused */
+     g.smp_ring_used = 0;
++    ld_smpk_reset();   /* patch 2214 */
+     ld_rm_clear_slot(g.fr_cur);   /* patch 2153: same as the old reset, which did not wait either */
+     g.depth_cleared = 0;
+ }
+@@ -15438,6 +15505,7 @@
+         g.ps_cb_used = 0;
+         g.srv_ring_used = 0; g_srv_desc_gen++;   /* patch 2045: the memo's bases are reused */
+         g.smp_ring_used = 0;
++        ld_smpk_reset();   /* patch 2214 */
+     }
+     LDW_T0(vcopy_t0);
+     LDS_PUSH(s_vc, RSX_SB_FILL);   /* patch 2188 */
+@@ -16262,6 +16330,7 @@
+         }
+         if (!smp_only) { g.srv_ring_used = 0; g_srv_desc_gen++; }   /* patch 2045: the memo's bases are reused */
+         g.smp_ring_used = 0;
++        if (srv_ring_full) ld_smpk_reset(); else ld_smpk_real_wrap();   /* patch 2214: an SRV wrap resets both policies alike */
+     }
+ 
+     D3D12_RESOURCE_BARRIER bar = {0};
+@@ -16353,6 +16422,7 @@
+     const D3D12_GPU_DESCRIPTOR_HANDLE table = srv_table(slots);
+     LDT_ADD(RSX_TLS_DESC, dsc1_t0);
+     LDW_ADD(RSX_PERF_W_D_SRVTBL_T, srvtbl_t0);
++    ld_smpk_note(smp_slots);   /* patch 2214: KZ3_SMP_KEYED=2 counts, the real choice below is unchanged; outside the smptbl/desc timers */
+     LDW_T0(smptbl_t0);
+     LDT_T0(dsc2_t0);
+     const D3D12_GPU_DESCRIPTOR_HANDLE stbl = sampler_table(smp_slots);
+@@ -21313,6 +21383,7 @@
+     if (g_rsx_s7p.on) rsx_s7p_ring_reset(&g_rsx_s7p);   /* patch 2204: ring cursor reset (new frame) */
+     g.vb_used = 0; g.ib_used = 0; g.cb_used = 0; g.ps_cb_used = 0; ld_cbr_invalidate(&g_ld_cbr);
+     g.srv_ring_used = 0; g_srv_desc_gen++;   /* patch 2045: the memo's bases are reused */ g.smp_ring_used = 0;
++    ld_smpk_flip(); ld_smpk_reset();   /* patch 2214: one flip ends here */
+     ld_rm_clear_slot(g.fr_cur);   /* patch 2153 */
+ #if !defined(YZ_PERF_CLEAN)
+     g_ld_frame_vertex_constant_ring_recycles = 0;
+diff --git a/libs/video/rsx_smp_keyed.h b/libs/video/rsx_smp_keyed.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_smp_keyed.h
+@@ -0,0 +1,171 @@
++/* rsx_smp_keyed.h - KZ3 patch 2214 (KZ3_SMP_KEYED): sampler-table lookup keyed on the units the draw samples.
++ *
++ * Today sampler_table() reuses a ring table only when all 16 sampler slots match (memcmp). Patch 2045 already binds
++ * SMP_DEFAULT on every unit the fragment program does not sample, so a table cannot differ from a draw only in an unused
++ * unit; but a table made by a draw that sampled unit u (slot X) cannot serve a later draw that does not sample u (slot
++ * DEFAULT) although it would sample the same thing. A table T is COMPATIBLE with draw D when T[u] == D[u] for every unit u in
++ * D's used-unit mask. This header holds that lookup: an exact (mask, masked slots) hash probe, then a compatible linear
++ * scan, then a take; the cursor and the "full" test (needs_flush) use the same lookup so the preflight and the take cannot
++ * disagree. Tables are never merged (an existing table's DEFAULT units are never filled: it may be in flight).
++ *
++ * Patch 2214 itself only COUNTS (KZ3_SMP_KEYED=2, rsx_smpk_probe): two ring-sized shadows run beside the real ring on the
++ * same draws, one with today's policy (all 16 units compared) and one with the compatible policy; the real table choice is
++ * unchanged. Mode 1 (use the compatible lookup for the real ring) is NOT in this patch: it is funded only if the probe shows
++ * the compatible shadow wrapping fewer times than today's on the same draws (see the patch header).
++ * Pure bookkeeping, no D3D12 types: tools/smoke/test_smp_keyed.sh builds it on the host. */
++#ifndef RSX_SMP_KEYED_H
++#define RSX_SMP_KEYED_H
++#include <stdint.h>
++#include <string.h>
++#define RSX_PATCH_2214 1
++#define RSX_SMPK_UNITS 16u
++#define RSX_SMPK_CAP 128u                    /* = SMP_RING_TABLES (128 tables x 16 samplers = D3D12's 2048-sampler heap) */
++#define RSX_SMPK_IDX_BITS 8u
++#define RSX_SMPK_IDX (1u << RSX_SMPK_IDX_BITS) /* open-addressed index = 2 x CAP, load <= 1/2 */
++#define RSX_SMPK_ALL 0xFFFFu                 /* every unit: today's full-table compare */
++
++/* Test hook: the host test forces collisions by defining RSX_SMPK_HASH before the include. */
++#ifndef RSX_SMPK_HASH
++#define RSX_SMPK_HASH(m, s) rsx_smpk_hash((m), (s))
++#endif
++/* Negative control: the broken variant ignores the mask in the compare (no unit is compared). */
++#ifdef SMP_KEYED_BROKEN
++#define RSX_SMPK_CMP_MASK(m) ((void)(m), 0u)
++#else
++#define RSX_SMPK_CMP_MASK(m) (m)
++#endif
++
++typedef struct {
++    uint32_t n;                                     /* tables in use (the ring cursor) */
++    uint16_t mask[RSX_SMPK_CAP];                    /* used-unit mask of the draw that created table i */
++    uint32_t slots[RSX_SMPK_CAP][RSX_SMPK_UNITS];   /* the 16 sampler slots written into table i */
++    uint16_t idx[RSX_SMPK_IDX];                     /* 0 = empty, else 1 + table; key (mask, slots & mask) */
++    uint64_t idx_collisions;                        /* insert probes that met another key */
++} rsx_smpk;
++
++static inline uint64_t rsx_smpk_hash(uint32_t mask, const uint32_t* slots)
++{
++    uint64_t h = 1469598103934665603ull;
++    const uint32_t m = mask & RSX_SMPK_ALL;
++    for (uint32_t b = 0; b < 2u; b++) { h ^= (m >> (8u * b)) & 0xFFu; h *= 1099511628211ull; }
++    for (uint32_t u = 0; u < RSX_SMPK_UNITS; u++) {
++        const uint32_t v = ((m >> u) & 1u) ? slots[u] : 0u;
++        for (uint32_t b = 0; b < 4u; b++) { h ^= (v >> (8u * b)) & 0xFFu; h *= 1099511628211ull; }
++    }
++    return h;
++}
++/* Home bucket from the hash's top bits (FNV-1a's low bits depend only on the inputs' low bits: few distinct sampler slots
++ * there gave ~2.5 probes per insert in the host model). */
++static inline uint32_t rsx_smpk_home(uint64_t h) { return (uint32_t)((h * 0x9E3779B97F4A7C15ull) >> (64u - RSX_SMPK_IDX_BITS)); }
++/* Ring reset (every place the real cursor goes back to 0): the index goes with it. */
++static inline void rsx_smpk_reset(rsx_smpk* k)
++{
++    k->n = 0;
++    /*RESET*/ memset(k->idx, 0, sizeof k->idx);
++}
++static inline void rsx_smpk_init(rsx_smpk* k) { memset(k, 0, sizeof *k); }
++/* Table i matches draw (mask, slots) on every unit the draw samples. */
++static inline int rsx_smpk_compat(const rsx_smpk* k, uint32_t i, uint32_t mask, const uint32_t* slots)
++{
++    const uint32_t m = RSX_SMPK_CMP_MASK(mask & RSX_SMPK_ALL);
++    for (uint32_t u = 0; u < RSX_SMPK_UNITS; u++)
++        if (((m >> u) & 1u) && k->slots[i][u] != slots[u]) return 0;
++    return 1;
++}
++/* Exact key: same mask and same slots on the masked units. */
++static inline int rsx_smpk_key_eq(const rsx_smpk* k, uint32_t i, uint32_t mask, const uint32_t* slots)
++{
++    return k->mask[i] == (uint16_t)(mask & RSX_SMPK_ALL) && rsx_smpk_compat(k, i, mask, slots);
++}
++static inline int rsx_smpk_find_exact(const rsx_smpk* k, uint32_t mask, const uint32_t* slots)
++{
++    uint32_t p = rsx_smpk_home(RSX_SMPK_HASH(mask, slots));
++    for (uint32_t probes = 0; probes < RSX_SMPK_IDX && k->idx[p]; probes++, p = (p + 1u) & (RSX_SMPK_IDX - 1u)) {
++        const uint32_t e = k->idx[p] - 1u;
++        /*KEYEQ*/ if (e < k->n && rsx_smpk_key_eq(k, e, mask, slots)) return (int)e;
++    }
++    return -1;
++}
++/* Lookup: 1 = exact hit, 2 = compatible hit (a table made by a draw with another mask), 0 = miss. *out = the table. */
++enum { RSX_SMPK_MISS = 0, RSX_SMPK_HIT_EXACT = 1, RSX_SMPK_HIT_COMPAT = 2 };
++static inline int rsx_smpk_lookup(const rsx_smpk* k, uint32_t mask, const uint32_t* slots, uint32_t* out)
++{
++    const int e = rsx_smpk_find_exact(k, mask, slots);
++    if (e >= 0) { if (out) *out = (uint32_t)e; return RSX_SMPK_HIT_EXACT; }
++    for (uint32_t i = 0; i < k->n; i++)
++        if (rsx_smpk_compat(k, i, mask, slots)) { if (out) *out = i; return RSX_SMPK_HIT_COMPAT; }
++    return RSX_SMPK_MISS;
++}
++/* Take the next table for (mask, slots): its index, -1 when the ring is full (the caller wraps first), or -2 when the index
++ * has no empty entry. With n <= CAP = IDX / 2 and the index cleared at every reset that cannot happen; -2 means a reset that
++ * kept stale entries (a bug), and the bounded probe turns it into a visible failure instead of an endless loop. */
++static inline int rsx_smpk_add(rsx_smpk* k, uint32_t mask, const uint32_t* slots)
++{
++    if (k->n >= RSX_SMPK_CAP) return -1;
++    uint32_t p = rsx_smpk_home(RSX_SMPK_HASH(mask, slots)), probes = 0;
++    for (; probes < RSX_SMPK_IDX && k->idx[p]; probes++) { k->idx_collisions++; p = (p + 1u) & (RSX_SMPK_IDX - 1u); }
++    if (probes == RSX_SMPK_IDX) return -2;
++    const uint32_t i = k->n++;
++    k->mask[i] = (uint16_t)(mask & RSX_SMPK_ALL);
++    memcpy(k->slots[i], slots, sizeof k->slots[i]);
++    k->idx[p] = (uint16_t)(1u + i);
++    return (int)i;
++}
++/* The preflight: 1 = this draw needs a new table and the ring is full (same lookup as the take, so they cannot disagree). */
++static inline int rsx_smpk_needs_flush(const rsx_smpk* k, uint32_t mask, const uint32_t* slots)
++{
++    if (k->n < RSX_SMPK_CAP) return 0;
++    return rsx_smpk_lookup(k, mask, slots, NULL) == RSX_SMPK_MISS;
++}
++
++/* ---- KZ3_SMP_KEYED=2 probe: counts only, the real table choice is unchanged ----
++ * ex = a ring-sized shadow with today's policy (mask RSX_SMPK_ALL: all 16 units compared, = the memcmp), which must wrap
++ * exactly when the real ring wraps on the sampler side (wraps_ex vs real_wraps is the probe's self-check);
++ * co = the same ring with the compatible policy (the draw's used-unit mask). Both reset wherever the real cursor resets for
++ * another reason (frame, movie, vertex-ring overflow, an SRV-ring wrap); a sampler wrap resets only the shadow that wrapped.
++ * The gate is counted in WRAPS, not takes: the ring also resets inside a flip (vertex-ring overflow, SRV wrap), so more than
++ * CAP takes in one flip does not mean the sampler ring wrapped, and both policies taking more than CAP per flip does not mean
++ * the compatible one saves nothing. A step-1 saving is a sampler wrap the compatible shadow does not make. */
++typedef struct {
++    rsx_smpk ex, co;
++    uint64_t hit_ex, take_ex, wraps_ex;          /* today's policy */
++    uint64_t hit_exact, hit_compat, take_co, wraps_co;   /* the compatible policy: exact-key hit, compatible hit, take, wrap */
++    uint64_t real_wraps;                         /* sampler wraps of the real ring (self-check against wraps_ex) */
++    uint64_t real_take_fail;                     /* real takes that failed (LD_TAKE_FAIL): the shadows ran one take ahead */
++    uint64_t add_fail;                           /* shadow takes refused by a full index (a bug; must stay 0) */
++    uint32_t flip_take_ex, flip_take_co;         /* takes in the current flip (informational: summed across in-flip resets) */
++    uint32_t flip_wraps_ex, flip_wraps_co;       /* sampler wraps in the current flip */
++    uint32_t peak_ex, peak_co;                   /* max takes per flip since the last fold (informational) */
++    uint64_t flips, flips_wrap_ex, flips_fewer_co; /* flips where today's shadow wrapped; of those, flips the compatible one wrapped fewer times */
++} rsx_smpk_probe;
++
++static inline void rsx_smpk_probe_init(rsx_smpk_probe* p) { memset(p, 0, sizeof *p); }
++static inline void rsx_smpk_probe_reset(rsx_smpk_probe* p) { rsx_smpk_reset(&p->ex); rsx_smpk_reset(&p->co); }
++static inline void rsx_smpk_probe_note(rsx_smpk_probe* p, uint32_t mask, const uint32_t* slots)
++{
++    if (rsx_smpk_lookup(&p->ex, RSX_SMPK_ALL, slots, NULL) != RSX_SMPK_MISS) p->hit_ex++;
++    else {
++        if (p->ex.n >= RSX_SMPK_CAP) { p->wraps_ex++; p->flip_wraps_ex++; rsx_smpk_reset(&p->ex); }
++        if (rsx_smpk_add(&p->ex, RSX_SMPK_ALL, slots) < 0) p->add_fail++;
++        p->take_ex++; p->flip_take_ex++;
++    }
++    const int h = rsx_smpk_lookup(&p->co, mask, slots, NULL);
++    if (h == RSX_SMPK_HIT_EXACT) p->hit_exact++;
++    else if (h == RSX_SMPK_HIT_COMPAT) p->hit_compat++;
++    else {
++        if (p->co.n >= RSX_SMPK_CAP) { p->wraps_co++; p->flip_wraps_co++; rsx_smpk_reset(&p->co); }
++        if (rsx_smpk_add(&p->co, mask, slots) < 0) p->add_fail++;
++        p->take_co++; p->flip_take_co++;
++    }
++}
++/* End of a flip: fold the flip's wraps into the gate counters and its takes into the (informational) peaks. */
++static inline void rsx_smpk_probe_flip(rsx_smpk_probe* p)
++{
++    p->flips++;
++    /*GATE*/ if (p->flip_wraps_ex > 0u) { p->flips_wrap_ex++; if (p->flip_wraps_co < p->flip_wraps_ex) p->flips_fewer_co++; }
++    if (p->flip_take_ex > p->peak_ex) p->peak_ex = p->flip_take_ex;
++    if (p->flip_take_co > p->peak_co) p->peak_co = p->flip_take_co;
++    p->flip_take_ex = p->flip_take_co = 0;
++    p->flip_wraps_ex = p->flip_wraps_co = 0;
++}
++#endif

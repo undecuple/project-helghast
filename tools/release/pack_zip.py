@@ -2,7 +2,7 @@
 """Pack an assembled payload (assemble_payload.py --out DIR) into the portable zip
 (release pass 4). Standard library only.
 
-    pack_zip.py --payload DIR --out Project-Helghast-<version>-portable.zip (names.zip_name) [--top names.ZIP_TOP] [--replace]
+    pack_zip.py --payload DIR --out Project-Helghast-<version>-Windows-x64.zip (names.zip_name) [--top names.ZIP_TOP] [--replace]
 
 Before writing anything it checks the payload against its own manifest.json: every listed file present with the
 listed size and SHA-256, nothing on disk that the manifest does not list (besides manifest.json and VERSION.txt),

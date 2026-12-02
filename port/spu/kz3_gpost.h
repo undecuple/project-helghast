@@ -207,6 +207,40 @@ int kz3_gpost_format_batch(const kz3_gpost_plan* p, uint32_t i, char* out, int n
 const kz3_gpost_plan* kz3_gpost_plan_get(uint32_t frame);
 void kz3_gpost_publish(const kz3_gpost_plan* p);
 
+/* ---- KZ3_GPOST_E31 (runtime patch 2237): claim the S36 Upsample-over for the GPU ----------------------------------------
+ * At the runner call (r3 = item) the list's LAST batch is S36 when it is the expected 720p Upsample-over: mask 0x100, excl 0,
+ * ctx 0, the runner predicate true for this item, and the P2 parse of its command lists gives job Upsample (33), one input in
+ * surface 2, a read-modify-write list on the destination, destination = surface 0's EA, surface 0 1280x720 and surface 2
+ * 640x360 at 4 bytes per pixel, and a tiling of whole 8-pixel-multiple columns that covers surface 0 exactly.
+ * kz3_gpost_e31_find only reads guest memory; it fills the claim words (KZ3_E31_W_*, the same order as RSX_E31_W_* in the
+ * runtime's rsx_gpost_e31.h; the caller sets SEQ and MODE) and returns KZ3_E31_OK or the reject reason. `scratch` is a plan
+ * the call may overwrite (b[0] and p2 only). host_aa_active = rsx_live_draw_host_aa_active() (with SPU MLAA its batches would
+ * rewrite idx0 after the scene copy: no claim), gpu_ready = rsx_live_draw_gpost_e31_ready(). The caller
+ * (kz3_ppu_overrides.cpp) publishes the claim and, in mode 1, zeroes [batch+0xC] around the runner (mask_off/mask_restore). */
+enum {
+    KZ3_E31_W_SEQ, KZ3_E31_W_MODE, KZ3_E31_W_DST_EA, KZ3_E31_W_DST_PITCH, KZ3_E31_W_UP_EA, KZ3_E31_W_UP_PITCH,
+    KZ3_E31_W_W, KZ3_E31_W_H, KZ3_E31_W_SW, KZ3_E31_W_SH, KZ3_E31_W_TW, KZ3_E31_W_TH, KZ3_E31_W_COLS, KZ3_E31_W_ROWS,
+    KZ3_E31_W_BATCH, KZ3_E31_W_N
+};
+/* reject reasons: the same values as RSX_E31_REJ_* (the runtime counts them) */
+enum { KZ3_E31_REJ_NOLIST, KZ3_E31_REJ_NO100, KZ3_E31_REJ_PARSE, KZ3_E31_REJ_SIZE, KZ3_E31_REJ_AAOFF, KZ3_E31_REJ_NOTREADY,
+       KZ3_E31_REJ_N, KZ3_E31_OK = 255 };
+int kz3_gpost_e31_find(const kz3_gpost_mem* m, kz3_gpost_build build, uint32_t item, uint32_t renderer, int host_aa_active,
+                       int gpu_ready, kz3_gpost_plan* scratch, uint32_t* w);
+/* Mode 1, around the runner. mask_off: zero [batch+0xC] of the claimed S36 (w = the claim words) and remember the list it was
+ * found in. mask_restore, after the runner returned: put 0x100 back, but only while the renderer's list is still the same
+ * array of the same length ending in that batch AND the mask word still holds the 0 written (compare-and-swap when `cas` is
+ * given, the runtime's; a read and a write without it, the host tests). The runner's Unlock lets the next frame's list build
+ * (0x0020ADDC, main PPU thread) start before this thread restores; a build that already rewrote the word must not be
+ * overwritten. ASSUMPTION: the game never builds a batch with mask 0 (it would never run), so a 0 is still ours.
+ * Returns 0 = nothing held, 1 = restored, -1 = list rebuilt, -2 = the mask word changed (both: left as the game wrote it). */
+typedef struct {
+    uint32_t batch, list, n;
+} kz3_gpost_e31_held;
+typedef int (*kz3_gpost_cas32_fn)(void* u, uint32_t ea, uint32_t expect, uint32_t v);
+void kz3_gpost_e31_mask_off(const kz3_gpost_mem* m, uint32_t renderer, const uint32_t* w, kz3_gpost_e31_held* h);
+int kz3_gpost_e31_mask_restore(const kz3_gpost_mem* m, kz3_gpost_cas32_fn cas, uint32_t renderer, kz3_gpost_e31_held* h);
+
 #ifdef __cplusplus
 }
 #endif

@@ -920,6 +920,90 @@ void func_002093B0(ppu_context* ctx) { kz3_mblur_body(ctx, func_002093B0__lifted
 #endif
 #endif
 
+#if defined(PPU_OVERRIDE_007BDC90) || defined(PPU_OVERRIDE_007C5D6C) || defined(PPU_OVERRIDE_004DCB80) || \
+    defined(PPU_OVERRIDE_0014EBB4) || defined(PPU_OVERRIDE_007A7B80) || defined(PPU_OVERRIDE_007AFC28) || \
+    defined(PPU_OVERRIDE_004CF728) || defined(PPU_OVERRIDE_0014A888)
+/* KZ3_SIXTY_STEP (default 0 = off; ENHANCEMENT, gameplay, opt-in, D105): physics drain on due frames + input latch
+ * counted in logic slots, active only when the frame-rate limit is above 30. Cause, change, effect and what is not
+ * verified: port/spu/kz3_sixty.c header; host test tools/smoke/test_sixty_step.sh. Four entry hooks, each acting only
+ * at its GameWorld::Update call site (the lr), every other caller passes straight through:
+ *   GameWorld::Update 0x7C9E20 (1.00 0x7B3D..) -> 0x7BDC90 @lr 0x7C9F60 (1.00 0x7A7B80 @0x7B3E18): after it, pre_drain
+ *   (bookkeeping; the hold when W+0x140 == 0);  -> 0x14EBB4 @lr 0x7C9FF0 (1.00 0x14A888 @0x7B3EA8): after it, the
+ *   deferred hold (stash W+0x108 on a non-due frame, decided after the listeners ran);  -> 0x7C5D6C @lr 0x7CA1D4 (1.00 0x7AFC28 @0x7B4088): before it, post_drain
+ *   (restore);  InputMap::Update 0x4DCB80 @lr 0x4DD0E0 (1.00 0x4CF728 @0x4CFCE8): latch_pre / latch_post around it.
+ * With KZ3_SIXTY_STEP unset the hooks only call the lifted bodies (no guest access). */
+#include "kz3_sixty.h"
+#include <chrono>
+extern "C" int kz3_fps_limit_eff(void);   /* port/kz3/main.cpp (patch 2107 Options > Display > Frame rate limit) */
+static uint32_t kz3_sx_r32(void*, uint32_t ea) { return vm_read32(ea); }
+static void kz3_sx_w32(void*, uint32_t ea, uint32_t v) { vm_write32(ea, v); }
+static uint8_t kz3_sx_r8(void*, uint32_t ea) { return vm_read8(ea); }
+static double kz3_sx_now_ms(void*)
+{
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static const kz3_sixty_mem kz3_sx_mem = { nullptr, kz3_sx_r32, kz3_sx_w32, kz3_sx_r8, kz3_sx_now_ms };
+static void kz3_sixty_update_body(ppu_context* ctx, void (*orig)(ppu_context*), uint32_t site)
+{
+    uint32_t lr = (uint32_t)ctx->lr, W = (uint32_t)ctx->gpr[3];
+    orig(ctx);
+    if (!kz3_sixty_at(lr, site, kz3_sixty_env())) return;
+    int limit = kz3_fps_limit_eff(), active = kz3_sixty_gate(1, limit);
+    static int s_last = -1; static double s_next = 0.0;
+    double now = kz3_sx_now_ms(nullptr);
+    char line[512];
+    if (active != s_last || now >= s_next) {   /* one line when the gate turns, then every 10 s */
+        kz3_sixty_report(line, sizeof line, active, limit);
+        fprintf(stderr, "%s\n", line);
+        s_last = active; s_next = now + 10000.0;
+    }
+    kz3_sixty_pre_drain(&kz3_sx_mem, W, active);
+}
+static void kz3_sixty_post_body(ppu_context* ctx, void (*orig)(ppu_context*), uint32_t site)
+{
+    if (kz3_sixty_at((uint32_t)ctx->lr, site, kz3_sixty_env())) kz3_sixty_post_drain(&kz3_sx_mem, (uint32_t)ctx->gpr[3]);
+    orig(ctx);
+}
+static void kz3_sixty_latch_body(ppu_context* ctx, void (*orig)(ppu_context*), uint32_t site)
+{
+    uint32_t lr = (uint32_t)ctx->lr, M = (uint32_t)ctx->gpr[3], W = kz3_sixty_world();
+    if (!kz3_sixty_at(lr, site, kz3_sixty_env()) || !W) { orig(ctx); return; }
+    kz3_sixty_latch_pre(&kz3_sx_mem, M, W, kz3_sixty_active());
+    orig(ctx);
+    kz3_sixty_latch_post(&kz3_sx_mem, M, W);
+}
+static void kz3_sixty_notify_body(ppu_context* ctx, void (*orig)(ppu_context*), uint32_t site)
+{
+    uint32_t lr = (uint32_t)ctx->lr;
+    orig(ctx);   /* plain return (no tail call): the listeners have all run */
+    if (kz3_sixty_at(lr, site, kz3_sixty_env())) kz3_sixty_after_notify(&kz3_sx_mem, (uint32_t)ctx->gpr[23]);   /* r23 = W */
+}
+#ifdef PPU_OVERRIDE_007BDC90
+void func_007BDC90(ppu_context* ctx) { kz3_sixty_update_body(ctx, func_007BDC90__lifted, 0x007C9F60u); }   /* @0x007BDC90 */
+#endif
+#ifdef PPU_OVERRIDE_007A7B80
+void func_007A7B80(ppu_context* ctx) { kz3_sixty_update_body(ctx, func_007A7B80__lifted, 0x007B3E18u); }   /* @0x007A7B80 */
+#endif
+#ifdef PPU_OVERRIDE_007C5D6C
+void func_007C5D6C(ppu_context* ctx) { kz3_sixty_post_body(ctx, func_007C5D6C__lifted, 0x007CA1D4u); }     /* @0x007C5D6C */
+#endif
+#ifdef PPU_OVERRIDE_007AFC28
+void func_007AFC28(ppu_context* ctx) { kz3_sixty_post_body(ctx, func_007AFC28__lifted, 0x007B4088u); }     /* @0x007AFC28 */
+#endif
+#ifdef PPU_OVERRIDE_004DCB80
+void func_004DCB80(ppu_context* ctx) { kz3_sixty_latch_body(ctx, func_004DCB80__lifted, 0x004DD0E0u); }    /* @0x004DCB80 */
+#endif
+#ifdef PPU_OVERRIDE_004CF728
+void func_004CF728(ppu_context* ctx) { kz3_sixty_latch_body(ctx, func_004CF728__lifted, 0x004CFCE8u); }    /* @0x004CF728 */
+#endif
+#ifdef PPU_OVERRIDE_0014EBB4
+void func_0014EBB4(ppu_context* ctx) { kz3_sixty_notify_body(ctx, func_0014EBB4__lifted, 0x007C9FF0u); }   /* @0x0014EBB4 */
+#endif
+#ifdef PPU_OVERRIDE_0014A888
+void func_0014A888(ppu_context* ctx) { kz3_sixty_notify_body(ctx, func_0014A888__lifted, 0x007B3EA8u); }   /* @0x0014A888 */
+#endif
+#endif
+
 #if defined(PPU_OVERRIDE_002006C0) || defined(PPU_OVERRIDE_0020C010)
 /* @0x002006C0 (1.14 @0x0020C010) post-chain batch runner = slot 2 of the post item's vtable, called from the 0xEB00
  * user-command handler with r3 = the post item (the RE notes "0x2006C0", the RE notes "Pass 163").
@@ -934,27 +1018,95 @@ static uint32_t kz3_gp_r32(void*, uint32_t ea) { return vm_read32(ea); }
 static void kz3_gp_w32(void*, uint32_t ea, uint32_t v) { vm_write32(ea, v); }
 static kz3_gpost_plan g_gp_plan;
 static kz3_gpost_saved g_gp_sv;
+/* KZ3_GPOST_E31 (runtime patch 2237, default 0 = off): S36 Upsample-over on the GPU. Before the lifted runner runs, the list's
+ * last batch is checked (kz3_gpost_e31_find: the 720p Upsample-over S36, plus host AA on, which keeps MLAA from rewriting idx0
+ * after the scene copy, and the runtime's pipeline ready); on a claim the geometry is published to the walker
+ * (rsx_live_draw_gpost_e31_claim) and, in mode 1, [batch+0xC] is zeroed for this runner call and restored after it, so the
+ * SPUs never run S36 and the composite's idx0 bind gets the GPU result. The restore is a compare-and-swap 0 -> 0x100 on the
+ * guest word and only while the list is unchanged (kz3_gpost_e31_mask_restore): the runner's Unlock lets the next frame's
+ * list build start on the main thread before this thread gets back here. Mode 2 publishes the claim and writes nothing.
+ * The claim is made here, at the runner, and not after the list build (1.14 @0x0020ADDC): the walker reaches the composite's
+ * idx0 bind only after this runner call's chain released the park, and the next runner call needs the walker past the next
+ * 0xEB00, so at that bind the newest claim is this frame's (rsx_gpost_e31.h "Frame association"); no new override and no
+ * relift are needed. E31 and KZ3_GPU_POST_STEPS exclude each other: with E31 on, P1's step set is ignored (logged once). */
+extern "C" int  rsx_live_draw_gpost_e31_mode(void);
+extern "C" int  rsx_live_draw_gpost_e31_ready(void);
+extern "C" void rsx_live_draw_gpost_e31_claim(const uint32_t* w, uint32_t n);
+extern "C" void rsx_live_draw_gpost_e31_reject(uint32_t reason);
+extern "C" int  rsx_live_draw_host_aa_active(void);
+static kz3_gpost_plan g_e31_scratch;
+/* guest u32 compare-and-swap (big-endian word at vm_base + ea): the restore must not overwrite a word the game rewrote */
+static int kz3_gp_cas32(void*, uint32_t ea, uint32_t expect, uint32_t v)
+{
+    uint32_t e = __builtin_bswap32(expect);
+    return __atomic_compare_exchange_n((uint32_t*)(vm_base + ea), &e, __builtin_bswap32(v), false, __ATOMIC_SEQ_CST,
+                                       __ATOMIC_SEQ_CST);
+}
+/* mode 1: zeroes S36's mask before the runner (h->batch != 0 then); mode 2 or no claim: h->batch = 0, nothing written */
+static void kz3_e31_before_runner(const kz3_gpost_mem* m, kz3_gpost_build build, uint32_t item, uint32_t renderer, int mode,
+                                  kz3_gpost_e31_held* h)
+{
+    h->batch = 0;
+    static uint32_t s_seq = 0, s_claims = 0;
+    uint32_t w[KZ3_E31_W_N];
+    const int r = kz3_gpost_e31_find(m, build, item, renderer, rsx_live_draw_host_aa_active(), rsx_live_draw_gpost_e31_ready(),
+                                     &g_e31_scratch, w);
+    if (r != KZ3_E31_OK) { rsx_live_draw_gpost_e31_reject((uint32_t)r); return; }
+    w[KZ3_E31_W_SEQ] = ++s_seq;
+    w[KZ3_E31_W_MODE] = (uint32_t)mode;
+    rsx_live_draw_gpost_e31_claim(w, KZ3_E31_W_N);   /* before the runner: the walker's bind comes after this chain */
+    if (s_claims++ < 2)
+        fprintf(stderr, "[gpost-e31] claim seq=%u mode=%d batch=0x%08X idx0=0x%08X/%u idx2=0x%08X/%u tile=%ux%u grid=%ux%u\n",
+                w[KZ3_E31_W_SEQ], mode, w[KZ3_E31_W_BATCH], w[KZ3_E31_W_DST_EA], w[KZ3_E31_W_DST_PITCH], w[KZ3_E31_W_UP_EA],
+                w[KZ3_E31_W_UP_PITCH], w[KZ3_E31_W_TW], w[KZ3_E31_W_TH], w[KZ3_E31_W_COLS], w[KZ3_E31_W_ROWS]);
+    if (mode != 1) return;
+    kz3_gpost_e31_mask_off(m, renderer, w, h);
+}
+/* after the runner: restore S36's mask unless the next frame's list build already rewrote it (counted, first 8 logged) */
+static void kz3_e31_after_runner(const kz3_gpost_mem* m, uint32_t renderer, kz3_gpost_e31_held* h)
+{
+    static uint32_t s_left = 0;
+    const uint32_t b = h->batch;
+    const int r = kz3_gpost_e31_mask_restore(m, kz3_gp_cas32, renderer, h);
+    if (r < 0 && s_left++ < 8)
+        fprintf(stderr, "[gpost-e31] mask restore of batch 0x%08X left alone: %s (n=%u)\n", b,
+                r == -1 ? "list rebuilt" : "mask rewritten", s_left);
+}
 static void kz3_gpost_body(ppu_context* ctx, void (*orig)(ppu_context*), kz3_gpost_build build, uint32_t renderer_global)
 {
-    static int s_init = 0, s_logn = 0, s_dumped = 0;
+    static int s_init = 0, s_logn = 0, s_dumped = 0, s_e31 = 0;
     static uint64_t s_want = 0;
     static uint32_t s_calls = 0;
     if (!s_init) {
         s_want = kz3_gpost_parse_steps(getenv("KZ3_GPU_POST_STEPS"));
         const char* l = getenv("KZ3_GPU_POST_LOG");
         s_logn = l ? atoi(l) : 0;
+        s_e31 = rsx_live_draw_gpost_e31_mode();
+        if (s_e31 && s_want) {
+            fprintf(stderr, "[gpost] KZ3_GPOST_E31=%d is on: KZ3_GPU_POST_STEPS=0x%llX ignored (the two exclude each other)\n", s_e31,
+                    (unsigned long long)s_want);
+            s_want = 0;
+        }
         s_init = 1;
         if (s_want || s_logn)
             fprintf(stderr, "[gpost] active: steps=0x%llX log=%d build=%s (runner @0x%08X)\n", (unsigned long long)s_want, s_logn,
                     build == KZ3_GP_BUILD_100 ? "1.00" : "1.14", build == KZ3_GP_BUILD_100 ? 0x2006C0u : 0x20C010u);
     }
-    if (!s_want && !s_logn) { orig(ctx); return; }
+    if (!s_want && !s_logn && !s_e31) { orig(ctx); return; }
     kz3_gpost_mem m = { 0, kz3_gp_r32, kz3_gp_w32 };
     uint32_t item = (uint32_t)ctx->gpr[3];
     uint32_t renderer = vm_read32(renderer_global);
+    kz3_gpost_e31_held e31_held = {0, 0, 0};
+    if (s_e31) kz3_e31_before_runner(&m, build, item, renderer, s_e31, &e31_held);
+    if (!s_want && !s_logn) {
+        orig(ctx);
+        kz3_e31_after_runner(&m, renderer, &e31_held);   /* the claim checked mask == 0x100 */
+        return;
+    }
     kz3_gpost_begin(&m, build, item, renderer, s_want, &g_gp_plan, &g_gp_sv);
     orig(ctx);
     kz3_gpost_end(&m, &g_gp_plan, &g_gp_sv);
+    kz3_e31_after_runner(&m, renderer, &e31_held);
     uint32_t c = s_calls++;
     int every = s_logn > 0 ? s_logn : 120;
     /* the first 8 (kz3_gp_step_frames) frames that claimed something always log their steps (a call counter would miss them: the

@@ -553,6 +553,19 @@ kz3_gpost_rej kz3_gpost_p2_parse(const kz3_gpost_mem* m, kz3_gpost_build build, 
     return KZ3_GP_REJ_NONE;
 }
 
+static void p2_read_surf(const kz3_gpost_mem* m, kz3_gpost_plan* p)
+{
+    kz3_gpost_p2* q = &p->p2;
+    q->surf_valid = 0;
+    if (ea_ok(p->renderer, KZ3_GPOST_SURF_BASE + KZ3_GPOST_NSURF * KZ3_GPOST_SURF_STRIDE)) {
+        for (int i = 0; i < KZ3_GPOST_NSURF; i++)
+            for (int k = 0; k < 7; k++)
+                q->surf[i][k] = m->r32(m->u, p->renderer + KZ3_GPOST_SURF_BASE + (uint32_t)i * KZ3_GPOST_SURF_STRIDE +
+                                                 4u * (uint32_t)k);
+        q->surf_valid = 1;
+    }
+}
+
 static void p2_snapshot(const kz3_gpost_mem* m, kz3_gpost_build build, kz3_gpost_plan* p)
 {
     kz3_gpost_p2* q = &p->p2;
@@ -561,13 +574,7 @@ static void p2_snapshot(const kz3_gpost_mem* m, kz3_gpost_build build, kz3_gpost
     memset(q->rej, 0, sizeof q->rej);
     q->surf_valid = 0;
     if (!p->nclaimed) return;
-    if (ea_ok(p->renderer, KZ3_GPOST_SURF_BASE + KZ3_GPOST_NSURF * KZ3_GPOST_SURF_STRIDE)) {
-        for (int i = 0; i < KZ3_GPOST_NSURF; i++)
-            for (int k = 0; k < 7; k++)
-                q->surf[i][k] = m->r32(m->u, p->renderer + KZ3_GPOST_SURF_BASE + (uint32_t)i * KZ3_GPOST_SURF_STRIDE +
-                                                 4u * (uint32_t)k);
-        q->surf_valid = 1;
-    }
+    p2_read_surf(m, p);
     for (uint32_t i = 0; i < p->nb; i++) {
         kz3_gpost_batch* b = &p->b[i];
         if (!b->claimed) continue;
@@ -647,4 +654,86 @@ const kz3_gpost_plan* kz3_gpost_plan_get(uint32_t frame)
 {
     uint32_t s = frame & 3;
     return (g_ring_valid[s] && g_ring_frame[s] == frame) ? &g_ring[s] : NULL;
+}
+
+/* ---- KZ3_GPOST_E31 (runtime patch 2237): see kz3_gpost.h ---------------------------------------------------------------- */
+int kz3_gpost_e31_find(const kz3_gpost_mem* m, kz3_gpost_build build, uint32_t item, uint32_t renderer, int host_aa_active,
+                       int gpu_ready, kz3_gpost_plan* p, uint32_t* w)
+{
+    memset(w, 0, 4u * KZ3_E31_W_N);
+    /* item = the runner's r3, read as P1's identify reads it (no range check there either) */
+    if (!ea_ok(renderer, KZ3_GPOST_SURF_BASE + KZ3_GPOST_NSURF * KZ3_GPOST_SURF_STRIDE)) return KZ3_E31_REJ_NOLIST;
+    const uint32_t n = m->r32(m->u, renderer + KZ3_GPOST_R_COUNT), list = m->r32(m->u, renderer + KZ3_GPOST_R_LIST);
+    if (!n || n > KZ3_GPOST_MAXB || !ea_ok(list, 4u * n)) return KZ3_E31_REJ_NOLIST;
+    kz3_gpost_batch* b = &p->b[0];
+    memset(b, 0, sizeof *b);
+    b->ea = m->r32(m->u, list + 4u * (n - 1u)); /* S36 is appended last (the RE notes: the list is rebuilt per call) */
+    if (!ea_ok(b->ea, 0x18)) return KZ3_E31_REJ_NOLIST;
+    b->count = m->r32(m->u, b->ea + KZ3_GPOST_B_COUNT);
+    b->entries = m->r32(m->u, b->ea + KZ3_GPOST_B_ENTRIES);
+    b->mask = m->r32(m->u, b->ea + KZ3_GPOST_B_MASK);
+    b->excl = m->r32(m->u, b->ea + KZ3_GPOST_B_EXCL);
+    b->ctx = m->r32(m->u, b->ea + KZ3_GPOST_B_CTX);
+    if (b->mask != 0x100u || b->excl != 0 || b->ctx != 0) return KZ3_E31_REJ_NO100;
+    const uint32_t S = m->r32(m->u, item + KZ3_GPOST_ITEM_S);
+    if (!runs(b->mask, b->excl, S)) return KZ3_E31_REJ_NO100; /* the runner would not run it this call */
+    b->rowjob = J_UP;
+    b->seq = 36;
+    b->claimed = 1;
+    p->nb = 1;
+    p->item = item;
+    p->renderer = renderer;
+    p->build = (uint8_t)build;
+    p->p2.blob_used = 0;
+    p2_read_surf(m, p);
+    kz3_gpost_pstep st;
+    if (kz3_gpost_p2_parse(m, build, p, 0, &st) != KZ3_GP_REJ_NONE) return KZ3_E31_REJ_PARSE;
+    const kz3_gpost_p2* q = &p->p2;
+    if (st.job != J_UP || st.nin != 1 || !st.rmw || !q->surf_valid || st.dst_ea != q->surf[0][0] || st.in[0].surf != 2 ||
+        st.rmwl.first_ea != st.dst_ea)
+        return KZ3_E31_REJ_PARSE;
+    const uint32_t* s0 = q->surf[0];
+    const uint32_t* s2 = q->surf[2];
+    if (s0[1] != 1280u || s0[2] != 720u || s0[6] != 4u || s0[3] < 1280u * 4u || s2[1] != 640u || s2[2] != 360u ||
+        s2[6] != 4u || s2[3] < 640u * 4u || st.bpp != 4u || st.pitch != s0[3] || !st.tw || !st.th || st.tw % 8u ||
+        (uint64_t)st.tw * st.cols != s0[1] || (uint64_t)st.th * st.rows != s0[2])
+        return KZ3_E31_REJ_SIZE;
+    w[KZ3_E31_W_DST_EA] = s0[0];
+    w[KZ3_E31_W_DST_PITCH] = s0[3];
+    w[KZ3_E31_W_UP_EA] = s2[0];
+    w[KZ3_E31_W_UP_PITCH] = s2[3];
+    w[KZ3_E31_W_W] = s0[1];
+    w[KZ3_E31_W_H] = s0[2];
+    w[KZ3_E31_W_SW] = s2[1];
+    w[KZ3_E31_W_SH] = s2[2];
+    w[KZ3_E31_W_TW] = st.tw;
+    w[KZ3_E31_W_TH] = st.th;
+    w[KZ3_E31_W_COLS] = st.cols;
+    w[KZ3_E31_W_ROWS] = st.rows;
+    w[KZ3_E31_W_BATCH] = b->ea;
+    if (!host_aa_active) return KZ3_E31_REJ_AAOFF;
+    if (!gpu_ready) return KZ3_E31_REJ_NOTREADY;
+    return KZ3_E31_OK;
+}
+
+void kz3_gpost_e31_mask_off(const kz3_gpost_mem* m, uint32_t renderer, const uint32_t* w, kz3_gpost_e31_held* h)
+{
+    h->batch = w[KZ3_E31_W_BATCH];
+    h->list = m->r32(m->u, renderer + KZ3_GPOST_R_LIST);
+    h->n = m->r32(m->u, renderer + KZ3_GPOST_R_COUNT);
+    m->w32(m->u, h->batch + KZ3_GPOST_B_MASK, 0);
+}
+
+int kz3_gpost_e31_mask_restore(const kz3_gpost_mem* m, kz3_gpost_cas32_fn cas, uint32_t renderer, kz3_gpost_e31_held* h)
+{
+    const uint32_t b = h->batch;
+    if (!b) return 0;
+    h->batch = 0;
+    if (m->r32(m->u, renderer + KZ3_GPOST_R_LIST) != h->list || m->r32(m->u, renderer + KZ3_GPOST_R_COUNT) != h->n || !h->n ||
+        m->r32(m->u, h->list + 4u * (h->n - 1u)) != b)
+        return -1;
+    if (cas) return cas(m->u, b + KZ3_GPOST_B_MASK, 0, 0x100u) ? 1 : -2;
+    if (m->r32(m->u, b + KZ3_GPOST_B_MASK) != 0) return -2;
+    m->w32(m->u, b + KZ3_GPOST_B_MASK, 0x100u);
+    return 1;
 }

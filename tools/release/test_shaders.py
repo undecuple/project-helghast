@@ -24,6 +24,10 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import firstrun as fr  # noqa: E402
+
+# These fixtures exercise Windows release paths; native Linux is covered by test_state_root.py.
+from unittest.mock import patch as _platform_patch
+_platform_patch("launch.on_linux", return_value=False).start()
 import launch as la  # noqa: E402
 import shaders as sh  # noqa: E402
 
@@ -283,7 +287,7 @@ def main():
         write(os.path.join(root, "build", "build-stamp.json"), "{}")
         calls = []
         ui = UI([True])
-        la.decide = lambda r: ("run", "")
+        la.decide = lambda r, *_: ("run", "")
         rc = la.main(["--root", root, "--prepare-shaders"], ui=ui, run=lambda a, **k: calls.append(a) or 0,
                      environ=env0)
         check(rc == 0 and len(calls) == 1 and calls[0][1].endswith("shaders.py") and "--force" in calls[0],
@@ -292,7 +296,7 @@ def main():
         rc = la.main(["--root", root, "--prepare-shaders"], ui=UI([False]), run=lambda a, **k: calls.append(a) or 0,
                      environ=env0)
         check(rc == 0 and not calls, "8 No starts nothing")
-        la.decide = lambda r: ("first-build", "The port is not built on this computer yet")
+        la.decide = lambda r, *_: ("first-build", "The port is not built on this computer yet")
         ui = UI([])
         rc = la.main(["--root", root, "--prepare-shaders"], ui=ui, run=lambda a, **k: calls.append(a) or 0,
                      environ=env0)

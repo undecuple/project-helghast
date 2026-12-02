@@ -41,7 +41,7 @@ def main():
                         str(args.overlay_source.resolve()), '-I' + str(ROOT / 'port/vfs'), '-o', str(obj)], check=True)
         subprocess.run([*cxx, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
                         '-DPSARC_SOURCE="' + str(args.source.resolve()) + '"', '-I' + str(ROOT / 'port/vfs'),
-                        str(ROOT / 'port/vfs/test_cache_paths.cpp'), str(obj), '-pthread',
+                        str(ROOT / 'port/vfs/test_cache_paths.cpp'), str(ROOT / 'port/vfs/kz3_psarc_par.cpp'), str(obj), '-pthread',
                         '-Wl,--wrap=fopen', '-Wl,--wrap=stat', '-Wl,--wrap=rename', '-o', str(exe),
                         *([] if args.expect_failure else ['-DCHECK_CACHE_HELPER'])], check=True)
         # A normal filename works; the reported asset name crosses 260 only with the deeper cache root.

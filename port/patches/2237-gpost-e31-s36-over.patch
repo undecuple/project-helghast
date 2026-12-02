@@ -1,0 +1,941 @@
+KZ3 patch 2237 (walker plan sixty-loop item 1, stage E3-1): KZ3_GPOST_E31 (default 0 = off) runs the S36 Upsample-over step of the SPU post chain on the GPU.
+
+Cause (read from the lift and the K4 logs, NOT run in the game): S36 is the post list's last batch (Gfx.Post.Upsample, mask 0x100, 96 tiles at 720p). Per destination tile it upsamples idx2 (640x360 RGBA8) 2x with the 9/3/3/1 filter (ovl227 0x52C0 driven by 0x4B88) into an LS buffer A and composes A over the read-modify-write tile B of idx0 with 0x4DD0: out[c] = min(255, A[c] + ((B[c] * (256 - A.byte0)) >> 8)), all 4 bytes, the alpha coming from the UPSAMPLED operand (job_011d4680 spu_recomp.c 0x42B0/0x4990; the SPU native specs; an earlier dst-alpha formula was wrong). It is the tail of the SPU chain that the walker parks on before the composite binds idx0.
+
+Change: rsx_gpost_e31.h (new, pure): the per-pixel integer model (rsx_e31_pixel = the C twin of RSX_E31_HLSL), the claim words shared with port/spu/kz3_gpost.h, a seqlock claim ring (PPU thread -> walker), the frame association and the [gpost-e31] counters. rsx_live_draw.c: four private CPU-heap slots (SRV_E31_DST/UP, UAV_E31_OUT, SRV_E31_OUT before SRV_CPU_HEAP_SLOTS); exports rsx_live_draw_gpost_e31_mode/ready/claim/reject/copy_dst; at the scene copy (rsx_live_draw_writeback_range, whole 1280x720 RGBA8 surface, after ld_host_aa) ld_e31_copy snapshots the host scene into g_e31_dst (TYPELESS, UINT view) and records the NV0039 destination EA (set by cellGcmSys.c around the write-back) and the newest claim sequence; at the composite's bind of idx0 (top of texture_srv_slot_entry and texture_srv_slot_new, i.e. also the memo/epoch paths; ld_tsl_prologue's touch still runs) ld_e31_bind takes this frame's claim, uploads idx2 rows from guest memory through the upload ring into g_e31_up (UINT), dispatches the own-root-signature cs_5_0 shader (2 SRV + 1 UAV, 6 root constants, 160x90 groups) into g_e31_out and, in mode 1, binds g_e31_out through an UNORM view with the 2046 raw-ARGB mapping of the bind's own remap (one view slot per remap and frame, SRV_E31_OUT + 0..15: a draw binds at most 16 units) instead of decoding guest idx0. The PPU side (port/spu, not in this patch) claims S36 in the post-chain runner wrapper (1.14 @0x0020C010) BEFORE the lifted runner and, in mode 1, zeroes [batch+0xC] for that call (restored after it). Mode 2 = verify: S36 still runs, the GPU result is read back (pitch 5120) and compared byte for byte with guest idx0 at the next frame's bind (fence wait counted in verify_wait_us); verify runs are never fps runs.
+
+Frame association (deviation from the design, which claimed after the list build @0x0020ADDC and latched at the copy): the claim comes from the runner, which the 0xEB00 handler calls before it queues the chain; the walker reaches the composite's idx0 bind only after the chain's Unlock released the park, and the next runner needs the walker past the next 0xEB00, which comes after the walker's flip. So at bind F the newest claim is F's or older, and a claim is F's exactly when its sequence is newer than the one recorded at the walker's flip F-1 (ld_e31_flip before both g_ld_frames++; rsx_e31_take; host test with negative control). This needs no new PPU override, no relift and no assumption on where the scene copy lies in the stream.
+
+Snapshot and idx0 state (mode 1): the snapshot of a frame is its whole-surface 720p copy to idx0; a later copy of the same frame to another destination does not replace it once idx0's EA is known from a claim (recopy/kept counters). After a GPU over guest idx0 lacks the over until a copy rewrites it whole (out_valid): a claim without a snapshot then runs the over on the previous output (CHAIN, copied into g_e31_dst, FL = 1 in the shader: S36 in place would read that), and an idx0 bind without a claim binds the previous output (HOLD). A frame whose claim was rejected while guest idx0 was stale had S36 run on the SPU against the pre-over bytes: the guest result is bound and counted (stale_spu, first 16 logged); neither copy holds the switch-off image then.
+
+Fail paths, none silent: mode 1 claim without a matching snapshot while guest idx0 is current (no copy this frame, another destination, a lapped ring) or a dispatch that could not be recorded (upload ring too small, no descriptor table): the same integer model runs on the CPU in place on guest idx0 (S36 already gone from the SPU list) with guest idx2, the write is noted (rsx_live_draw_note_guest_write) and the bind continues as usual (cpu_fallback, first 16 logged). The same failure while guest idx0 is stale binds the previous output (chain_fail, first 16 logged). Claims never taken at a bind (a frame whose idx0 bind did not happen or failed the shape test) are counted (missed).
+
+PPU side, mode 1: the mask restore after the runner is a compare-and-swap 0 -> 0x100 on the guest word and runs only while the renderer's list is the same array of the same length ending in the S36 batch (kz3_gpost_e31_mask_restore, port/spu/kz3_gpost.c): the chain's Unlock lets the next frame's list build start on the main thread before the handler thread returns from the runner, and a word that build rewrote is left alone (first 8 logged). ASSUMPTION: the game never builds a batch with mask 0. idx2 not addressable through the texture's location (ASSUMPTION: one linear io map, location-1 offset delta = EA delta): stale (that frame has no over). The pipeline is compiled at the first scene copy; a failed compile or texture creation leaves ready() = 0, so the PPU never claims.
+
+Counters: [gpost-e31] mode= claims= rej{nolist,no100,parse,size,aaoff,notready}= snaps= binds= dispatched= subst= cpu_fallback= stale= lost= none= (frames with an idx0 bind and no claim) chained= held= chain_fail= stale_spu= missed= recopy= kept= view_overflow= verify_frames= verify_skipped= verify_wait_us= compared_bytes= mismatched_bytes= max_diff= mm_px= first=(x,y,byte,gpu,spu) cls{interior,img_edge,seam_row,seam_col}= tw= th= cols= rows=, every 60 handled binds, at the first mismatch and at exit.
+
+Expected effect (ESTIMATE, not measured): S36 leaves the SPU chain (about 1.3-3 ms of chain C, 6.4 high-priority SPU-ms per frame), so the walker's park shortens by about 1-2.5 ms per flip (+0.6-1.5 fps at 24 fps); mode 1 also drops the idx0 hash and re-decode at the bind (old level-1 figure 3.4-3.6 ms, to be re-measured on K4). Cost: about 0.1-0.2 ms walker for the 0.9 MB idx2 upload, under 0.15 ms GPU.
+
+NOT verified: nothing ran in the game or on a GPU; the shader was not compiled (Wine's d3dcompiler: integer / and % and uint4 typed UAV stores need checking at first use); the odd-th source origin y0>>1 and the image-edge replication (G9, framework 0x49D0..0x4B74 not re-read) are ASSUMPTIONs the verify mode (cls counters) checks, and the host test's SPU reference shares them (re/spu_post/check_ovl227.py covers the kernels, not the framework); guest idx0 keeps the pre-over scene in mode 1 until the next copy: the composite and S36 itself (CHAIN) read the output instead, other readers are not known (no G4 page guard ran); the CHAIN and HOLD paths and the per-remap views ran only in the host model; the private textures are not re-created after a device loss. Gate any use on a K4 mode-2 run with mismatched_bytes=0 and binds ~ flips, then a mode-1 A/B against the baseline. Host test: tools/smoke/test_gpost_e31.sh (model vs a per-tile SPU reference, frame association, idx0 state, views per remap, thirteen header mutants, source check); tools/spu/test_gpost_p2.sh (the PPU claim, the mask write and restore, and their negative controls; tools/spu/mut_gpost_p2.sh adds eleven E31 mutants).
+
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1884,9 +1884,11 @@ static void nv0039_copy(u32 notify)
+     }
+     if (g_rsx_o0.on) rsx_o0_read(&g_rsx_o0, RSX_O0_RK_NV0039, sl ? 0u : 1u, wbd_so, (u32)(hi_in - lo_in));   /* patch 2188: before the source write-back */
+     const uint64_t fp_t0 = g_rsx_fp_on ? RSX_FP_CLOCK() : 0;   /* patch 2172 */
++    if (rsx_live_draw_enabled()) rsx_live_draw_gpost_e31_copy_dst(dl ? 0u : (u32)lo_out);   /* patch 2237: the scene copy's destination */
+     if (rsx_live_draw_enabled())
+         wb = rsx_live_draw_writeback_range(sl ? 0u : 1u, (u32)(lo_in - (s64)src) + s_nv0039.off_in,
+                                            (u32)(hi_in - lo_in));
++    if (rsx_live_draw_enabled()) rsx_live_draw_gpost_e31_copy_dst(0u);
+     if (fp_t0 && g_rsx_fp_on) rsx_fp_sync_time(g_rsx_fp, RSX_FP_CLOCK() - fp_t0);   /* patch 2172: SYNC_WB wait time */
+     s_nv0039_wb += wb;
+     if ((g_rsx_sh_on | g_rsx_fp_on) && rsx_live_draw_enabled()) rsx_sync_hist_event(RSX_SH_NV0039, wb != 0);   /* patch 2164, 2172 */
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -70,6 +70,11 @@ int  rsx_live_draw_host_aa_mode(void) { return 0; }
+ void rsx_live_draw_host_aa_arm(int on) { (void)on; }
+ int  rsx_live_draw_host_aa_active(void) { return 0; }
+ u32  rsx_live_draw_debug_host_aa_passes(void) { return 0; }
++int  rsx_live_draw_gpost_e31_mode(void) { return 0; }   /* patch 2237 */
++int  rsx_live_draw_gpost_e31_ready(void) { return 0; }
++void rsx_live_draw_gpost_e31_claim(const u32* w, u32 n) { (void)w; (void)n; }
++void rsx_live_draw_gpost_e31_reject(u32 r) { (void)r; }
++void rsx_live_draw_gpost_e31_copy_dst(u32 ea) { (void)ea; }
+ void rsx_live_draw_debug_cond_render_stats(u64 o[6]) { for (int i = 0; i < 6; i++) o[i] = 0; }
+ void rsx_live_draw_debug_vc_stats(u64 o[6]) { for (int i = 0; i < 6; i++) o[i] = 0; }   /* patch 2047 */
+ u32  rsx_live_draw_report_value(u32 off, u32 dflt) { (void)off; return dflt; }
+@@ -275,7 +280,13 @@ extern volatile unsigned long long g_yz_auto_start_tick;
+ /* Patch 2065: per-surface R16G16_FLOAT reinterpretation of an RGBA8 surface read as Y16_X16_FLOAT (SRV + UAV). */
+ #define SRV_SURF_RG16_BASE (SRV_ZWIN_BASE + MAX_SURFACES * LD_ZWIN_PER)
+ #define UAV_SURF_RG16_BASE (SRV_SURF_RG16_BASE + MAX_SURFACES)
+-#define SRV_CPU_HEAP_SLOTS (UAV_SURF_RG16_BASE + MAX_SURFACES)
++/* Patch 2237 (KZ3_GPOST_E31): the S36 over's private views: scene snapshot, idx2 upload, output UAV, and the output SRVs for
++ * the composite, one per texture remap (RSX_E31_VIEWS = 16 in rsx_gpost_e31.h: one draw binds at most 16 units). */
++#define SRV_E31_DST       (UAV_SURF_RG16_BASE + MAX_SURFACES)
++#define SRV_E31_UP        (SRV_E31_DST + 1)
++#define UAV_E31_OUT       (SRV_E31_DST + 2)
++#define SRV_E31_OUT       (SRV_E31_DST + 3)
++#define SRV_CPU_HEAP_SLOTS (SRV_E31_OUT + 16)
+ #define SRV_TABLE_SIZE   16
+ #define SRV_RING_TABLES  4096
+ 
+@@ -6643,6 +6654,8 @@ static u32 g_ld_surf_gen = 1, g_ld_zgen = 1, g_ld_tex_memo_epoch = 1;
+ static u32 g_ld_tsl_index = UINT32_MAX;   /* the entry texture_srv_slot resolved to (UINT32_MAX: none / not memoisable) */
+ static u32 texture_srv_slot_entry(const rsx_dsp_texture* t, u32 i);
+ static u32 texture_srv_slot_new(const rsx_dsp_texture* t);
++static u32 ld_e31_bind(const rsx_dsp_texture* t);   /* patch 2237: KZ3_GPOST_E31, the composite's bind of idx0 */
++static void ld_e31_flip(void);                       /* patch 2237: the walker's flip (frame association) */
+ static void ld_tsl_prologue(const rsx_dsp_texture* t)
+ {
+     if (__builtin_expect(g_wbd.n != 0, 0)) ld_wbd_touch(t->location, t->offset, texture_source_span(t), RSX_WBD_R_TOUCH);   /* patch 2185 */
+@@ -6710,6 +6723,7 @@ static void ld_lpb_bind(const rsx_dsp_texture* t)
+ static u32 texture_srv_slot_entry(const rsx_dsp_texture* t, u32 i)
+ {
+     ld_wbh_bind(t);   /* patch 2184 diagnostic */
++    { const u32 e31 = ld_e31_bind(t); if (e31) return e31; }   /* patch 2237: the GPU over's result instead of guest idx0 */
+     if (__builtin_expect(g_rsx_lpb.on, 0) && ld_lpb_block(t)) ld_lpb_bind(t);   /* patch 2208 */
+     if (g_rsx_o0.on) rsx_o0_tex_bind(&g_rsx_o0, t->location ? 1u : 0u, t->offset);   /* patch 2188 */
+     const u32 remap = t->remap & 0xFFFF;
+@@ -6861,6 +6875,7 @@ static u32 texture_srv_slot_entry(const rsx_dsp_texture* t, u32 i)
+ static u32 texture_srv_slot_new(const rsx_dsp_texture* t)
+ {
+     if (__builtin_expect(g_rsx_lpb.on, 0) && ld_lpb_block(t)) ld_lpb_bind(t);   /* patch 2208 */
++    { const u32 e31 = ld_e31_bind(t); if (e31) return e31; }   /* patch 2237 */
+     const u32 sf_at_start = (u32)g_ld_sf_seq;   /* patch 2137 */
+     const u32 remap = t->remap & 0xFFFF;
+     u32 index;
+@@ -14083,7 +14098,8 @@ static void ld_movie_capture_overlay(void)
+     ld_gv_flip();
+     ld_td_flip();   /* patch 2033 */
+     ld_vn_flip();   /* patch 2231 */
+     ld_vg_frame();  /* patch 2076 */
++    ld_e31_flip();  /* patch 2237 */
+     g_ld_frames++;
+     ld_movie_reset_rings();
+ }
+@@ -21129,6 +21145,482 @@ static int ld_host_aa(u32 i)
+     return 1;
+ }
+ 
++/* KZ3 patch 2237 (KZ3_GPOST_E31, default 0 = off): the S36 Upsample-over step on the GPU (rsx_gpost_e31.h has the model,
++ * the claim ring and the frame association). The PPU side (port/spu/kz3_ppu_overrides.cpp, post-chain runner wrapper) claims
++ * S36 when the list ends in the expected 720p Upsample-over and publishes the geometry (rsx_live_draw_gpost_e31_claim).
++ *   1: S36's batch mask is zeroed for that runner call (the SPUs never run it); at the scene copy the walker snapshots the
++ *      host scene into g_e31_dst; at the composite's bind of idx0 it uploads idx2, dispatches the over into g_e31_out and binds
++ *      that (an UNORM view with the 2046 raw-ARGB mapping of the bind's own remap, one view per remap) instead of decoding
++ *      guest idx0. From then on guest idx0 lacks the over until a copy rewrites it: a claim without a snapshot chains on the
++ *      previous output (CHAIN), an idx0 bind without a claim binds the previous output (HOLD), and a frame where S36 ran on
++ *      the SPU against that stale guest idx0 (a rejected claim) is counted and logged (stale_spu). When guest idx0 is current
++ *      and no snapshot of this frame holds the claim's destination, the bind runs the same integer model on the CPU in place
++ *      on guest idx0 (cpu_fallback, the first 16 logged) and then binds as usual: nothing is dropped silently.
++ *   2: verify. S36 still runs on the SPUs; the bind computes the GPU result into g_e31_out, reads it back and keeps a copy of
++ *      guest idx0 (the SPU result); the next frame's bind compares them byte for byte ([gpost-e31] mismatched_bytes, cls{}).
++ *      Verify runs are never used for fps.
++ * The [gpost-e31] line is printed every 60 handled binds, at the first mismatch and at exit. */
++#include "rsx_gpost_e31.h"
++_Static_assert(SRV_CPU_HEAP_SLOTS - SRV_E31_OUT == RSX_E31_VIEWS, "patch 2237: one output SRV slot per view");
++extern u8* vm_base;
++static int g_e31_mode = -1;
++static volatile LONG g_e31_ready;
++static rsx_e31_ring g_e31_ring;
++static rsx_e31_assoc g_e31_as;
++static rsx_e31_stats g_e31_st;
++static volatile LONG64 g_e31_claims, g_e31_rej[RSX_E31_REJ_N];
++static u32 g_e31_copy_dst;   /* NV0039 destination EA around rsx_live_draw_writeback_range (cellGcmSys.c), 0 = not a main-memory copy */
++static rsx_e31_views g_e31_views;   /* mode 1: the output's SRV slot per remap */
++static u32 g_e31_none_frame;        /* walker frame + 1 already counted in none */
++static u64 g_e31_rej_seen;          /* rejects meaning S36 ran on the SPU (parse/size/aaoff/notready), seen at the last bind */
++static ID3D12RootSignature* g_e31_rs;
++static ID3D12PipelineState* g_e31_pso;
++static u32 g_e31_failed;
++static ID3D12Resource* g_e31_dst;   /* W x H TYPELESS: the scene snapshot (UINT view) */
++static ID3D12Resource* g_e31_up;    /* SW x SH UINT: idx2 as uploaded */
++static ID3D12Resource* g_e31_out;   /* W x H TYPELESS: UINT UAV, UNORM SRV for the composite */
++static ID3D12Resource* g_e31_rb;    /* mode 2: readback of g_e31_out, row pitch W*4 */
++static D3D12_RESOURCE_STATES g_e31_dst_state, g_e31_up_state, g_e31_out_state;
++static u32 g_e31_w, g_e31_h, g_e31_sw, g_e31_sh;
++static u32 g_e31_claim[RSX_E31_W_N];   /* the claim of the frame handled last */
++static u32 g_e31_kind_frame;           /* g_ld_frames + 1 of the handled frame */
++static int g_e31_kind;                 /* its outcome: 1 = GPU result bound, 2 = CPU fallback / verify / none */
++static u64 g_e31_rb_fence;             /* mode 2: the fence of the list holding the readback, 0 = nothing pending */
++static u8* g_e31_spu;                  /* mode 2: guest idx0 bytes after S36 (W*4 per row) */
++static u32 g_e31_rb_claim[RSX_E31_W_N];
++static u64 g_e31_handled, g_e31_printed_at;
++static int g_e31_mm_logged;
++
++int rsx_live_draw_gpost_e31_mode(void)
++{
++    if (g_e31_mode < 0) {
++        const char* e = getenv("KZ3_GPOST_E31");
++        int v = e ? atoi(e) : 0;
++        if (v < 0 || v > 2) {
++            fprintf(stderr, "[gpost-e31] KZ3_GPOST_E31=%s is not 0, 1 or 2: off\n", e);
++            v = 0;
++        }
++        g_e31_mode = v;
++        if (v)
++            fprintf(stderr, "[gpost-e31] KZ3_GPOST_E31=%d: %s (patch 2237)\n", v,
++                    v == 1 ? "S36 Upsample-over on the GPU, SPU S36 skipped" : "VERIFY: SPU S36 runs, GPU result compared, not for fps");
++    }
++    return g_e31_mode;
++}
++int rsx_live_draw_gpost_e31_ready(void) { return g_e31_ready != 0; }
++void rsx_live_draw_gpost_e31_claim(const u32* w, u32 n)
++{
++    if (!w || n != RSX_E31_W_N) return;
++    rsx_e31_publish(&g_e31_ring, w);
++    InterlockedIncrement64(&g_e31_claims);
++}
++void rsx_live_draw_gpost_e31_reject(u32 reason)
++{
++    if (reason < RSX_E31_REJ_N) InterlockedIncrement64(&g_e31_rej[reason]);
++}
++void rsx_live_draw_gpost_e31_copy_dst(u32 ea) { g_e31_copy_dst = ea; }
++
++static void ld_e31_print(const char* why)
++{
++    g_e31_st.claims = (u64)g_e31_claims;
++    for (int r = 0; r < RSX_E31_REJ_N; r++) g_e31_st.rej[r] = (u64)g_e31_rej[r];
++    g_e31_st.missed = g_e31_as.missed;
++    g_e31_st.recopy = g_e31_as.recopy;
++    g_e31_st.kept = g_e31_as.kept;
++    g_e31_st.view_overflow = g_e31_views.overflow;
++    char line[1024];
++    rsx_e31_format(&g_e31_st, g_e31_mode, g_e31_claim[RSX_E31_W_SEQ] ? g_e31_claim : NULL, line, (int)sizeof line);
++    fprintf(stderr, "%s frame=%u why=%s\n", line, g_ld_frames, why);
++}
++static void ld_e31_atexit(void) { if (g_e31_mode > 0) ld_e31_print("exit"); }
++
++static int ld_e31_pipeline(void)
++{
++    if (g_e31_pso) return 1;
++    if (g_e31_failed || !g.dev) return 0;
++    g_e31_failed = 1;
++    static const char source[] = RSX_E31_HLSL;
++    ID3DBlob* cs = NULL; ID3DBlob* err = NULL;
++    HRESULT hr = D3DCompile(source, sizeof(source) - 1u, "gpost_e31_over", NULL, NULL, "main", "cs_5_0",
++                            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err);
++    if (FAILED(hr)) {
++        fprintf(stderr, "[gpost-e31] compile failed hr=0x%08lX: %s (E31 stays off: no claim is made)\n", (unsigned long)hr,
++                err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "<no diagnostics>");
++        if (err) err->lpVtbl->Release(err);
++        return 0;
++    }
++    if (err) err->lpVtbl->Release(err);
++    D3D12_DESCRIPTOR_RANGE rg[2] = {0};
++    rg[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; rg[0].NumDescriptors = 2;
++    rg[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; rg[1].NumDescriptors = 1;
++    D3D12_ROOT_PARAMETER rp[3] = {0};
++    for (u32 i = 0; i < 2; i++) {
++        rp[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++        rp[i].DescriptorTable.NumDescriptorRanges = 1;
++        rp[i].DescriptorTable.pDescriptorRanges = &rg[i];
++        rp[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++    }
++    rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    rp[2].Constants.Num32BitValues = 6;
++    rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++    D3D12_ROOT_SIGNATURE_DESC rd = {0};
++    rd.NumParameters = 3; rd.pParameters = rp;
++    ID3DBlob* sig = NULL;
++    hr = D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
++    if (err) err->lpVtbl->Release(err);
++    if (SUCCEEDED(hr)) {
++        hr = g.dev->lpVtbl->CreateRootSignature(g.dev, 0, sig->lpVtbl->GetBufferPointer(sig), sig->lpVtbl->GetBufferSize(sig),
++                                                &IID_ID3D12RootSignature, (void**)&g_e31_rs);
++        sig->lpVtbl->Release(sig);
++    }
++    if (SUCCEEDED(hr)) {
++        D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {0};
++        pd.pRootSignature = g_e31_rs;
++        pd.CS.pShaderBytecode = cs->lpVtbl->GetBufferPointer(cs);
++        pd.CS.BytecodeLength = cs->lpVtbl->GetBufferSize(cs);
++        hr = g.dev->lpVtbl->CreateComputePipelineState(g.dev, &pd, &IID_ID3D12PipelineState, (void**)&g_e31_pso);
++    }
++    cs->lpVtbl->Release(cs);
++    if (FAILED(hr) || !g_e31_pso) {
++        fprintf(stderr, "[gpost-e31] pipeline failed hr=0x%08lX (E31 stays off: no claim is made)\n", (unsigned long)hr);
++        return 0;
++    }
++    g_e31_failed = 0;
++    return 1;
++}
++
++static ID3D12Resource* ld_e31_tex(u32 w, u32 h, DXGI_FORMAT fmt, int uav, D3D12_RESOURCE_STATES st)
++{
++    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
++    D3D12_RESOURCE_DESC rd = {0};
++    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
++    rd.Format = fmt; rd.SampleDesc.Count = 1;
++    rd.Flags = uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
++    ID3D12Resource* r = NULL;
++    if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd, st, NULL, &IID_ID3D12Resource,
++                                                      (void**)&r)))
++        return NULL;
++    return r;
++}
++/* the private textures and their views (once; the sizes are fixed at 1280x720 / 640x360 by the copy and the claim checks) */
++static int ld_e31_targets(u32 w, u32 h, u32 sw, u32 sh)
++{
++    if (g_e31_dst && g_e31_w == w && g_e31_h == h && g_e31_sw == sw && g_e31_sh == sh) return 1;
++    if (g_e31_dst) { retire_texture(g_e31_dst); g_e31_dst = NULL; }
++    if (g_e31_up) { retire_texture(g_e31_up); g_e31_up = NULL; }
++    if (g_e31_out) { retire_texture(g_e31_out); g_e31_out = NULL; }
++    if (g_e31_rb) { retire_texture(g_e31_rb); g_e31_rb = NULL; }
++    g_e31_rb_fence = 0;
++    memset(&g_e31_views, 0, sizeof g_e31_views);   /* the output views name the old texture */
++    g_e31_as.out_valid = 0;                        /* the held output is gone with it */
++    g_e31_dst = ld_e31_tex(w, h, DXGI_FORMAT_R8G8B8A8_TYPELESS, 0, D3D12_RESOURCE_STATE_COPY_DEST);
++    g_e31_up = ld_e31_tex(sw, sh, DXGI_FORMAT_R8G8B8A8_UINT, 0, D3D12_RESOURCE_STATE_COPY_DEST);
++    g_e31_out = ld_e31_tex(w, h, DXGI_FORMAT_R8G8B8A8_TYPELESS, 1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++    if (g_e31_mode == 2) {
++        D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_READBACK;
++        D3D12_RESOURCE_DESC bd = {0};
++        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = (UINT64)w * 4u * h;
++        bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
++        bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++        if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
++                                                          NULL, &IID_ID3D12Resource, (void**)&g_e31_rb)))
++            g_e31_rb = NULL;
++        free(g_e31_spu);
++        g_e31_spu = (u8*)malloc((size_t)w * 4u * h);
++    }
++    if (!g_e31_dst || !g_e31_up || !g_e31_out || (g_e31_mode == 2 && (!g_e31_rb || !g_e31_spu))) {
++        fprintf(stderr, "[gpost-e31] private textures %ux%u / %ux%u could not be created (E31 stays off)\n", w, h, sw, sh);
++        g_e31_failed = 1;
++        return 0;
++    }
++    g_e31_dst_state = g_e31_up_state = D3D12_RESOURCE_STATE_COPY_DEST;
++    g_e31_out_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++    g_e31_w = w; g_e31_h = h; g_e31_sw = sw; g_e31_sh = sh;
++    D3D12_SHADER_RESOURCE_VIEW_DESC sd = {0};
++    sd.Format = DXGI_FORMAT_R8G8B8A8_UINT;
++    sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++    sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++    sd.Texture2D.MipLevels = 1;
++    ld_create_srv(g.dev, g_e31_dst, &sd, srv_cpu(SRV_E31_DST));
++    ld_create_srv(g.dev, g_e31_up, &sd, srv_cpu(SRV_E31_UP));
++    D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {0};
++    ud.Format = DXGI_FORMAT_R8G8B8A8_UINT;
++    ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
++    g.dev->lpVtbl->CreateUnorderedAccessView(g.dev, g_e31_out, NULL, &ud, srv_cpu(UAV_E31_OUT));
++    return 1;
++}
++static void ld_e31_barrier(ID3D12Resource* r, D3D12_RESOURCE_STATES* cur, D3D12_RESOURCE_STATES want)
++{
++    if (*cur == want) return;
++    D3D12_RESOURCE_BARRIER b = {0};
++    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    b.Transition.pResource = r;
++    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    b.Transition.StateBefore = *cur;
++    b.Transition.StateAfter = want;
++    g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
++    *cur = want;
++}
++
++/* The scene copy (rsx_live_draw_writeback_range, whole colour surface, after the host AA pass): snapshot the host scene. */
++static void ld_e31_copy(u32 i)
++{
++    if (__builtin_expect(g_e31_mode == 0, 1)) return;
++    if (g_e31_mode < 0 && !rsx_live_draw_gpost_e31_mode()) return;
++    if (g_e31_mode == 1 || g_e31_mode == 2) {
++        static int reg = 0;
++        if (!reg) { reg = 1; atexit(ld_e31_atexit); }
++    }
++    const u32 dst_ea = g_e31_copy_dst;
++    if (!dst_ea || i >= MAX_SURFACES || !g.ready) return;
++    surface_t* sf = &g.surfaces[i];
++    if (!sf->tex || sf->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || sf->w != 1280u || sf->h != 720u) return;
++    if (!ld_e31_pipeline() || !ld_e31_targets(sf->w, sf->h, sf->w / 2u, sf->h / 2u)) return;
++    InterlockedExchange(&g_e31_ready, 1);
++    if (!rsx_e31_note_copy(&g_e31_as, g_ld_frames, dst_ea)) return;   /* another destination: idx0's snapshot of the frame stays */
++    D3D12_RESOURCE_BARRIER b = {0};
++    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    b.Transition.pResource = sf->tex;
++    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
++    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
++    g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
++    ld_e31_barrier(g_e31_dst, &g_e31_dst_state, D3D12_RESOURCE_STATE_COPY_DEST);
++    g.list->lpVtbl->CopyResource(g.list, g_e31_dst, sf->tex);   /* UNORM -> TYPELESS: one format group */
++    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
++    b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
++    g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
++    ld_e31_barrier(g_e31_dst, &g_e31_dst_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    g_e31_st.snaps++;
++}
++static void ld_e31_flip(void)
++{
++    if (__builtin_expect(g_e31_mode == 0, 1)) return;
++    if (g_e31_mode < 0 && !rsx_live_draw_gpost_e31_mode()) return;
++    rsx_e31_note_flip(&g_e31_as, &g_e31_ring);
++}
++
++/* Upload idx2 from guest memory and record the dispatch of the over into g_e31_out. chain = 1: the base is the previous output
++ * (copied into g_e31_dst first, raw guest order, FL = 1), not this frame's snapshot. 0 = nothing recorded. */
++static int ld_e31_dispatch(const u32* c, const u8* up, int chain)
++{
++    const u32 W = c[RSX_E31_W_W], H = c[RSX_E31_W_H], SW = c[RSX_E31_W_SW], SH = c[RSX_E31_W_SH], upp = c[RSX_E31_W_UP_PITCH];
++    if (g.srv_ring_used >= SRV_RING_TABLES) return 0;
++    const u32 pitch = (SW * 4u + 255u) & ~255u;
++    u32 start;
++    if (!ld_upload_take((u64)pitch * SH, SW, SH, &start)) return 0;
++    for (u32 y = 0; y < SH; y++) memcpy(g.upload_mapped + start + (size_t)y * pitch, up + (size_t)y * upp, (size_t)SW * 4u);
++    g.upload_used = start + pitch * SH;
++    ld_e31_barrier(g_e31_up, &g_e31_up_state, D3D12_RESOURCE_STATE_COPY_DEST);
++    D3D12_TEXTURE_COPY_LOCATION src = {0}, dst = {0};
++    src.pResource = g.upload; src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    src.PlacedFootprint.Offset = start;
++    src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UINT;
++    src.PlacedFootprint.Footprint.Width = SW;
++    src.PlacedFootprint.Footprint.Height = SH;
++    src.PlacedFootprint.Footprint.Depth = 1;
++    src.PlacedFootprint.Footprint.RowPitch = pitch;
++    dst.pResource = g_e31_up; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    g.list->lpVtbl->CopyTextureRegion(g.list, &dst, 0, 0, 0, &src, NULL);
++    ld_e31_barrier(g_e31_up, &g_e31_up_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    if (chain) {   /* the previous over is the base: S36 in place would read it from idx0 */
++        ld_e31_barrier(g_e31_out, &g_e31_out_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
++        ld_e31_barrier(g_e31_dst, &g_e31_dst_state, D3D12_RESOURCE_STATE_COPY_DEST);
++        g.list->lpVtbl->CopyResource(g.list, g_e31_dst, g_e31_out);   /* both TYPELESS R8G8B8A8 */
++    }
++    ld_e31_barrier(g_e31_dst, &g_e31_dst_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    ld_e31_barrier(g_e31_out, &g_e31_out_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++    const u32 base = ld_srv_take();
++    if (base == LD_TAKE_FAIL) return 0;
++    D3D12_CPU_DESCRIPTOR_HANDLE cpu;
++    g.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(g.srv_heap, &cpu);
++    cpu.ptr += (size_t)base * g.srv_step;
++    g.dev->lpVtbl->CopyDescriptorsSimple(g.dev, 1, cpu, srv_cpu(SRV_E31_DST), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    cpu.ptr += g.srv_step;
++    g.dev->lpVtbl->CopyDescriptorsSimple(g.dev, 1, cpu, srv_cpu(SRV_E31_UP), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    cpu.ptr += g.srv_step;
++    g.dev->lpVtbl->CopyDescriptorsSimple(g.dev, 1, cpu, srv_cpu(UAV_E31_OUT), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    D3D12_GPU_DESCRIPTOR_HANDLE gpu;
++    g.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(g.srv_heap, &gpu);
++    gpu.ptr += (u64)base * g.srv_step;
++    D3D12_GPU_DESCRIPTOR_HANDLE gpu_uav = gpu; gpu_uav.ptr += 2u * g.srv_step;
++    ID3D12DescriptorHeap* heaps[] = {g.srv_heap, g.smp_heap};
++    g.list->lpVtbl->SetDescriptorHeaps(g.list, 2, heaps);
++    g.list->lpVtbl->SetPipelineState(g.list, g_e31_pso); LD_SM_INVALIDATE();   /* the draw re-binds its own state */
++    g.list->lpVtbl->SetComputeRootSignature(g.list, g_e31_rs);
++    g.list->lpVtbl->SetComputeRootDescriptorTable(g.list, 0, gpu);
++    g.list->lpVtbl->SetComputeRootDescriptorTable(g.list, 1, gpu_uav);
++    const UINT k[6] = { W, H, SW, SH, c[RSX_E31_W_TH], chain ? 1u : 0u };
++    g.list->lpVtbl->SetComputeRoot32BitConstants(g.list, 2, 6, k, 0);
++    g.list->lpVtbl->Dispatch(g.list, (W + 7u) / 8u, (H + 7u) / 8u, 1);
++    g_e31_st.dispatched++;
++    return 1;
++}
++
++/* Mode 2: compare the pending readback (previous handled frame) with the SPU bytes kept then. */
++static void ld_e31_verify_finish(void)
++{
++    if (!g_e31_rb_fence) return;
++    const u64 f = g_e31_rb_fence;
++    g_e31_rb_fence = 0;
++    if (g.fence_value < f) { g_e31_st.verify_skipped++; return; }   /* the list was never submitted (lost device) */
++    if (g.fence->lpVtbl->GetCompletedValue(g.fence) < f) {
++        const ULONGLONG t0 = GetTickCount64();
++        if (!ld_wait_fence(f)) { g_e31_st.verify_skipped++; return; }
++        g_e31_st.verify_wait_us += (GetTickCount64() - t0) * 1000u;
++    }
++    const u32 W = g_e31_rb_claim[RSX_E31_W_W], H = g_e31_rb_claim[RSX_E31_W_H];
++    D3D12_RANGE rr = { 0, (SIZE_T)W * 4u * H };
++    u8* p = NULL;
++    if (FAILED(g_e31_rb->lpVtbl->Map(g_e31_rb, 0, &rr, (void**)&p)) || !p) { g_e31_st.verify_skipped++; return; }
++    const u64 mm0 = g_e31_st.mismatched_bytes;
++    for (u32 y = 0; y < H; y++)
++        rsx_e31_compare_row(&g_e31_st, p + (size_t)y * W * 4u, g_e31_spu + (size_t)y * W * 4u, y, W, H,
++                            g_e31_rb_claim[RSX_E31_W_TW], g_e31_rb_claim[RSX_E31_W_TH]);
++    D3D12_RANGE wr = { 0, 0 };
++    g_e31_rb->lpVtbl->Unmap(g_e31_rb, 0, &wr);
++    g_e31_st.verify_frames++;
++    if (g_e31_st.mismatched_bytes != mm0 && !g_e31_mm_logged) { g_e31_mm_logged = 1; ld_e31_print("first-mismatch"); }
++}
++
++/* mode 1: the output's SRV for this bind's remap (the 2046 raw-ARGB mapping), one slot per remap and frame */
++static u32 ld_e31_view(const rsx_dsp_texture* t)
++{
++    int build = 0;
++    const u32 remap = t->remap & 0xFFFFu;
++    const u32 slot = SRV_E31_OUT + rsx_e31_view_slot(&g_e31_views, g_ld_frames, remap, &build);
++    if (build) {
++        D3D12_SHADER_RESOURCE_VIEW_DESC sd = {0};
++        sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++        sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++        sd.Shader4ComponentMapping = ld_argb_raw_mapping(remap);
++        sd.Texture2D.MipLevels = 1;
++        ld_create_srv(g.dev, g_e31_out, &sd, srv_cpu(slot));
++    }
++    return slot;
++}
++/* rejected claims after which S36 still ran on the SPU (everything but nolist/no100) */
++static u64 ld_e31_spu_rejects(void)
++{
++    return (u64)g_e31_rej[RSX_E31_REJ_PARSE] + (u64)g_e31_rej[RSX_E31_REJ_SIZE] + (u64)g_e31_rej[RSX_E31_REJ_AAOFF] +
++           (u64)g_e31_rej[RSX_E31_REJ_NOTREADY];
++}
++
++/* The composite's bind of guest idx0 (texture_srv_slot_entry / _new, after ld_tsl_prologue). Returns the CPU-heap slot to
++ * bind instead (mode 1, GPU result), or 0 = bind as usual. */
++static u32 ld_e31_bind(const rsx_dsp_texture* t)
++{
++    if (__builtin_expect(g_e31_mode == 0, 1)) return 0;
++    if (g_e31_mode < 0 && !rsx_live_draw_gpost_e31_mode()) return 0;
++    if (t->location != 1u || t->dimension != 2u || t->cubemap || t->width != 1280u || t->height != 720u ||
++        (t->format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM) != TEX_FMT_A8R8G8B8 || !(t->format & TEX_FMT_LINEAR) || !g.ready)
++        return 0;
++    const u32 newest = rsx_e31_newest(&g_e31_ring);
++    if (!newest) return 0;
++    u32 c[RSX_E31_W_N];
++    const int handled = g_e31_kind_frame == g_ld_frames + 1u;
++    if (handled) memcpy(c, g_e31_claim, sizeof c);
++    else if (!rsx_e31_read(&g_e31_ring, newest, c)) memcpy(c, g_e31_claim, sizeof c);   /* geometry for the address test only */
++    const u32 W = c[RSX_E31_W_W], H = c[RSX_E31_W_H], dstp = c[RSX_E31_W_DST_PITCH];
++    if (!c[RSX_E31_W_SEQ] || W != t->width || H != t->height || (t->pitch ? t->pitch : W * 4u) != dstp) return 0;
++    /* is this texture idx0? (the location-1 offset and the claim's EA must name the same guest bytes; no drain here) */
++    const u8* gp = g.guest_ptr ? g.guest_ptr(g.guest_user, 1u, t->offset, 4u) : NULL;
++    if (!gp || !vm_base || gp != vm_base + c[RSX_E31_W_DST_EA]) return 0;
++    if (handled) return g_e31_kind == 1 ? ld_e31_view(t) : 0;   /* a later bind of idx0 in the same frame, its own remap */
++    if (g_e31_mode == 2) ld_e31_verify_finish();
++    const u64 rj = ld_e31_spu_rejects();
++    const int spu_ran = rj != g_e31_rej_seen;   /* a claim was rejected since the last bind: S36 ran on the SPU */
++    g_e31_rej_seen = rj;
++    const int k = rsx_e31_take(&g_e31_as, &g_e31_ring, g_ld_frames, c);
++    if (k == RSX_E31_T_DONE) return 0;
++    if (k == RSX_E31_T_NONE) {
++        if (g_e31_none_frame != g_ld_frames + 1u) { g_e31_none_frame = g_ld_frames + 1u; g_e31_st.none++; }   /* once per frame */
++        return 0;
++    }
++    g_e31_kind_frame = g_ld_frames + 1u;
++    if (k == RSX_E31_T_HOLD) {   /* no claim this frame, guest idx0 lacks the previous over (mode 1 only) */
++        if (spu_ran) {
++            /* S36 ran on the SPU against the stale guest idx0: guest holds over(F) on the pre-over scene, the switch-off
++             * image would hold over(F) on over(F-1); neither copy has that, so the guest result is used and counted */
++            g_e31_as.out_valid = 0;
++            g_e31_kind = 2;
++            g_e31_st.stale_spu++;
++            if (g_e31_st.stale_spu <= 16)
++                fprintf(stderr, "[gpost-e31] stale_spu frame=%u: S36 ran on the SPU on guest idx0 without the previous GPU over "
++                                "(n=%llu)\n", g_ld_frames, (unsigned long long)g_e31_st.stale_spu);
++            return 0;
++        }
++        g_e31_st.held++;
++        g_e31_kind = 1;
++        return ld_e31_view(t);
++    }
++    g_e31_st.binds++;
++    g_e31_handled++;
++    g_e31_kind = 2;
++    if (k == RSX_E31_T_LOST) g_e31_st.lost++;
++    else memcpy(g_e31_claim, c, sizeof c);
++    const int chain = k == RSX_E31_T_CHAIN || (k == RSX_E31_T_LOST && g_e31_as.out_valid);
++    const u32 SW = g_e31_claim[RSX_E31_W_SW], SH = g_e31_claim[RSX_E31_W_SH], upp = g_e31_claim[RSX_E31_W_UP_PITCH];
++    const u32 up_off = t->offset + (g_e31_claim[RSX_E31_W_UP_EA] - g_e31_claim[RSX_E31_W_DST_EA]);   /* ASSUMPTION: one linear io map */
++    const u8* up = guest_ptr(1u, up_off, upp * (SH - 1u) + SW * 4u);
++    u32 result = 0;
++    if (!up || up != vm_base + g_e31_claim[RSX_E31_W_UP_EA] || !g_e31_claim[RSX_E31_W_SEQ]) {
++        g_e31_st.stale++;   /* idx2 not addressable through the texture's location: nothing to run */
++        if (g_e31_as.out_valid) { g_e31_kind = 1; result = ld_e31_view(t); }   /* guest idx0 is staler than the held output */
++    } else if (g_e31_claim[RSX_E31_W_MODE] == 2 || g_e31_mode == 2) {
++        if (k == RSX_E31_T_GPU && g_e31_rb && g_e31_spu && ld_e31_dispatch(g_e31_claim, up, 0)) {
++            ld_e31_barrier(g_e31_out, &g_e31_out_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
++            D3D12_TEXTURE_COPY_LOCATION src = {0}, dst = {0};
++            src.pResource = g_e31_out; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++            dst.pResource = g_e31_rb; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++            dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UINT;
++            dst.PlacedFootprint.Footprint.Width = W;
++            dst.PlacedFootprint.Footprint.Height = H;
++            dst.PlacedFootprint.Footprint.Depth = 1;
++            dst.PlacedFootprint.Footprint.RowPitch = W * 4u;   /* 5120: a multiple of 256 */
++            g.list->lpVtbl->CopyTextureRegion(g.list, &dst, 0, 0, 0, &src, NULL);
++            const u8* spu = guest_ptr(1u, t->offset, dstp * (H - 1u) + W * 4u);   /* S36's result (drains a pending store) */
++            if (spu) {
++                for (u32 y = 0; y < H; y++) memcpy(g_e31_spu + (size_t)y * W * 4u, spu + (size_t)y * dstp, (size_t)W * 4u);
++                memcpy(g_e31_rb_claim, g_e31_claim, sizeof g_e31_rb_claim);
++                g_e31_rb_fence = g.fence_value + 1u;   /* the open list */
++            } else g_e31_st.verify_skipped++;
++        } else g_e31_st.verify_skipped++;
++    } else if ((k == RSX_E31_T_GPU || chain) && ld_e31_dispatch(g_e31_claim, up, chain)) {
++        ld_e31_barrier(g_e31_out, &g_e31_out_state,
++                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++        rsx_e31_note_out(&g_e31_as, g_e31_claim[RSX_E31_W_DST_EA]);
++        g_e31_st.subst++;
++        if (chain) g_e31_st.chained++;
++        g_e31_kind = 1;
++        result = ld_e31_view(t);
++    } else if (g_e31_as.out_valid) {
++        /* guest idx0 lacks the previous over and this frame's over could not be recorded: the held output (without this
++         * frame's over) is the closest image; counted and logged, never silent */
++        g_e31_st.chain_fail++;
++        if (g_e31_st.chain_fail <= 16)
++            fprintf(stderr, "[gpost-e31] chain_fail frame=%u seq=%u: the over could not be recorded, previous output bound (n=%llu)\n",
++                    g_ld_frames, g_e31_claim[RSX_E31_W_SEQ], (unsigned long long)g_e31_st.chain_fail);
++        g_e31_kind = 1;
++        result = ld_e31_view(t);
++    } else {
++        /* mode 1, guest idx0 current, no usable snapshot (or the dispatch could not be recorded): S36 is already gone from
++         * the SPU list, so run the same integer model on the CPU in place on guest idx0 and bind as usual */
++        u8* d = (u8*)guest_ptr(1u, t->offset, dstp * (H - 1u) + W * 4u);
++        if (d) {
++            rsx_e31_apply_cpu(d, dstp, W, H, up, upp, SW, SH, g_e31_claim[RSX_E31_W_TH]);
++            rsx_live_draw_note_guest_write(1u, t->offset, dstp * (H - 1u) + W * 4u);
++            g_e31_st.cpu_fallback++;
++            if (g_e31_st.cpu_fallback <= 16)
++                fprintf(stderr, "[gpost-e31] cpu_fallback frame=%u reason=%s seq=%u n=%llu\n", g_ld_frames,
++                        k == RSX_E31_T_NOSNAP ? "nosnap" : k == RSX_E31_T_LOST ? "lost" : "dispatch", g_e31_claim[RSX_E31_W_SEQ],
++                        (unsigned long long)g_e31_st.cpu_fallback);
++        } else g_e31_st.stale++;
++    }
++    if (g_e31_handled - g_e31_printed_at >= 60u || g_e31_handled == 1u) { g_e31_printed_at = g_e31_handled; ld_e31_print("periodic"); }
++    return result;
++}
+ 
+ /* KZ3 patch 2070: scan-out gamma. cellVideoOutSetGamma sets the display's output gamma on the PS3 (applied at scan-out,
+  * after the game's render targets): the presented image goes through out = in^gamma. gamma > 1 darkens
+@@ -21273,7 +21765,7 @@ u32 rsx_live_draw_writeback_range(u32 location, u32 offset, u32 size)
+         /* Patch 2023: a copy of a whole frame-sized colour surface is the
+          * scene leaving for the SPU post chain (KZ3: local 0x1300000 -> main
+          * 0x1310400, where SPU MLAA ran); the host AA pass runs on it first. */
+-        if (r0 <= s0 && r1 >= s1) ld_host_aa(i);
++        if (r0 <= s0 && r1 >= s1) { ld_host_aa(i); ld_e31_copy(i); }   /* patch 2237: KZ3_GPOST_E31 snapshot after the AA pass */
+     }
+     LDW_T0(wb_t0);
+     LDS_PUSH(s_wb1, RSX_SB_WB);   /* patch 2188 */
+@@ -21831,7 +22323,8 @@ static void ld_present_body(u32 buffer_id)
+     ld_gv_flip();
+     ld_td_flip();   /* patch 2033 */
+     ld_vn_flip();   /* patch 2231 */
+     ld_vg_frame();  /* patch 2076 */
++    ld_e31_flip();  /* patch 2237 */
+     g_ld_frames++;
+ #if defined(YZ_PERF_PROFILE)
+     ld_profile_present(g_ld_frames);
+diff --git a/libs/video/rsx_live_draw.h b/libs/video/rsx_live_draw.h
+--- a/libs/video/rsx_live_draw.h
++++ b/libs/video/rsx_live_draw.h
+@@ -143,6 +143,15 @@ int  rsx_live_draw_host_aa_mode(void);
+ void rsx_live_draw_host_aa_arm(int on);
+ int  rsx_live_draw_host_aa_active(void);
+ u32  rsx_live_draw_debug_host_aa_passes(void);
++/* patch 2237: KZ3_GPOST_E31 (0 off, 1 S36 Upsample-over on the GPU, 2 verify). mode() reads the switch once; ready() = the
++ * pipeline and private textures exist (the PPU claims only then); claim() publishes RSX_E31_W_N words (rsx_gpost_e31.h) from
++ * the post-chain runner wrapper; reject() counts a reason RSX_E31_REJ_*; copy_dst() names the NV0039 destination EA around
++ * rsx_live_draw_writeback_range (0 = none). */
++int  rsx_live_draw_gpost_e31_mode(void);
++int  rsx_live_draw_gpost_e31_ready(void);
++void rsx_live_draw_gpost_e31_claim(const u32* w, u32 n);
++void rsx_live_draw_gpost_e31_reject(u32 reason);
++void rsx_live_draw_gpost_e31_copy_dst(u32 ea);
+ /* patch 2025: conditional render counters: predicated draws, draws skipped on the CPU (count 0), mode-2 draws
+  * left unconditional (unknown report), query resolves, GET_REPORTs, query segments. */
+ void rsx_live_draw_debug_cond_render_stats(u64 out[6]);
+diff --git a/libs/video/rsx_gpost_e31.h b/libs/video/rsx_gpost_e31.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_gpost_e31.h
+@@ -0,0 +1,316 @@
++/* KZ3 patch 2237 (KZ3_GPOST_E31, default off): the S36 Upsample-over step of the SPU post chain on the GPU.
++ *
++ * S36 is the last batch of the post list (Gfx.Post.Upsample, job 33, mask 0x100, 96 tiles at 720p): per destination tile it
++ * upsamples idx2 (640x360 RGBA8) 2x with the K-U1 9/3/3/1 filter (ovl227 0x52C0 driven by 0x4B88) into an LS buffer A and
++ * then composes A over the read-modify-write destination tile B of idx0 (1280x720 RGBA8) with K-U4 0x4DD0:
++ *     out[c] = min(255, A[c] + ((B[c] * (256 - A.byte0)) >> 8))       c = all 4 bytes, A = the UPSAMPLED idx2, B = idx0
++ * (the SPU native specs; the alpha comes from the upsampled operand, not from idx0).
++ *
++ * This header is the GPU-free part shared by rsx_live_draw.c and the host test tools/smoke/test_gpost_e31.sh:
++ *   - the per-pixel integer model (rsx_e31_up_px, rsx_e31_over, rsx_e31_pixel), line for line the HLSL in RSX_E31_HLSL;
++ *   - the claim words the PPU side (port/spu/kz3_gpost.h kz3_gpost_e31_find) hands over, and the single-producer ring
++ *     that carries them from the PPU thread to the walker (a seqlock per slot);
++ *   - the frame association: rsx_e31_note_copy at the scene copy, rsx_e31_take at the composite's idx0 bind;
++ *   - the counters of the [gpost-e31] line.
++ *
++ * Frame association (why it is race-free): the claim is made in the post-chain runner wrapper (1.14 @0x0020C010), which the
++ * 0xEB00 user-command handler calls before it queues the chain; the walker reaches the composite's idx0 bind only after the
++ * chain's last job (Unlock) released the park. So at bind F the claim of frame F (if any) is published. The runner of F+1
++ * needs the walker to pass 0xEB00(F+1), which comes after flip F: no newer claim can exist at bind F. A claim of an older
++ * frame was published before bind F-1 and so before the walker's flip F-1. rsx_e31_note_flip records the newest sequence at
++ * every walker flip (ld_present_body / the movie flip, next to g_ld_frames++); at bind F a claim is frame F's exactly when
++ * its sequence is newer than the record of flip F-1. This needs no assumption on where the scene copy lies in the stream.
++ *
++ * Snapshot and idx0 state (mode 1): the snapshot of a frame is its whole-surface 720p copy whose destination is idx0
++ * (rsx_e31_note_copy: a later copy to another destination never replaces it once idx0's EA is known from a claim). After a
++ * GPU over the private output holds idx0's content and guest idx0 lacks the over (out_valid) until a copy rewrites guest
++ * idx0 whole: a claim with no snapshot then chains on the output (CHAIN: base = the previous output, as S36 in place would
++ * see it), and an idx0 bind without a claim binds the output (HOLD), so no frame reads guest idx0 without an over it had
++ * with the switch off. The CPU fallback runs only while guest idx0 is current (out_valid == 0).
++ */
++#ifndef RSX_GPOST_E31_H
++#define RSX_GPOST_E31_H
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#define RSX_PATCH_2237 1
++
++/* claim words (the same indices as KZ3_E31_W_* in port/spu/kz3_gpost.h; the host test compares them) */
++enum {
++    RSX_E31_W_SEQ,       /* 1, 2, 3 ... per claim */
++    RSX_E31_W_MODE,      /* KZ3_GPOST_E31 value at the claim: 1 = S36 skipped on the SPU, 2 = verify (S36 ran) */
++    RSX_E31_W_DST_EA,    /* idx0 EA (surface table record 0) */
++    RSX_E31_W_DST_PITCH, /* idx0 row pitch in bytes */
++    RSX_E31_W_UP_EA,     /* idx2 EA */
++    RSX_E31_W_UP_PITCH,  /* idx2 row pitch in bytes */
++    RSX_E31_W_W, RSX_E31_W_H,   /* idx0 size (1280x720) */
++    RSX_E31_W_SW, RSX_E31_W_SH, /* idx2 size (640x360) */
++    RSX_E31_W_TW, RSX_E31_W_TH, /* S36 tile size in destination pixels (P2 tile 0) */
++    RSX_E31_W_COLS, RSX_E31_W_ROWS,
++    RSX_E31_W_BATCH,     /* guest EA of the S36 batch object (log only) */
++    RSX_E31_W_N
++};
++
++/* ---- the per-pixel model ------------------------------------------------------------------------------------------
++ * up: idx2 bytes in guest order (byte 0 = alpha), row pitch upp, SW x SH. Source pixels outside the image are the nearest
++ * edge pixel (the framework replicates the image border into the LS tile; ASSUMPTION G9, 0x49D0..0x4B74 not re-read).
++ * th: the tile height of the S36 partition. Inside a tile of height th starting at y0, output row ty uses source row
++ * y0/2 + ty/2 and its vertical neighbour -1 (even ty) or +1 (odd ty); with an odd th the last row is a copy of row th-2
++ * (0x4B88 tail memcpy). ASSUMPTION: an odd-th tile's source origin is y0>>1 (the verify mode checks it on the real data). */
++static inline uint32_t rsx_e31_clampi(int v, uint32_t n) { return v < 0 ? 0u : ((uint32_t)v >= n ? n - 1u : (uint32_t)v); }
++static inline uint32_t rsx_e31_x(const uint8_t* up, uint32_t upp, uint32_t SW, uint32_t SH, int x, int y, int c)
++{
++    return up[(size_t)rsx_e31_clampi(y, SH) * upp + (size_t)rsx_e31_clampi(x, SW) * 4u + (uint32_t)c];
++}
++static inline void rsx_e31_up_px(const uint8_t* up, uint32_t upp, uint32_t SW, uint32_t SH, uint32_t th, uint32_t x,
++                                 uint32_t y, uint8_t o[4])
++{
++    uint32_t ty = y - (y / th) * th;
++    const uint32_t y0 = y - ty;
++    if ((th & 1u) && th > 1u && ty == th - 1u) ty--;   /*E31_ODD_TH*/
++    const int sy = (int)(y0 >> 1) + (int)(ty >> 1), ov = (ty & 1u) ? 1 : -1;
++    const int q = (int)(x >> 1), nb = (x & 1u) ? q + 1 : q - 1;
++    for (int c = 0; c < 4; c++) {
++        const uint32_t h0 = 3u * rsx_e31_x(up, upp, SW, SH, q, sy, c) + rsx_e31_x(up, upp, SW, SH, nb, sy, c);        /*E31_H0*/
++        const uint32_t h1 = 3u * rsx_e31_x(up, upp, SW, SH, q, sy + ov, c) + rsx_e31_x(up, upp, SW, SH, nb, sy + ov, c);
++        o[c] = (uint8_t)((3u * h0 + h1) >> 4);   /*E31_UP*/
++    }
++}
++/* K-U4 0x4DD0 with A = the upsampled pixel, B = the destination pixel (both in guest byte order) */
++static inline void rsx_e31_over(const uint8_t a[4], const uint8_t b[4], uint8_t o[4])
++{
++    const uint32_t k = 256u - a[0];   /*E31_ALPHA*/
++    for (int c = 0; c < 4; c++) {
++        const uint32_t v = a[c] + ((b[c] * k) >> 8);   /*E31_OVER*/
++        o[c] = (uint8_t)(v > 255u ? 255u : v);           /*E31_CLAMP*/
++    }
++}
++static inline void rsx_e31_pixel(const uint8_t* up, uint32_t upp, uint32_t SW, uint32_t SH, uint32_t th, uint32_t x, uint32_t y,
++                                 const uint8_t dst[4], uint8_t out[4])
++{
++    uint8_t a[4];
++    rsx_e31_up_px(up, upp, SW, SH, th, x, y, a);
++    rsx_e31_over(a, dst, out);
++}
++/* the whole image in place on guest idx0 (the CPU fallback of mode 1) */
++static inline void rsx_e31_apply_cpu(uint8_t* dst, uint32_t dstp, uint32_t W, uint32_t H, const uint8_t* up, uint32_t upp,
++                                     uint32_t SW, uint32_t SH, uint32_t th)
++{
++    for (uint32_t y = 0; y < H; y++)
++        for (uint32_t x = 0; x < W; x++) {
++            uint8_t* p = dst + (size_t)y * dstp + (size_t)x * 4u;
++            uint8_t o[4];
++            rsx_e31_pixel(up, upp, SW, SH, th, x, y, p, o);
++            memcpy(p, o, 4);
++        }
++}
++
++/* The compute shader. Channel k of every view = guest byte k: the destination snapshot is the host RGBA8 surface (host
++ * r,g,b,a = guest bytes 1,2,3,0), so .wxyz puts it back into guest order; idx2 is uploaded raw; the output is raw guest
++ * order (the composite reads it through an UNORM view with the 2046 raw-ARGB component mapping). FL = 1: the destination
++ * texture holds a previous output (raw guest order, CHAIN), not a host snapshot. Sizes are root constants (Wine's
++ * d3dcompiler rejects GetDimensions), no arrays. */
++#define RSX_E31_HLSL \
++    "Texture2D<uint4> dsts : register(t0);\n" \
++    "Texture2D<uint4> ups : register(t1);\n" \
++    "RWTexture2D<uint4> outp : register(u0);\n" \
++    "cbuffer e31 : register(b0) { uint W; uint H; uint SW; uint SH; uint TH; uint FL; };\n" \
++    "uint4 X(int x, int y) { return ups.Load(int3(clamp(x, 0, (int)SW - 1), clamp(y, 0, (int)SH - 1), 0)); }\n" \
++    "[numthreads(8, 8, 1)]\n" \
++    "void main(uint3 id : SV_DispatchThreadID) {\n" \
++    "  if (id.x >= W || id.y >= H) return;\n" \
++    "  uint x = id.x; uint y = id.y;\n" \
++    "  uint ty = y - (y / TH) * TH; uint y0 = y - ty;\n" \
++    "  if ((TH & 1u) != 0u && TH > 1u && ty == TH - 1u) ty = ty - 1u;\n" \
++    "  int sy = (int)(y0 >> 1) + (int)(ty >> 1); int ov = (ty & 1u) != 0u ? 1 : -1;\n" \
++    "  int q = (int)(x >> 1); int nb = (x & 1u) != 0u ? q + 1 : q - 1;\n" \
++    "  uint4 h0 = 3u * X(q, sy) + X(nb, sy);\n" \
++    "  uint4 h1 = 3u * X(q, sy + ov) + X(nb, sy + ov);\n" \
++    "  uint4 up = (3u * h0 + h1) >> 4;\n" \
++    "  uint4 d0 = dsts.Load(int3(x, y, 0)); uint4 d = FL != 0u ? d0 : d0.wxyz;\n" \
++    "  outp[int2(x, y)] = min(up + ((d * (256u - up.x)) >> 8), 255u);\n" \
++    "}\n"
++
++/* ---- claim ring (PPU thread -> walker) ------------------------------------------------------------------------------ */
++#define RSX_E31_SLOTS 4u
++typedef struct {
++    uint32_t w[RSX_E31_SLOTS][RSX_E31_W_N];
++    volatile uint32_t slot_seq[RSX_E31_SLOTS]; /* the sequence the slot holds, 0 while it is written */
++    volatile uint32_t pub;                     /* newest published sequence, 0 = none */
++} rsx_e31_ring;
++
++static inline void rsx_e31_publish(rsx_e31_ring* r, const uint32_t* w)
++{
++    const uint32_t s = w[RSX_E31_W_SEQ], k = s % RSX_E31_SLOTS;
++    __atomic_store_n(&r->slot_seq[k], 0u, __ATOMIC_RELAXED);
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++    memcpy(r->w[k], w, sizeof r->w[k]);
++    __atomic_store_n(&r->slot_seq[k], s, __ATOMIC_RELEASE);
++    __atomic_store_n(&r->pub, s, __ATOMIC_RELEASE);
++}
++static inline uint32_t rsx_e31_newest(const rsx_e31_ring* r) { return __atomic_load_n(&r->pub, __ATOMIC_ACQUIRE); }
++/* copy claim `s` out of the ring: 1 = ok, 0 = overwritten or torn (the writer lapped the ring) */
++static inline int rsx_e31_read(const rsx_e31_ring* r, uint32_t s, uint32_t* out)
++{
++    const uint32_t k = s % RSX_E31_SLOTS;
++    if (!s || __atomic_load_n(&r->slot_seq[k], __ATOMIC_ACQUIRE) != s) return 0;
++    memcpy(out, (const void*)r->w[k], sizeof r->w[k]);
++    __atomic_thread_fence(__ATOMIC_ACQUIRE);
++    return __atomic_load_n(&r->slot_seq[k], __ATOMIC_RELAXED) == s;
++}
++
++/* ---- frame association and idx0 state (walker thread only) --------------------------------------------------------- */
++typedef struct {
++    uint32_t seq_at_flip;  /* newest claim sequence at the walker's last flip (claims <= this belong to earlier frames) */
++    uint32_t copy_frame;   /* walker frame of the newest destination snapshot + 1, 0 = none */
++    uint32_t copy_dst_ea;  /* NV0039 destination EA of that snapshot */
++    uint32_t done_seq;     /* newest claim sequence already handled at a bind */
++    uint32_t bind_frame;   /* walker frame + 1 whose idx0 bind was handled (once per frame) */
++    uint32_t idx0_ea;      /* destination EA of the newest claim taken (0 = none yet) */
++    uint32_t out_valid;    /* mode 1: the private output holds idx0's content, guest idx0 lacks the over */
++    uint32_t out_dst_ea;   /* the idx0 EA of that output */
++    uint64_t missed;       /* claims never taken at a bind (a frame whose idx0 bind did not happen or did not match) */
++    uint64_t recopy;       /* a second whole-surface 720p copy in one walker frame */
++    uint64_t kept;         /* of those: another destination, idx0's snapshot of the frame kept */
++} rsx_e31_assoc;
++
++/* the walker's flip (before g_ld_frames++) */
++static inline void rsx_e31_note_flip(rsx_e31_assoc* a, const rsx_e31_ring* r) { a->seq_at_flip = rsx_e31_newest(r); }
++/* A whole-surface 720p copy of walker frame `frame` to main-memory EA dst_ea. Returns 1 = take the snapshot (the caller
++ * copies the host surface into the private texture), 0 = keep the frame's idx0 snapshot. */
++static inline int rsx_e31_note_copy(rsx_e31_assoc* a, uint32_t frame, uint32_t dst_ea)
++{
++    if (dst_ea == a->out_dst_ea) a->out_valid = 0; /* guest idx0 rewritten whole: current again */ /*E31_FRESH*/
++    if (a->copy_frame == frame + 1u) {
++        a->recopy++;
++        if (dst_ea != a->copy_dst_ea && a->idx0_ea && a->copy_dst_ea == a->idx0_ea) { a->kept++; return 0; } /*E31_KEEP*/
++    }
++    a->copy_frame = frame + 1u;
++    a->copy_dst_ea = dst_ea;
++    return 1;
++}
++enum {
++    RSX_E31_T_NONE = 0,   /* no claim of this frame, guest idx0 current: bind as usual */
++    RSX_E31_T_GPU = 1,    /* this frame's claim, this frame's snapshot holds its destination */
++    RSX_E31_T_NOSNAP = 2, /* this frame's claim, no snapshot, guest idx0 current: CPU fallback in place */
++    RSX_E31_T_LOST = 3,   /* this frame's claim could not be read from the ring (lapped or torn) */
++    RSX_E31_T_DONE = 4,   /* this frame's bind was already handled */
++    RSX_E31_T_CHAIN = 5,  /* this frame's claim, no snapshot, guest idx0 stale: over on the previous output */
++    RSX_E31_T_HOLD = 6    /* no claim of this frame, guest idx0 stale: bind the previous output */
++};
++static inline int rsx_e31_take(rsx_e31_assoc* a, const rsx_e31_ring* r, uint32_t frame, uint32_t* out)
++{
++    if (a->bind_frame == frame + 1u) return RSX_E31_T_DONE;
++    const uint32_t s = rsx_e31_newest(r);
++    if (!s || s == a->done_seq || s <= a->seq_at_flip) {   /*E31_FRAME*/
++        if (!a->out_valid) return RSX_E31_T_NONE;
++        a->bind_frame = frame + 1u;
++        return RSX_E31_T_HOLD;
++    }
++    if (a->done_seq && s > a->done_seq + 1u) a->missed += s - a->done_seq - 1u;   /*E31_MISSED*/
++    a->bind_frame = frame + 1u;
++    a->done_seq = s;
++    if (!rsx_e31_read(r, s, out)) return RSX_E31_T_LOST;
++    a->idx0_ea = out[RSX_E31_W_DST_EA];
++    if (a->copy_frame == frame + 1u && a->copy_dst_ea == out[RSX_E31_W_DST_EA]) return RSX_E31_T_GPU;
++    if (a->out_valid && a->out_dst_ea == out[RSX_E31_W_DST_EA]) return RSX_E31_T_CHAIN;   /*E31_CHAIN*/
++    return RSX_E31_T_NOSNAP;
++}
++/* mode 1: the over of idx0 dst_ea is in the private output now (guest idx0 lacks it) */
++static inline void rsx_e31_note_out(rsx_e31_assoc* a, uint32_t dst_ea)
++{
++    a->out_valid = 1;
++    a->out_dst_ea = dst_ea;
++}
++
++/* ---- the composite's views of the output: one per texture remap (a draw binds at most 16 units) ---------------------- */
++#define RSX_E31_VIEWS 16u
++typedef struct {
++    uint32_t frame;   /* walker frame + 1 the slots were assigned in */
++    uint32_t n, next;
++    uint32_t remap[RSX_E31_VIEWS];
++    uint64_t overflow;
++} rsx_e31_views;
++/* the view slot for `remap` in walker frame `frame`; *build = 1 when the caller must (re)create the view in that slot */
++static inline uint32_t rsx_e31_view_slot(rsx_e31_views* v, uint32_t frame, uint32_t remap, int* build)
++{
++    if (v->frame != frame + 1u) { v->frame = frame + 1u; v->n = 0; }
++    for (uint32_t i = 0; i < v->n; i++)
++        if (v->remap[i] == remap) { *build = 0; return i; }   /*E31_VIEW*/
++    *build = 1;
++    if (v->n < RSX_E31_VIEWS) { v->remap[v->n] = remap; return v->n++; }
++    v->overflow++;   /* more than 16 remaps of idx0 in one frame: reuse round robin (counted) */
++    const uint32_t k = v->next++ % RSX_E31_VIEWS;
++    v->remap[k] = remap;
++    return k;
++}
++
++/* ---- counters ------------------------------------------------------------------------------------------------------- */
++enum { RSX_E31_REJ_NOLIST, RSX_E31_REJ_NO100, RSX_E31_REJ_PARSE, RSX_E31_REJ_SIZE, RSX_E31_REJ_AAOFF, RSX_E31_REJ_NOTREADY,
++       RSX_E31_REJ_N };
++static const char* const rsx_e31_rej_name[RSX_E31_REJ_N] = { "nolist", "no100", "parse", "size", "aaoff", "notready" };
++enum { RSX_E31_CLS_INTERIOR, RSX_E31_CLS_IMG_EDGE, RSX_E31_CLS_SEAM_ROW, RSX_E31_CLS_SEAM_COL, RSX_E31_CLS_N };
++typedef struct {
++    uint64_t claims, rej[RSX_E31_REJ_N], snaps, binds, dispatched, subst, cpu_fallback, stale, lost, none;
++    uint64_t chained, held, chain_fail, stale_spu, missed, recopy, kept, view_overflow;
++    uint64_t verify_frames, compared_bytes, mismatched_bytes, mm_px, cls[RSX_E31_CLS_N], verify_wait_us, verify_skipped;
++    uint32_t max_diff, first_x, first_y, first_byte, first_gpu, first_spu, have_first;
++} rsx_e31_stats;
++
++/* which kind of pixel a mismatch is: image edge (outermost 2 rows/columns), first/last row or column of an S36 tile, else interior */
++static inline int rsx_e31_classify(uint32_t x, uint32_t y, uint32_t W, uint32_t H, uint32_t tw, uint32_t th)
++{
++    if (x < 2u || y < 2u || x + 2u >= W || y + 2u >= H) return RSX_E31_CLS_IMG_EDGE;
++    const uint32_t ty = th ? y % th : 0u, tx = tw ? x % tw : 0u;
++    if (ty == 0u || ty + 1u == th) return RSX_E31_CLS_SEAM_ROW;
++    if (tx == 0u || tx + 1u == tw) return RSX_E31_CLS_SEAM_COL;
++    return RSX_E31_CLS_INTERIOR;
++}
++/* compare one row of GPU bytes against the SPU bytes; updates the counters */
++static inline void rsx_e31_compare_row(rsx_e31_stats* st, const uint8_t* gpu, const uint8_t* spu, uint32_t y, uint32_t W,
++                                       uint32_t H, uint32_t tw, uint32_t th)
++{
++    st->compared_bytes += (uint64_t)W * 4u;
++    if (!memcmp(gpu, spu, (size_t)W * 4u)) return;
++    for (uint32_t x = 0; x < W; x++) {
++        int px = 0;
++        for (uint32_t c = 0; c < 4; c++) {
++            const uint32_t g = gpu[x * 4u + c], s = spu[x * 4u + c];
++            if (g == s) continue;
++            const uint32_t d = g > s ? g - s : s - g;
++            st->mismatched_bytes++;
++            if (d > st->max_diff) st->max_diff = d;
++            if (!st->have_first) {
++                st->have_first = 1; st->first_x = x; st->first_y = y; st->first_byte = c; st->first_gpu = g; st->first_spu = s;
++            }
++            px = 1;
++        }
++        if (px) { st->mm_px++; st->cls[rsx_e31_classify(x, y, W, H, tw, th)]++; }
++    }
++}
++static inline int rsx_e31_format(const rsx_e31_stats* s, int mode, const uint32_t* c, char* out, int n)
++{
++    return snprintf(out, (size_t)n,
++                    "[gpost-e31] mode=%d claims=%llu rej{nolist=%llu,no100=%llu,parse=%llu,size=%llu,aaoff=%llu,notready=%llu} "
++                    "snaps=%llu binds=%llu dispatched=%llu subst=%llu cpu_fallback=%llu stale=%llu lost=%llu none=%llu "
++                    "chained=%llu held=%llu chain_fail=%llu stale_spu=%llu missed=%llu recopy=%llu kept=%llu view_overflow=%llu "
++                    "verify_frames=%llu verify_skipped=%llu verify_wait_us=%llu compared_bytes=%llu mismatched_bytes=%llu max_diff=%u "
++                    "mm_px=%llu first=(%u,%u,%u,%u,%u) cls{interior=%llu,img_edge=%llu,seam_row=%llu,seam_col=%llu} "
++                    "tw=%u th=%u cols=%u rows=%u",
++                    mode, (unsigned long long)s->claims, (unsigned long long)s->rej[0], (unsigned long long)s->rej[1],
++                    (unsigned long long)s->rej[2], (unsigned long long)s->rej[3], (unsigned long long)s->rej[4],
++                    (unsigned long long)s->rej[5], (unsigned long long)s->snaps, (unsigned long long)s->binds,
++                    (unsigned long long)s->dispatched, (unsigned long long)s->subst, (unsigned long long)s->cpu_fallback,
++                    (unsigned long long)s->stale, (unsigned long long)s->lost, (unsigned long long)s->none,
++                    (unsigned long long)s->chained, (unsigned long long)s->held, (unsigned long long)s->chain_fail,
++                    (unsigned long long)s->stale_spu, (unsigned long long)s->missed, (unsigned long long)s->recopy,
++                    (unsigned long long)s->kept, (unsigned long long)s->view_overflow,
++                    (unsigned long long)s->verify_frames, (unsigned long long)s->verify_skipped,
++                    (unsigned long long)s->verify_wait_us, (unsigned long long)s->compared_bytes,
++                    (unsigned long long)s->mismatched_bytes, s->max_diff, (unsigned long long)s->mm_px, s->first_x,
++                    s->first_y, s->first_byte, s->first_gpu, s->first_spu, (unsigned long long)s->cls[0],
++                    (unsigned long long)s->cls[1], (unsigned long long)s->cls[2], (unsigned long long)s->cls[3],
++                    c ? c[RSX_E31_W_TW] : 0u, c ? c[RSX_E31_W_TH] : 0u, c ? c[RSX_E31_W_COLS] : 0u,
++                    c ? c[RSX_E31_W_ROWS] : 0u);
++}
++#endif

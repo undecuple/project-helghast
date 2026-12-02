@@ -14,7 +14,7 @@ if (cd "$T" && ${CC:-cc} -std=gnu17 -w -I include -I $V -o "$OUT/t_rsx" $V/tests
   if "$OUT/t_rsx" >"$OUT/rsx.run" 2>&1; then echo "PASS test_rsx_draw_engine ($(tail -1 "$OUT/rsx.run" | cut -c1-120))"; else echo "FAIL test_rsx_draw_engine: $(tail -2 "$OUT/rsx.run" | cut -c1-200)"; fail=1; fi
 else echo "FAIL test_rsx_draw_engine (build): $(grep -m2 -E 'error|undefined' "$OUT/rsx.log" | cut -c1-200)"; fail=1; fi
 for isa in "-msse4.1" "-msse4.1 -mfma"; do
-  if (cd "$T" && ${CC:-cc} -std=gnu17 -O2 $isa -w -ffp-contract=off -I include -I runtime/spu -o "$OUT/t_sh" runtime/spu/tests/test_spu_helpers.c "$ROOT/tools/spu/r90_stubs.c" -lm) >"$OUT/sh.log" 2>&1; then
+  if (cd "$T" && ${CC:-cc} -std=gnu17 -O2 $isa -w -ffp-contract=off -I include -I runtime/spu -o "$OUT/t_sh" runtime/spu/tests/test_spu_helpers.c runtime/spu/tests/spu_gate_stubs.c "$ROOT/tools/spu/r90_stubs.c" -lm) >"$OUT/sh.log" 2>&1; then
     if "$OUT/t_sh" >"$OUT/sh.run" 2>&1; then echo "PASS test_spu_helpers [$isa] ($(tail -1 "$OUT/sh.run" | cut -c1-100))"; else echo "FAIL test_spu_helpers [$isa]: $(grep -m2 FAIL "$OUT/sh.run" | cut -c1-200)"; fail=1; fi
   else echo "FAIL test_spu_helpers [$isa] (build): $(grep -m2 -E 'error|undefined' "$OUT/sh.log" | cut -c1-200)"; fail=1; fi
 done

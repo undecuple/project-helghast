@@ -14,4 +14,5 @@ unsigned long long g_rsx_game_frame_marks[1024];
 /* v0.19: cellGcmSys.c's nv3089 blit reads/writes through rsx_tiling.c and the walker asks spu_taskset_round_busy */
 int spu_taskset_round_busy(unsigned* ts, unsigned* tid) { (void)ts; (void)tid; return 0; }
 Z(rsx_live_draw_wbd_drain) Z(rsx_live_draw_wbd_touch) Z(rsx_live_draw_wbd_active) Z(rsx_live_draw_wbd_set_site) Z(rsx_live_draw_wbd_set_site_4097) Z(rsx_live_draw_wbd_hold_label) Z(rsx_live_draw_wbd_idle) Z(rsx_live_draw_wbd_defer_move)   /* patch 2185 */
+Z(rsx_live_draw_gpost_e31_copy_dst)   /* patch 2237: KZ3_GPOST_E31 scene-copy destination */
 #include "test_gs_stubs.inc"

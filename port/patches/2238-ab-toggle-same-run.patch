@@ -1,0 +1,932 @@
+KZ3 patch 2238 (walker plan, item measurement): KZ3_AB_TOGGLE='VAR=VAL:PERIOD_S[:B]' (default unset = off; diagnostic): the same-run A/B of one walker switch. Every PERIOD_S seconds the switch flips between the run's own value (arm A) and VAL (arm B) inside one run; tools/ab_toggle.py pairs the phases.
+
+Cause (the measurement problem, read from the series-1124i logs, NOT from a toggled run): walker switches worth 0.2-1.6 ms/flip cannot be resolved by separate A/B runs, because the spread between runs on the same side was 40-47 ms/flip of walker time (1124i). A pseudo-toggle over the 12 1124i logs (tools/ab_pseudo.py work/proton/s124i-*/app/app_stdout.txt: per-second [perf] walker ms/flip in 132-195 s, 4 s / 6 s phases, first 2 s dropped, each odd phase against the mean of its neighbours, nothing switched) shows why walker time inside one run does not resolve them either: the scripted route is locked to the clock, so one arm always lands on the same, more expensive stretches (4 s: +8.4 % mean, n=84, positive in 12/12 logs; 6 s: +5.9 %, n=48, 10/12), the paired difference has a per-log sd of 2.2-9.1 ms (4 s) / 2.2-5.3 ms (6 s), and walker ms/flip is about the frame time while the walker binds (it includes the waits). The main metric is therefore the walker cost the switch touches, per unit (pso ms per get_pso, const ms per draw, tex-hash ms per bind, SRV-table ms per draw), as KZ2's toggle_ab.py compares ms per job load; two runs with the arm order swapped (':B') are averaged so the route term cancels; a KZ3_AB_NOOP toggle on the same route is the gate (its interval must contain 0).
+
+Change:
+- rsx_ab_toggle.h (new, pure): the parser and its refusals, the registry (LD_TEX_CLEAN=0|2, KZ3_TEX_BLOCK_POOL=1, KZ3_CONST_DELTA=1, KZ3_AB_NOOP=1, KZ3_PSO_KEYMEMO=1), the apply plan of each row (rsx_ab_plan), the phase grid on the QPC clock (a phase is late when its end present skipped a boundary or overran its boundary by the settle part or more, a stall or a load; over_ms is printed), the settle part (first 2 s of a phase), the per-phase arm check (each row's own counter is 0 where its mode has no such work and > 0 where it has), the [perf] tag and the frame-time list.
+- rsx_tex_clean.h (new, pure): ld_tex_hash_due_body's decision moved unchanged into rsx_tc_fast (the written / live-bitmap fast paths, no mode read) and rsx_tc_rule (clean rule / 2046; rsx_tc_decide = both, for the host test); ld_tex_clean_on's body into rsx_tc_mode(cell) (the counters, the patch-2219 path and the early returns stay in rsx_live_draw.c); rsx_tex_block.h: write_texture_srv's skip decision moved into rsx_tbp_write_skip, and rsx_tbp_recount (mode 1's kind bookkeeping rebuilt). All so the host test runs the shipped code.
+- rsx_live_draw.c: ld_tex_clean_on's function-static cache becomes the file-scope g_ld_tc_on read through rsx_tc_mode (a static would ignore the switch); ld_ab_init at the end of the KZ3_CONST_DELTA block of rsx_live_draw_init forces every lazy mode read (arm A = the run's own value), parses KZ3_AB_TOGGLE, and on a refusal prints one '[ab-toggle] refused: ...' line and stays off (nothing clamped). ld_ab_frame right after g_ld_frames++ in ld_present_body (the frame thread, which also runs the walk, so a switch always falls between two walker passes, never inside a draw; the movie path is not hooked) advances the grid, executes the plan (TBP 0->1 forgets every slot's view record, writes while off were not recorded, and rebuilds the slot kinds / per-kind counts from the cached entries and forgets the recent-eviction ring, which mode 0 does not keep: without it the first recycle of a slot filled while off wraps n[GEN] below 0 in [tex-block]; PKM forgets the memo and turns the dispatcher's pso_gen counting on (enable + bump) or off (new rsx_dispatch_pkm_disable); CONST_DELTA forgets the vertex/pixel/LD_CB_REUSE records and marks every constant dirty on 0->1; LD_TEX_CLEAN and the no-op row: the mode alone, both hash rules keep the per-entry state), and prints '[ab-toggle] t=..s phase=N switch ...' and, for the settled part of the phase that ended, '[ab-toggle] t=..s phase=N end arm=A|B late= over_ms= settled= offthread= var= mode= armok= presents= flips= wall_ms= walk_ms= draws= gpuwait_ms= wait_other_ms= split_tot_ms= | unit <every row's counters> | ft_dropped= ft=<settle frames>;<settled frames>' (0.1 ms units). The periodic prints that zero their counters first add them to g_ld_ab_cum, so the unit counters of a phase are exact. The prewarm worker's read of g_ld_cd_mode becomes a relaxed atomic load (the toggle stores it on the walker; value 2 is refused). KZ3_AB_NOOP is read once per get_pso into a counter (the control row costs what the other getters cost). offthread counts presents of a phase on another thread than the first present's (must be 0).
+- cellGcmSys.c: rsx_perf_snap (every perf counter + the [perf-split] total); the [perf] and [perf-split] lines end with ' ab=A abp=N' / ' ab=B abp=N' (the whole second inside the settled part of phase N) or ' ab=X' (straddles a switch or the settle part); an empty string when KZ3_AB_TOGGLE is off, so default logs are unchanged. rsx_ab_tag_next is a weak reference (host tests link cellGcmSys.c without rsx_live_draw.c).
+
+Refused (with the reason): VAL equal to the run's own value (points to KZ3_AB_NOOP), VAL 2 of TBP/PKM/CD and a run whose own value is 2, PERIOD_S outside 3..600, LD_TEX_CLEAN with KZ3_TEX_GEN_SKIP on / LD_TEX_HASH_CHECK=1 / LD_TEX_HASH_BIG=0, KZ3_PSO_KEYMEMO in a YZ_PERF_PROFILE build, and by name LD_WB_DEFER*, LD_SMP_RING_NODRAIN, KZ3_SMP_KEYED, KZ3_OQ_SPLIT, KZ3_FRAME_CLOCK (ring, fence or query state a switch between passes cannot hand over).
+Default change: LD_TEX_CLEAN defaults to 2 (unset = 2; =1 / =0 still select the older modes), default-on per 1124l (+1.97 fps window, 3/3 pairs) and the 1124k same-run toggle for LD_TEX_CLEAN=2.
+
+Expected effect: none on the frame rate (a measurement tool; it fixes no walker cost). Unset: one getenv at init, one load + branch per get_pso (the no-op row), one predictable branch per present, and on the texture hash decisions that pass the written / live-bitmap fast paths (unchanged: no getter is read there) the three mode getters are read as arguments of rsx_tc_rule, which on the 2046 branch is up to two cached-getter reads (ld_tex_hash_check, ld_tex_clean_period) more than before; none measured (ASSUMPTION: below the resolution of any run). Set: one QPC read and compare per present plus one line per phase (ASSUMPTION: under 0.01 ms/flip). The unit timers need RSX_PERF=1 RSX_PERF_PROF=0,100000; arms with fewer timer calls on their path are favoured by an estimated 0.05-0.1 ms/flip (ASSUMPTION).
+
+NOT verified: nothing here was built for Windows or run in the game (the maintainer builds and runs). rsx_live_draw.c and cellGcmSys.c are Windows-only and are checked by source checks only. The statistical power on the scripted route (section 0 of the design) is the binding constraint: the first run to take is KZ3_AB_TOGGLE='KZ3_AB_NOOP=1:6' as the swapped-order pair; if its interval excludes 0 the route is not usable. Using same-run toggling as grounds for turning a walker switch on by default is a separate decision (made so far only for native SPU jobs). Host tests: tools/smoke/test_ab_toggle.sh (runtime parts), tools/smoke/test_ab_analyser.sh (tools/ab_toggle.py).
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -3168,6 +3168,15 @@
+     if (on && s_perf_walk_on && s_x_bias_x1000 < 0) gcm_x_calibrate();
+     return on && s_perf_walk_on;
+ }
++/* Patch 2238: rsx_live_draw.c, the KZ3_AB_TOGGLE tag of this reporter second ("" when off). Weak: host tests link without it. */
++extern const char* rsx_ab_tag_next(void) __attribute__((weak));
++void rsx_perf_snap(long long* out, long long* split_tot)   /* patch 2238: KZ3_AB_TOGGLE phase snapshots (walker thread) */
++{
++    for (int i = 0; i < RSX_PERF_COUNT; i++) out[i] = __atomic_load_n(&g_rsx_perf[i], __ATOMIC_RELAXED);
++    long long t = 0;
++    for (int i = 0; i < RSX_SB_N; i++) t += __atomic_load_n(&g_rsx_split_acc[i], __ATOMIC_RELAXED);
++    *split_tot = t;
++}
+ long long rsx_perf_get(int idx)   /* patch 2135 */
+ {
+     return (rsx_perf_enabled() && idx >= 0 && idx < RSX_PERF_COUNT) ? __atomic_load_n(&g_rsx_perf[idx], __ATOMIC_RELAXED) : 0;
+@@ -3762,16 +3771,17 @@
+             d[i] = c - prev[i]; prev[i] = c;
+         }
+         const unsigned long long m = s_rsx_perf_methods, dr = rsx_perf_draws();
++        const char* const abt = rsx_ab_tag_next ? rsx_ab_tag_next() : "";   /* patch 2238: " ab=A abp=N" / " ab=B abp=N" / " ab=X", "" when KZ3_AB_TOGGLE is off */
+         fprintf(stderr,
+             "[perf] t=%.0fs wall=%.0fms flips=%lld fifo-flips=%llu presents=%lld draws=%llu | walk n=%lld %.1fms"
+             " methods=%llu | flush n=%lld (present %lld, ref %lld, other %lld) %.1fms gpuwait %.1fms"
+-            " | present %.1fms swap %.1fms | refpoll=%lld | usleep gcm n=%lld %.1fms other %.1fms\n",
++            " | present %.1fms swap %.1fms | refpoll=%lld | usleep gcm n=%lld %.1fms other %.1fms%s\n",
+             (double)(now.QuadPart - t0.QuadPart) * tk / 1000.0, wall,
+             d[RSX_PERF_FLIPS], rsx_perf_fifo_flips() - prev_ff, d[RSX_PERF_PRESENT_N], dr - prev_draws,
+             d[RSX_PERF_WALK_N], d[RSX_PERF_WALK_T] * tk, m - prev_methods,
+             d[RSX_PERF_FLUSH_N], d[RSX_PERF_FLUSH_PRESENT_N], d[RSX_PERF_FLUSH_REF_N],
+             d[RSX_PERF_FLUSH_OTHER_N], d[RSX_PERF_FLUSH_T] * tk, d[RSX_PERF_GPUWAIT_T] * tk,
+             d[RSX_PERF_PRESENT_T] * tk, d[RSX_PERF_SWAP_T] * tk, d[RSX_PERF_REFPOLL],
+-            d[RSX_PERF_USLEEP_GCM_N], d[RSX_PERF_USLEEP_GCM_T] * tk, d[RSX_PERF_USLEEP_OTHER_T] * tk);
++            d[RSX_PERF_USLEEP_GCM_N], d[RSX_PERF_USLEEP_GCM_T] * tk, d[RSX_PERF_USLEEP_OTHER_T] * tk, abt);
+         prev_methods = m; prev_draws = dr; prev_ff = rsx_perf_fifo_flips();
+         {   /* patch 2029: the walker split, ms in the last period (only while the window was on) */
+@@ -3868,7 +3878,7 @@
+                     char ln[640];
+                     rsx_split_fmt(ln, sizeof ln, "perf-split", tnow, fl, wall / (double)fl, (double)tot * tk / (double)fl, b,
+                                   d[RSX_PERF_S_GPU_N] ? (double)d[RSX_PERF_S_GPU_T] * tk / (double)fl : -1.0, -1.0);
+-                    fprintf(stderr, "%s\n", ln);
++                    fprintf(stderr, "%s%s\n", ln, abt);   /* patch 2238: the KZ3_AB_TOGGLE tag last */
+                     rsx_split_fmt_d(ln, sizeof ln, tnow, b); fprintf(stderr, "%s\n", ln);
+                     rsx_split_fmt_o(ln, sizeof ln, tnow, b, unw - unw_prev, ovf - ovf_prev); fprintf(stderr, "%s\n", ln);
+                     { double wm[RSX_WS_N], wc[RSX_WS_N];   /* patch 2211: fence waits by site, and the sum check */
+diff --git a/libs/video/rsx_ab_toggle.h b/libs/video/rsx_ab_toggle.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_ab_toggle.h
+@@ -0,0 +1,272 @@
++/* KZ3 patch 2238: KZ3_AB_TOGGLE='VAR=VAL:PERIOD_S[:B]' (default unset = off), the same-run A/B of one walker switch. The
++ * pure parts: the parser and its refusals, the registry of switchable rows and what a switch must do for each (the apply
++ * plan), the phase schedule on the QPC clock, the per-phase arm check, the [perf] tag and the frame-time list.
++ * rsx_live_draw.c owns the state, executes the plan at the present (ld_ab_frame) and prints the [ab-toggle] lines;
++ * tools/smoke/test_ab_toggle.c runs this header against models of the four switches. No Windows types. */
++#ifndef RSX_AB_TOGGLE_H
++#define RSX_AB_TOGGLE_H
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++enum { RSX_AB_ROW_TEX_CLEAN, RSX_AB_ROW_TBP, RSX_AB_ROW_PKM, RSX_AB_ROW_CD, RSX_AB_ROW_NOOP, RSX_AB_ROW_N };
++
++typedef struct {
++    const char* name;
++    unsigned    vals;       /* bit v set = VAL v is allowed for the B arm */
++    const char* vals_txt;
++} rsx_ab_row;
++static const rsx_ab_row rsx_ab_rows[RSX_AB_ROW_N] = {
++    { "LD_TEX_CLEAN",       (1u << 0) | (1u << 2), "0|2" },
++    { "KZ3_TEX_BLOCK_POOL", 1u << 1,               "1" },
++    { "KZ3_PSO_KEYMEMO",    1u << 1,               "1" },
++    { "KZ3_CONST_DELTA",    1u << 1,               "1" },
++    { "KZ3_AB_NOOP",        1u << 1,               "1" },
++};
++/* Switches that hold ring, fence or query state a switch between two walker passes cannot hand over. A prefix match
++ * ("LD_WB_DEFER" covers LD_WB_DEFER_4097 and the rest). */
++static const char* const rsx_ab_refused[][2] = {
++    { "LD_WB_DEFER",         "write-back deferral holds pending write-backs across passes" },
++    { "LD_SMP_RING_NODRAIN", "per-table sampler fences belong to the ring cursor of the run" },
++    { "KZ3_SMP_KEYED",       "the keyed sampler tables live in the sampler ring" },
++    { "KZ3_OQ_SPLIT",        "occlusion queries in flight would change owner" },
++    { "KZ3_FRAME_CLOCK",     "the frame clock owns the present/walker wake order" },
++};
++
++/* What the run is doing besides the toggle (filled by ld_ab_init after every lazy mode read). */
++typedef struct {
++    int own[RSX_AB_ROW_N];   /* the run's own value of each row (arm A) */
++    int tgs;                 /* KZ3_TEX_GEN_SKIP mode (patch 2219 decides before the clean rule) */
++    int hash_check;          /* LD_TEX_HASH_CHECK */
++    uint32_t hash_big;       /* LD_TEX_HASH_BIG (0 = dyn bit 1 never set) */
++    int perf_profile;        /* a YZ_PERF_PROFILE build (ld_pkm_mode is compiled to 0) */
++} rsx_ab_env;
++
++typedef struct {
++    int row, val, own;
++    double period_s;
++    int start_b;             /* ":B": the run starts on arm B (the swapped-order run) */
++} rsx_ab_cfg;
++
++#define RSX_AB_PERIOD_MIN 3.0
++#define RSX_AB_PERIOD_MAX 600.0
++#define RSX_AB_SETTLE_S   2.0
++
++/* 1 = accepted; 0 = refused with the reason in why. Nothing is clamped: a value out of range is a refusal. */
++static inline int rsx_ab_parse(const char* s, const rsx_ab_env* env, rsx_ab_cfg* out, char* why, size_t whyn)
++{
++    memset(out, 0, sizeof *out);
++    out->row = -1;
++    if (!s || !*s) { snprintf(why, whyn, "empty value"); return 0; }
++    const char* eq = strchr(s, '=');
++    if (!eq || eq == s) { snprintf(why, whyn, "expected VAR=VAL:PERIOD_S[:B], got '%s'", s); return 0; }
++    const size_t vn = (size_t)(eq - s);
++    for (size_t i = 0; i < sizeof rsx_ab_refused / sizeof rsx_ab_refused[0]; i++) {
++        const size_t pn = strlen(rsx_ab_refused[i][0]);
++        if (vn >= pn && !strncmp(s, rsx_ab_refused[i][0], pn)) {
++            snprintf(why, whyn, "%.*s cannot be switched inside a run: %s", (int)vn, s, rsx_ab_refused[i][1]);
++            return 0;
++        }
++    }
++    int row = -1;
++    for (int r = 0; r < RSX_AB_ROW_N; r++)
++        if (strlen(rsx_ab_rows[r].name) == vn && !strncmp(s, rsx_ab_rows[r].name, vn)) row = r;
++    if (row < 0) { snprintf(why, whyn, "%.*s is not a switchable walker switch", (int)vn, s); return 0; }
++    const char* p = eq + 1;
++    if (*p < '0' || *p > '9' || p[1] != ':') { snprintf(why, whyn, "VAL must be one digit followed by ':' (allowed %s)", rsx_ab_rows[row].vals_txt); return 0; }
++    const int val = *p - '0';
++    const int own = env->own[row];
++    if (val == own) {
++        snprintf(why, whyn, "%s=%d is the run's own value: both arms would be the same (use KZ3_AB_NOOP=1 for a control)",
++                 rsx_ab_rows[row].name, val);
++        return 0;
++    }
++    if (!(rsx_ab_rows[row].vals >> val & 1u)) {
++        snprintf(why, whyn, "%s=%d is not allowed (allowed %s)", rsx_ab_rows[row].name, val, rsx_ab_rows[row].vals_txt);
++        return 0;
++    }
++    p += 2;
++    char* end = NULL;
++    const double per = strtod(p, &end);
++    if (end == p || !(per >= RSX_AB_PERIOD_MIN && per <= RSX_AB_PERIOD_MAX)) {
++        snprintf(why, whyn, "PERIOD_S must be a number from %.0f to %.0f", RSX_AB_PERIOD_MIN, RSX_AB_PERIOD_MAX);
++        return 0;
++    }
++    int start_b = 0;
++    if (*end == ':' && end[1] == 'B' && !end[2]) start_b = 1;
++    else if (*end) { snprintf(why, whyn, "unexpected '%s' after PERIOD_S (only ':B')", end); return 0; }
++    switch (row) {
++    case RSX_AB_ROW_TEX_CLEAN:
++        if (env->tgs) { snprintf(why, whyn, "KZ3_TEX_GEN_SKIP is on: it decides before LD_TEX_CLEAN, the toggle would do nothing"); return 0; }
++        if (env->hash_check) { snprintf(why, whyn, "LD_TEX_HASH_CHECK=1 changes what gets hashed in both arms"); return 0; }
++        if (!env->hash_big) { snprintf(why, whyn, "LD_TEX_HASH_BIG=0: dyn bit 1 is never set, a cleared bit 2 would carry into arm A"); return 0; }
++        break;
++    case RSX_AB_ROW_TBP:
++        if (own == 2) { snprintf(why, whyn, "KZ3_TEX_BLOCK_POOL=2 moves entries between LRU lists, which a switch cannot undo"); return 0; }
++        break;
++    case RSX_AB_ROW_PKM:
++        if (env->perf_profile) { snprintf(why, whyn, "a YZ_PERF_PROFILE build compiles the key memo out"); return 0; }
++        if (own == 2) { snprintf(why, whyn, "KZ3_PSO_KEYMEMO=2 (verify) is the run's own value"); return 0; }
++        break;
++    case RSX_AB_ROW_CD:
++        if (own == 2) { snprintf(why, whyn, "KZ3_CONST_DELTA=2: the verify mirror is not written while off"); return 0; }
++        break;
++    default: break;
++    }
++    out->row = row; out->val = val; out->own = own; out->period_s = per; out->start_b = start_b;
++    return 1;
++}
++
++/* What a switch of `row` from mode `from` to mode `to` must do besides storing the mode (rsx_live_draw.c ld_ab_apply
++ * executes it; the host test executes it against models). */
++enum {
++    RSX_AB_ACT_SET_MODE    = 1u << 0,   /* store `to` in the row's mode cell */
++    RSX_AB_ACT_TBP_INVAL   = 1u << 1,   /* forget every slot's view record (writes while off were not recorded) */
++    RSX_AB_ACT_TBP_RECOUNT = 1u << 7,   /* rebuild the slot kinds / per-kind counts and forget the recent-eviction ring (mode 0 kept none) */
++    RSX_AB_ACT_PKM_ENABLE  = 1u << 2,   /* rsx_dispatch_pkm_enable: key bitmap on, pso_gen bumped */
++    RSX_AB_ACT_PKM_DISABLE = 1u << 3,   /* rsx_dispatch_pkm_disable: bitmap zero, pso_gen stops */
++    RSX_AB_ACT_PKM_INVAL   = 1u << 4,   /* the memo forgets its key */
++    RSX_AB_ACT_CD_INVAL    = 1u << 5,   /* const-delta vertex + pixel records and the LD_CB_REUSE record */
++    RSX_AB_ACT_CD_DIRTY    = 1u << 6,   /* every constant slot dirty */
++};
++static inline unsigned rsx_ab_plan(int row, int from, int to)
++{
++    unsigned a = RSX_AB_ACT_SET_MODE;
++    if (from == to) return a;
++    switch (row) {
++    case RSX_AB_ROW_TBP:
++        if (from <= 0 && to > 0) a |= RSX_AB_ACT_TBP_INVAL;   /*TBP_INVAL*/
++        if (from <= 0 && to > 0) a |= RSX_AB_ACT_TBP_RECOUNT;   /*TBP_RECOUNT*/
++        break;
++    case RSX_AB_ROW_PKM:
++        a |= RSX_AB_ACT_PKM_INVAL;   /*PKM_INVAL*/
++        if (to > 0) a |= RSX_AB_ACT_PKM_ENABLE;   /*PKM_ENABLE*/
++        else a |= RSX_AB_ACT_PKM_DISABLE;
++        break;
++    case RSX_AB_ROW_CD:
++        a |= RSX_AB_ACT_CD_INVAL;   /*CD_INVAL*/
++        if (to > 0) a |= RSX_AB_ACT_CD_DIRTY;   /*CD_DIRTY*/
++        break;
++    default: break;   /* LD_TEX_CLEAN, KZ3_AB_NOOP: the mode alone (both rules keep the per-entry state) */
++    }
++    return a;
++}
++
++/* The phase grid: boundary k at t0 + k * period (QPC ticks from the first present). arm = (phase & 1) ^ start_b
++ * (0 = A, the run's value; 1 = B, VAL). The present that ends a phase jumps to the current grid phase; the phase that ended
++ * is marked late when that present skipped a boundary or overran its own boundary by the settle part or more (a stall or a
++ * load: its frame then lies in the settled part of the phase that ended, and the next phase's settle part could not have
++ * absorbed it). over_t = how far the present overran the boundary (printed as over_ms). */
++typedef struct {
++    long long period_t, settle_t, t0, phase_t0;
++    uint32_t phase;
++    int arm, start_b, started;
++} rsx_ab_sched;
++typedef struct { uint32_t old_phase, new_phase; int old_arm, new_arm, late, first; long long over_t; } rsx_ab_step_out;
++
++static inline void rsx_ab_sched_init(rsx_ab_sched* s, long long freq, double period_s, int start_b)
++{
++    memset(s, 0, sizeof *s);
++    s->period_t = (long long)(period_s * (double)freq);
++    s->settle_t = (long long)(RSX_AB_SETTLE_S * (double)freq);
++    s->start_b = start_b ? 1 : 0;
++}
++/* At a present at `now`: 1 = a phase began (out says which; the caller ends the old one and applies new_arm), 0 = none. */
++static inline int rsx_ab_step(rsx_ab_sched* s, long long now, rsx_ab_step_out* out)
++{
++    memset(out, 0, sizeof *out);
++    if (!s->started) {
++        s->started = 1; s->t0 = s->phase_t0 = now; s->phase = 0; s->arm = s->start_b;
++        out->first = 1; out->new_phase = 0; out->new_arm = s->arm; out->old_arm = 0;
++        return 1;
++    }
++    const long long boundary = s->t0 + (long long)(s->phase + 1u) * s->period_t;
++    if (now < boundary) return 0;
++    const uint32_t k = (uint32_t)((now - s->t0) / s->period_t);
++    out->old_phase = s->phase; out->old_arm = s->arm;
++    out->over_t = now - boundary;
++    out->late = k > s->phase + 1u || out->over_t >= s->settle_t;   /*LATE_RULE*/
++    s->phase = k; s->arm = (int)(k & 1u) ^ s->start_b; s->phase_t0 = now;
++    out->new_phase = k; out->new_arm = s->arm;
++    return 1;
++}
++static inline int rsx_ab_settled(const rsx_ab_sched* s, long long now) { return s->started && now - s->phase_t0 >= s->settle_t; }
++
++/* The word the [perf] reporter reads: on, phase, settled, arm. */
++#define RSX_AB_W_ON 4ull
++static inline uint64_t rsx_ab_word(uint32_t phase, int settled, int arm)
++{
++    return ((uint64_t)phase << 8) | RSX_AB_W_ON | ((uint64_t)(settled != 0) << 1) | (uint64_t)(arm & 1);
++}
++/* The tag of one reporter second, from the word at its start (prev) and at its end (cur): "" when the toggle is off,
++ * " ab=A abp=N" / " ab=B abp=N" when the whole second lay in the settled part of phase N, " ab=X" otherwise. */
++static inline const char* rsx_ab_tag_fmt(uint64_t prev, uint64_t cur, char* buf, size_t n)
++{
++    if (!(cur & RSX_AB_W_ON)) { if (n) buf[0] = 0; return buf; }
++    if (prev == cur && (cur & 2u)) snprintf(buf, n, " ab=%c abp=%u", (cur & 1u) ? 'B' : 'A', (unsigned)(cur >> 8));
++    else snprintf(buf, n, " ab=X");
++    return buf;
++}
++
++/* Per-phase unit counters (printed for every row; the analyser picks the row's own). */
++enum {
++    RSX_AB_U_TC_SKIP, RSX_AB_U_TC_SKIP0, RSX_AB_U_TC_NET, RSX_AB_U_TEX_HASHES, RSX_AB_U_TEX_HASH_MS,
++    RSX_AB_U_TBP_SKIP, RSX_AB_U_SRVTBL_MS, RSX_AB_U_SRVTBL_HITS, RSX_AB_U_TEX_MS,
++    RSX_AB_U_PKM_CALLS, RSX_AB_U_PKM_HIT, RSX_AB_U_PSO_MS, RSX_AB_U_PSO_KEY_MS, RSX_AB_U_PSO_FIND_MS,
++    RSX_AB_U_CD_DRAWS, RSX_AB_U_CD_VREUSE, RSX_AB_U_CD_VPART, RSX_AB_U_CD_VB, RSX_AB_U_CONST_MS, RSX_AB_U_CB_COPY,
++    RSX_AB_U_CB_REUSE, RSX_AB_U_NOOP_ON,
++    RSX_AB_U_N
++};
++static const char* const rsx_ab_unit_names[RSX_AB_U_N] = {
++    "tc_skip", "tc_skip0", "tc_net", "tex_hashes", "tex_hash_ms",
++    "tbp_skip", "srvtbl_ms", "srvtbl_hits", "tex_ms",
++    "pkm_calls", "pkm_hit", "pso_ms", "pso_key_ms", "pso_find_ms",
++    "cd_draws", "cd_vreuse", "cd_vpart", "cd_vB", "const_ms", "cb_copy",
++    "cb_reuse", "noop_on",
++};
++/* The phase really ran in `mode`: the row's own counter is 0 where the mode has no such work and > 0 where it has.
++ * Only meaningful for a phase with draws; draws == 0 -> 0 (not checkable). */
++static inline int rsx_ab_arm_ok(int row, int mode, const double u[RSX_AB_U_N], long long draws)
++{
++    if (draws <= 0) return 0;
++    switch (row) {
++    case RSX_AB_ROW_TEX_CLEAN:
++        if (mode == 0) return u[RSX_AB_U_TC_SKIP] == 0 && u[RSX_AB_U_TC_NET] == 0;
++        if (mode == 1) return u[RSX_AB_U_TC_SKIP0] == 0;   /* mode 1 skips nothing on levels with no clean re-uploads */
++        return u[RSX_AB_U_TC_SKIP0] > 0;
++    case RSX_AB_ROW_TBP:  return mode > 0 ? u[RSX_AB_U_TBP_SKIP] > 0 : u[RSX_AB_U_TBP_SKIP] == 0;
++    case RSX_AB_ROW_PKM:  return mode > 0 ? u[RSX_AB_U_PKM_CALLS] > 0 : u[RSX_AB_U_PKM_CALLS] == 0;
++    case RSX_AB_ROW_CD:   return mode > 0 ? u[RSX_AB_U_CD_DRAWS] > 0 : u[RSX_AB_U_CD_DRAWS] == 0;
++    case RSX_AB_ROW_NOOP: return mode > 0 ? u[RSX_AB_U_NOOP_ON] > 0 : u[RSX_AB_U_NOOP_ON] == 0;
++    default: return 0;
++    }
++}
++
++/* Frame times of one phase in 0.1 ms units: the settle part and the settled part, kept apart (the analyser drops the
++ * settle part; its --broken-nodiscard control keeps it). 65,536 entries = 600 s at 109 fps; more are counted, not kept. */
++#define RSX_AB_FT_CAP 65536u
++typedef struct { uint32_t v[RSX_AB_FT_CAP]; uint32_t n, n_settle, dropped; } rsx_ab_ft;
++static inline void rsx_ab_ft_reset(rsx_ab_ft* f) { f->n = f->n_settle = f->dropped = 0; }
++static inline void rsx_ab_ft_add(rsx_ab_ft* f, double ms, int settled)
++{
++    if (f->n >= RSX_AB_FT_CAP) { f->dropped++; return; }
++    const double t = ms * 10.0 + 0.5;
++    f->v[f->n++] = t < 0 ? 0u : t >= 4294967295.0 ? 4294967295u : (uint32_t)t;   /* the u32 range only (497 days) */
++    if (!settled) f->n_settle = f->n;   /* settle frames come first in a phase */
++}
++/* "a,b,c;d,e" (settle;settled) into buf; returns the length written (truncation is reported by the caller via ret>=n). */
++static inline size_t rsx_ab_ft_fmt(const rsx_ab_ft* f, char* buf, size_t n)
++{
++    size_t k = 0;
++    if (n) buf[0] = 0;
++    for (uint32_t i = 0; i < f->n && k + 8 < n; i++) {
++        if (i == f->n_settle) buf[k++] = ';';
++        else if (i) buf[k++] = ',';
++        k += (size_t)snprintf(buf + k, n - k, "%u", (unsigned)f->v[i]);
++    }
++    if (f->n_settle == f->n && k + 2 < n) buf[k++] = ';';
++    if (k < n) buf[k] = 0;
++    return k;
++}
++#endif
+diff --git a/libs/video/rsx_dispatch.c b/libs/video/rsx_dispatch.c
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -182,6 +182,13 @@
+     if (!g_pkm_on) { rsx_pkm_build(g_pkm_bits); g_pkm_on = 1; }
+     pkm_bump(rsx, 0);
+ }
++/* Patch 2238 (KZ3_AB_TOGGLE): stop counting again: the bitmap goes back to all zero (one bit test per store, as with the
++ * switch off). The caller forgets its memo first; rsx_dispatch_pkm_enable rebuilds the bitmap and bumps pso_gen. */
++void rsx_dispatch_pkm_disable(void)
++{
++    memset(g_pkm_bits, 0, sizeof g_pkm_bits);
++    g_pkm_on = 0;
++}
+ 
+ void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink)
+ {
+diff --git a/libs/video/rsx_dispatch.h b/libs/video/rsx_dispatch.h
+--- a/libs/video/rsx_dispatch.h
++++ b/libs/video/rsx_dispatch.h
+@@ -168,6 +168,8 @@
+ void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink);
+ /* Patch 2215: start counting pso_gen changes (builds the quiet bitmap once; idempotent). */
+ void rsx_dispatch_pkm_enable(rsx_dispatch* rsx);
++/* Patch 2238: stop counting (KZ3_AB_TOGGLE arm with KZ3_PSO_KEYMEMO off). */
++void rsx_dispatch_pkm_disable(void);
+ 
+ /* Seed the register file / transform program from a captured initial state.
+  * No side effects, no callbacks — mirrors loading hardware context. */
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -587,6 +587,11 @@
+ static ld_cd_pcb g_ld_cd_pcb;         /* the pixel allocation filled last */
+ static u32 g_ld_cd_pcb_gen;           /* bumped wherever the pixel ring cursor restarts */
+ static struct { u64 flips, draws, vreuse, vpart, vfull_idx, vB, used_slots, pcb_reuse, pcb_copy, mism; } g_ld_cd_n;
++/* Patch 2238 (KZ3_AB_TOGGLE): what the periodic prints zeroed, so a phase's unit counters are cumulative + current (walker
++ * thread only, as the counters). g_ld_ab_noop: the KZ3_AB_NOOP control row's mode, read once per get_pso. */
++static struct { u64 tc_skip, tc_skip0, tc_net, th_hashes, tbp_skip, cd_draws, cd_vreuse, cd_vpart, cd_vB; } g_ld_ab_cum;
++static volatile int g_ld_ab_noop;
++static u64 g_ld_ab_noop_n;
+ static unsigned long long g_ld_cd_t0, g_ld_cd_last;
+ static struct { const u8* base; u8* mir; } g_ld_cd_mir[4];
+ /* Verify mode: vertex HLSL texts checked against their used set (ld_cd_hlsl_covered) and the ones that named a constant
+@@ -755,6 +760,8 @@
+             d ? (double)g_ld_cd_n.used_slots / (double)d : 0.0,
+             (unsigned long long)g_ld_cd_n.pcb_reuse, (unsigned long long)g_ld_cd_n.pcb_copy,
+             (unsigned long long)g_ld_cd_n.mism, (long)g_ld_cd_hchk, (long)g_ld_cd_hmism, g_ld_cd_mode == 2 ? " (verify)" : "");
++    g_ld_ab_cum.cd_draws += g_ld_cd_n.draws; g_ld_ab_cum.cd_vreuse += g_ld_cd_n.vreuse;   /* patch 2238 */
++    g_ld_ab_cum.cd_vpart += g_ld_cd_n.vpart; g_ld_ab_cum.cd_vB += g_ld_cd_n.vB;
+     const u64 mism = g_ld_cd_n.mism;
+     memset(&g_ld_cd_n, 0, sizeof g_ld_cd_n);
+     g_ld_cd_n.mism = mism;   /* cumulative: the gate is mism=0 over the whole run */
+@@ -4922,17 +4929,12 @@
+-/* Patch 2081: 1 (default) = location 1 only, where every writer is tracked (r74-chk: 0 misses in ~5,100 frames);
+- * location 0 keeps the 2046 rule until its writer is found (r74-chk: 6 DXT1 misses at 0:0x0FFxxxxx).
+- * LD_TEX_CLEAN=2 = both locations (the round-74 behaviour, for testing), 0 = off. */
++/* Patch 2081 (default changed by stack 1125): LD_TEX_CLEAN=2 (default) = both locations; 1 = location 1 only, where
++ * every writer is tracked (r74-chk: 0 misses in ~5,100 frames; location 0 had 6 DXT1 misses at 0:0x0FFxxxxx there,
++ * checked again with LD_TEX_HASH_CHECK=1); 0 = off. */
++#include "rsx_tex_clean.h"   /* patch 2238: the hash decision as pure functions (rsx_tc_fast, rsx_tc_rule); rsx_tc_loc = the old ld_tex_clean_loc */
++/* Patch 2238: file scope (was a function static) so KZ3_AB_TOGGLE can switch it between walker passes. */
++static int g_ld_tc_on = -1;
+ static int ld_tex_clean_on(void)
+ {
+-    static int on = -1;
+-    if (on < 0) { const char* e = getenv("LD_TEX_CLEAN"); on = (e && e[0] == '0') ? 0 : (e && e[0] == '2') ? 2 : 1; }
+-    return on;
+-}
+-/* Patch 2081: does the clean rule apply to this location? */
+-static int ld_tex_clean_loc(u32 location)
+-{
+-    const int on = ld_tex_clean_on();
+-    return on == 2 ? location < 2u : on == 1 ? location == 1u : 0;
++    return rsx_tc_mode(&g_ld_tc_on);   /* patch 2238: rsx_tex_clean.h (the host test runs this getter) */
+ }
+ static u32 ld_tex_clean_period(void)
+ {
+@@ -4951,16 +4953,11 @@
+     if (on < 0) { const char* e = getenv("LD_TEX_HASH_CHECK"); on = (e && e[0] && e[0] != '0') ? 1 : 0; }
+     return on;
+ }
+-/* Frames a clean entry may go unhashed: P/2+1..P by offset (2079). */
+-static u32 ld_tex_clean_limit(u32 offset, u32 per)
+-{
+-    const u32 half = (per + 1u) / 2u;
+-    return per - (((offset >> 6) * 2654435761u) >> 16) % half;
+-}
++/* Frames a clean entry may go unhashed: rsx_tc_limit (rsx_tex_clean.h; patch 2238 moved it). */
+ static u32 g_ld_tc_pending;   /* walker: 0, or the clean-rule reason of the decision in flight (1 net, 2 check) */
+ static u32 g_ld_tc_last_hash;   /* patch 2081: last_hash_frame of the decision in flight */
+ static u32 g_ld_tc_last_seq;    /* patch 2083: the entry's hash_seq (mark sequence before its last hash) */
+-static struct { u64 skipped, net, checked, pinned, miss_net[2], miss_check[2]; } g_ld_tc;
++static struct { u64 skipped, net, checked, pinned, miss_net[2], miss_check[2], skipped0; } g_ld_tc;   /* skipped0: patch 2238 */
+ 
+ static int ld_tex_hash_due_body(u32 location, u32 offset, u32 span, u32 last_hash_frame, u32 quiet, u32* written,
+                                 u32* skip_frame, u32* dyn);
+@@ -5050,27 +5047,27 @@
+     g_ld_tc_pending = 0;
+     if (location > 1u || !span) return 1;   /* never rate-limited; `written` stays as it is for the stat */
+     if (g_ld_tgs_mode) return ld_tgs_due(location, offset, span, last_hash_frame, quiet, written, skip_frame, dyn);   /* 2219 */
+-    if (*written) return 1;
+-    if (ld_td_test((const u32*)g_ld_td[location], offset, span)) { *written = 1; return 1; }
++    /* Patch 2238: the rule is rsx_tc_fast + rsx_tc_rule (rsx_tex_clean.h, moved unchanged: the written / live-bitmap fast
++     * paths, then clean rule 2079/2081/2083, else the 2046 tier); the counters and the diagnostics stay here. The mode
++     * getters are read only past the fast paths, as before. */
++    if (rsx_tc_fast(ld_td_test, (const u32*)g_ld_td[location], offset, span, written) >= 0) return 1;
++    const int d = rsx_tc_rule(ld_tex_clean_on(), ld_tex_hash_check(), ld_tex_clean_period(), (u32)n, big, location, offset,
++                              span, last_hash_frame, quiet, g_ld_frames, cellGcm_ppu_note_io_span, dyn);
+     g_ld_tc_last_hash = last_hash_frame;   /* patch 2081: for the writer diagnostic */
+-    if (ld_tex_clean_loc(location) || (location == 0u && ld_tex_clean_on() && ld_tex_hash_check())) {   /* 2079/2081 */
+-        const u32 per = ld_tex_clean_period();
+-        if (*dyn & 2u) {
+-            if (quiet < (per ? per : 1u)) { g_ld_tc.pinned++; return 1; }
+-            *dyn &= ~2u;   /* the unseen writer went quiet */
+-        }
+-        if (ld_tex_hash_check()) { g_ld_tc_pending = 2; g_ld_tc.checked++; return 1; }
+-        if (per && g_ld_frames - last_hash_frame >= ld_tex_clean_limit(offset, per)) {
+-            g_ld_tc_pending = 1; g_ld_tc.net++; return 1;
+-        }
+-        /* Patch 2083: location 1 is IO-mapped main memory, where recompiled PPU stores land too. The skip trusts the
+-         * bitmap only once the span's EA pages carry the PPU store NOTE bit; a page noted just now may have had an
+-         * unseen store since the last hash, so this decision hashes. */
+-        if (location == 1u && cellGcm_ppu_note_io_span && !cellGcm_ppu_note_io_span(offset, span)) return 1;
+-        if (*skip_frame != g_ld_frames) { *skip_frame = g_ld_frames; g_ld_th.skipped++; g_ld_tc.skipped++; }
++    switch (d) {
++    case RSX_TC_D_PINNED:  g_ld_tc.pinned++; return 1;
++    case RSX_TC_D_CHECK:   g_ld_tc_pending = 2; g_ld_tc.checked++; return 1;
++    case RSX_TC_D_NET:     g_ld_tc_pending = 1; g_ld_tc.net++; return 1;
++    case RSX_TC_D_IOFRESH: return 1;
++    case RSX_TC_D_SKIP_CLEAN:
++        if (*skip_frame != g_ld_frames) {
++            *skip_frame = g_ld_frames; g_ld_th.skipped++; g_ld_tc.skipped++;
++            if (!location) g_ld_tc.skipped0++;   /* patch 2238: the LD_TEX_CLEAN=2 arm check */
++        }
+         return 0;
++    default: break;
+     }
+-    const int due = !n || (big && (span < big || *dyn)) || quiet < (u32)n || g_ld_frames - last_hash_frame >= (u32)n;
++    const int due = d == RSX_TC_D_HASH_2046;
+     if (due && n && big && *dyn && span >= big && quiet >= (u32)n && g_ld_frames - last_hash_frame < (u32)n)
+         g_ld_th.dyn_forced++;   /* patch 2046 stat: hashed only because the texture changed once */
+     { static int dbg = -1;   /* LD_TEX_HASH_DBG=1: every decision (host tests) */
+@@ -5272,6 +5269,7 @@
+                 (unsigned long long)g_ld_th.untracked, (unsigned long long)g_ld_th.flip_flags,
+                 (unsigned long long)g_ld_th.wr_unchanged, (unsigned long long)g_ld_th.dyn_forced, g_ld_tex_inplace_n,
+                 g_ld_b8_direct_n, g_ld_argb_direct_n, g_ld_tex_evict_n, g_ld_tex_recycle_n, g.n_textures);
++        g_ld_ab_cum.th_hashes += g_ld_th.hashes;   /* patch 2238 */
+         memset(&g_ld_th, 0, sizeof g_ld_th);
+         g_ld_tex_evict_n = g_ld_tex_recycle_n = 0;   /* patch 2075 */
+         g_ld_tex_inplace_n = 0;
+@@ -5287,6 +5285,7 @@
+                 (unsigned long long)g_ld_tc.pinned, (unsigned long long)g_ld_tc.miss_check[0],
+                 (unsigned long long)g_ld_tc.miss_check[1], (unsigned long long)g_ld_tc.miss_net[0],
+                 (unsigned long long)g_ld_tc.miss_net[1]);
++        g_ld_ab_cum.tc_skip += g_ld_tc.skipped; g_ld_ab_cum.tc_skip0 += g_ld_tc.skipped0; g_ld_ab_cum.tc_net += g_ld_tc.net;   /* patch 2238 */
+         memset(&g_ld_tc, 0, sizeof g_ld_tc);
+     }
+     if (g_ld_tgs_mode && (g_ld_frames % 256u) == 255u) ld_tgs_stat_print();   /* patch 2219 */
+@@ -6220,6 +6219,7 @@
+                     " recreate=%llu blocks=%u general=%u\n",
+             g_ld_tbp_mode, g_ld_frames, g_ld_tbp_new, g_ld_tbp_inplace, g_ld_tbp_srv_skip, g_ld_tbp.gen_by_block, g_ld_tbp.steal,
+             g_ld_tbp_recent.recreate, g_ld_tbp.n[RSX_TBP_BLK], g_ld_tbp.n[RSX_TBP_GEN]);
++    g_ld_ab_cum.tbp_skip += g_ld_tbp_srv_skip;   /* patch 2238 */
+     g_ld_tbp_new = g_ld_tbp_inplace = g_ld_tbp_srv_skip = 0;
+     g_ld_tbp.gen_by_block = g_ld_tbp.steal = 0;
+     g_ld_tbp_recent.recreate = 0;
+@@ -6234,13 +6234,10 @@
+ }
+ static void write_texture_srv(u32 index, const texcache_t* entry)
+ {
+-    if (ld_tbp_mode() > 0 && index < MAX_TEXTURES) {   /* patch 2232 */
+-        rsx_tbp_view* v = &g_ld_tbp_view[index];
+-        if (rsx_tbp_view_same(v, entry->tex, entry->format, entry->remap, entry->cubemap, entry->dimension, entry->raw_argb)) {
+-            g_ld_tbp_srv_skip++;   /* the slot already holds these descriptor bytes */
+-            return;
+-        }
+-        rsx_tbp_view_set(v, entry->tex, entry->format, entry->remap, entry->cubemap, entry->dimension, entry->raw_argb);
++    if (index < MAX_TEXTURES && rsx_tbp_write_skip(ld_tbp_mode(), &g_ld_tbp_view[index], entry->tex, entry->format, entry->remap,
++                                                   entry->cubemap, entry->dimension, entry->raw_argb)) {   /* patch 2232 (2238: rsx_tex_block.h) */
++        g_ld_tbp_srv_skip++;   /* the slot already holds these descriptor bytes */
++        return;
+     }
+     const u32 base_fmt = entry->format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM;
+     const int compressed = base_fmt == TEX_FMT_DXT1 ||
+@@ -10493,7 +10490,8 @@
+     int vi = 0, fi = 0;
+     ld_xlate(&xi, vs_hlsl, 256u * 1024u, ps_hlsl, 256u * 1024u, &vi, &fi);
+     if (vi <= 0 || fi <= 0) { InterlockedIncrement(&g_pt.failed_xlate); return; }
+-    if (g_ld_cd_mode == 2) {   /* patch 2216 verify: the walker would take this program's used set from the memo, which
++    if (__atomic_load_n(&g_ld_cd_mode, __ATOMIC_RELAXED) == 2) {   /* patch 2216 verify (2238: atomic, KZ3_AB_TOGGLE stores the mode on
++                                * the walker; 2 is never toggled): the walker would take this program's used set from the memo, which
+                                 * holds rsx_vp_const_use of the same bytes; check that set against this HLSL */
+         u64 m[8]; int idx = 0;
+         if (rsx_vp_const_use(xi.vp_uc, xi.vp_instrs * 16u, m, &idx) >= 0 && !idx) ld_cd_hlsl_note(vs_hlsl, m, key, "prewarm");
+@@ -11855,6 +11853,7 @@
+     }
+     /* Patch 2215 (KZ3_PSO_KEYMEMO): reuse the key and the pipeline index when no key input changed (header above
+      * ld_pkm_mode). pkm_rec = this draw's inputs were filled; the full path records them once it found the pipeline. */
++    if (__builtin_expect(g_ld_ab_noop, 0)) g_ld_ab_noop_n++;   /* patch 2238: KZ3_AB_NOOP control row (one load per get_pso) */
+     const int pkm = ld_pkm_mode();
+     int pkm_rec = 0, pkm_pred = 0;
+     rsx_pkm_in pkm_in;
+@@ -19930,6 +19929,231 @@
+     return cur != FALSE;
+ }
+ 
++/* ---- KZ3 patch 2238: KZ3_AB_TOGGLE='VAR=VAL:PERIOD_S[:B]' (default unset = off; diagnostic) ----------------------------
++ * The same-run A/B of one walker switch: every PERIOD_S seconds of the QPC grid that starts at the first present, the
++ * row's mode flips between the run's own value (arm A) and VAL (arm B), at the present (ld_ab_frame, after g_ld_frames++),
++ * on the thread that also walks, so the switch always falls between two walker passes, never inside a draw. What a switch
++ * must do besides storing the mode is rsx_ab_plan (rsx_ab_toggle.h): TBP 0->1 forgets every slot's view record (writes
++ * while off were not recorded), PKM turns the dispatcher's pso_gen counting on/off and forgets the memo, CONST_DELTA forgets
++ * its records and marks every constant dirty on 0->1. Each phase prints a switch line and, for its settled part (the first
++ * RSX_AB_SETTLE_S seconds dropped), an end line with the walker/fps numbers, the unit counters of every row and the frame
++ * times; tools/ab_toggle.py pairs the phases. Unset: one getenv at init, nothing else runs, no tag on [perf]. */
++#include "rsx_ab_toggle.h"
++static struct {
++    int inited, on;
++    rsx_ab_cfg cfg;
++    rsx_ab_sched s;
++    long long freq, last_qpc, settle_qpc;
++    DWORD tid;
++    unsigned long long offthread;    /* presents of this phase on another thread than the first present's (must be 0) */
++    int have0;                       /* the settled part of the phase began: the snapshot below is taken */
++    long long presents, draws;
++    long long perf0[RSX_PERF_COUNT], split0;
++    double u0[RSX_AB_U_N];
++    rsx_ab_ft ft;
++} g_ld_ab;
++static volatile unsigned long long g_ld_ab_word;   /* rsx_ab_word(): the walker writes it, the [perf] reporter reads it */
++static char g_ld_ab_line[RSX_AB_FT_CAP * 11u + 4096u];
++
++/* The row's current mode (every getter was forced at ld_ab_init, so none of them parses here). */
++static int ld_ab_mode(int row)
++{
++    switch (row) {
++    case RSX_AB_ROW_TEX_CLEAN: return ld_tex_clean_on();
++    case RSX_AB_ROW_TBP:       return ld_tbp_mode();
++    case RSX_AB_ROW_PKM:       return ld_pkm_mode();
++    case RSX_AB_ROW_CD:        return __atomic_load_n(&g_ld_cd_mode, __ATOMIC_RELAXED);
++    default:                   return g_ld_ab_noop;
++    }
++}
++/* TBP 0->1: mode 0 kept no kind bookkeeping (texture_srv_slot_new writes g_ld_tbp_kind / g_ld_tbp.n only with mode > 0), so
++ * rebuild it from the slots' entries (ld_tbp_kind_of's rule on the texcache fields) and forget the recent-eviction ring
++ * (evictions while off were not recorded; its periodic recreate count is kept). */
++static void ld_ab_tbp_recount(void)
++{
++    const u32 n = g.n_textures < MAX_TEXTURES ? g.n_textures : MAX_TEXTURES;
++    for (u32 i = 0; i < n; i++) {
++        const texcache_t* e = &g.textures[i];
++        g_ld_tbp_kind[i] = (u8)(rsx_lpb_is_block(e->location, e->format, e->width, e->height, e->dimension, e->cubemap) ? RSX_TBP_BLK : RSX_TBP_GEN);
++    }
++    rsx_tbp_recount(&g_ld_tbp, g_ld_tbp_kind, g_ld_tbp_kind, n);
++    const unsigned long long rc = g_ld_tbp_recent.recreate;
++    memset(&g_ld_tbp_recent, 0, sizeof g_ld_tbp_recent);
++    g_ld_tbp_recent.recreate = rc;
++}
++static void ld_ab_apply(int row, int from, int to)
++{
++    const unsigned a = rsx_ab_plan(row, from, to);
++    if (a & RSX_AB_ACT_TBP_INVAL) memset(g_ld_tbp_view, 0, sizeof g_ld_tbp_view);
++    if (a & RSX_AB_ACT_TBP_RECOUNT) ld_ab_tbp_recount();
++    if (a & RSX_AB_ACT_PKM_INVAL) g_ld_pkm.valid = 0;
++    if (a & RSX_AB_ACT_PKM_ENABLE) rsx_dispatch_pkm_enable(&g.rsx);
++    if (a & RSX_AB_ACT_PKM_DISABLE) rsx_dispatch_pkm_disable();
++    if (a & RSX_AB_ACT_CD_INVAL) { ld_cd_invalidate(&g_ld_cd); g_ld_cd_pcb.valid = 0; ld_cbr_invalidate(&g_ld_cbr); }
++    if (a & RSX_AB_ACT_CD_DIRTY) rsx_dsp_const_dirty_all(&g.rsx);
++    if (a & RSX_AB_ACT_SET_MODE) {
++        switch (row) {
++        case RSX_AB_ROW_TEX_CLEAN: g_ld_tc_on = to; break;
++        case RSX_AB_ROW_TBP:       g_ld_tbp_mode = to; break;
++        case RSX_AB_ROW_PKM:       g_ld_pkm.mode = to; break;
++        case RSX_AB_ROW_CD:        __atomic_store_n(&g_ld_cd_mode, to, __ATOMIC_RELAXED); break;
++        default:                   g_ld_ab_noop = to; break;
++        }
++    }
++}
++/* Cumulative unit counters (the periodic prints zero theirs; g_ld_ab_cum keeps what they zeroed). ms from the RSX_PERF
++ * walker timers: 0 unless RSX_PERF=1 and inside the RSX_PERF_PROF window. */
++static void ld_ab_units(double u[RSX_AB_U_N])
++{
++    const double tk = 1000.0 / (double)g_ld_ab.freq;
++    unsigned long long calls = 0;
++    for (int k = 0; k < RSX_PKM_MISS_N; k++) calls += g_ld_pkm.n[k];
++    u[RSX_AB_U_TC_SKIP]     = (double)(g_ld_ab_cum.tc_skip + g_ld_tc.skipped);
++    u[RSX_AB_U_TC_SKIP0]    = (double)(g_ld_ab_cum.tc_skip0 + g_ld_tc.skipped0);
++    u[RSX_AB_U_TC_NET]      = (double)(g_ld_ab_cum.tc_net + g_ld_tc.net);
++    u[RSX_AB_U_TEX_HASHES]  = (double)(g_ld_ab_cum.th_hashes + g_ld_th.hashes);
++    u[RSX_AB_U_TEX_HASH_MS] = (double)rsx_perf_get(RSX_PERF_W_TEX_HASH_T) * tk;
++    u[RSX_AB_U_TBP_SKIP]    = (double)(g_ld_ab_cum.tbp_skip + g_ld_tbp_srv_skip);
++    u[RSX_AB_U_SRVTBL_MS]   = (double)rsx_perf_get(RSX_PERF_W_D_SRVTBL_T) * tk;
++    u[RSX_AB_U_SRVTBL_HITS] = (double)rsx_perf_get(RSX_PERF_W_D_SRVTBL_HIT_N);
++    u[RSX_AB_U_TEX_MS]      = (double)rsx_perf_get(RSX_PERF_W_TEX_T) * tk;
++    u[RSX_AB_U_PKM_CALLS]   = (double)calls;
++    u[RSX_AB_U_PKM_HIT]     = (double)g_ld_pkm.n[RSX_PKM_HIT];
++    u[RSX_AB_U_PSO_MS]      = (double)rsx_perf_get(RSX_PERF_W_PSO_T) * tk;
++    u[RSX_AB_U_PSO_KEY_MS]  = (double)rsx_perf_get(RSX_PERF_W_PSO_KEY_T) * tk;
++    u[RSX_AB_U_PSO_FIND_MS] = (double)rsx_perf_get(RSX_PERF_W_PSO_FIND_T) * tk;
++    u[RSX_AB_U_CD_DRAWS]    = (double)(g_ld_ab_cum.cd_draws + g_ld_cd_n.draws);
++    u[RSX_AB_U_CD_VREUSE]   = (double)(g_ld_ab_cum.cd_vreuse + g_ld_cd_n.vreuse);
++    u[RSX_AB_U_CD_VPART]    = (double)(g_ld_ab_cum.cd_vpart + g_ld_cd_n.vpart);
++    u[RSX_AB_U_CD_VB]       = (double)(g_ld_ab_cum.cd_vB + g_ld_cd_n.vB);
++    u[RSX_AB_U_CONST_MS]    = (double)rsx_perf_get(RSX_PERF_W_CONST_T) * tk;
++    u[RSX_AB_U_CB_COPY]     = (double)rsx_perf_get(RSX_PERF_W_CB_COPY_N);
++    u[RSX_AB_U_CB_REUSE]    = (double)rsx_perf_get(RSX_PERF_W_CB_REUSE_N);
++    u[RSX_AB_U_NOOP_ON]     = (double)g_ld_ab_noop_n;
++}
++/* rsx_live_draw_init, once, after every mode the registry can switch was read: arm A = the run's own values. */
++static void ld_ab_init(void)
++{
++    if (g_ld_ab.inited) return;
++    g_ld_ab.inited = 1;
++    const char* e = getenv("KZ3_AB_TOGGLE");
++    if (!e || !*e) return;
++    rsx_ab_env env;
++    memset(&env, 0, sizeof env);
++    env.own[RSX_AB_ROW_TEX_CLEAN] = ld_tex_clean_on();   /* forces the lazy reads */
++    env.own[RSX_AB_ROW_TBP] = ld_tbp_mode();
++    env.own[RSX_AB_ROW_PKM] = ld_pkm_mode();
++    env.own[RSX_AB_ROW_CD] = g_ld_cd_mode;
++    env.own[RSX_AB_ROW_NOOP] = g_ld_ab_noop;
++    env.tgs = g_ld_tgs_mode;
++    env.hash_check = ld_tex_hash_check();
++    env.hash_big = ld_tex_hash_big();
++#if defined(YZ_PERF_PROFILE)
++    env.perf_profile = 1;
++#endif
++    char why[256];
++    if (!rsx_ab_parse(e, &env, &g_ld_ab.cfg, why, sizeof why)) {
++        fprintf(stderr, "[ab-toggle] refused: KZ3_AB_TOGGLE=%s: %s; the toggle stays off (patch 2238)\n", e, why);
++        return;
++    }
++    LARGE_INTEGER f;
++    QueryPerformanceFrequency(&f);
++    g_ld_ab.freq = f.QuadPart ? f.QuadPart : 1;
++    rsx_ab_sched_init(&g_ld_ab.s, g_ld_ab.freq, g_ld_ab.cfg.period_s, g_ld_ab.cfg.start_b);
++    g_ld_ab.on = 1;
++    fprintf(stderr, "[ab-toggle] on: var=%s A=%d B=%d period=%.1fs settle=%.1fs start=%c (patch 2238; diagnostic; unit timers"
++                    " need RSX_PERF=1 RSX_PERF_PROF=0,100000)\n", rsx_ab_rows[g_ld_ab.cfg.row].name, g_ld_ab.cfg.own,
++            g_ld_ab.cfg.val, g_ld_ab.cfg.period_s, RSX_AB_SETTLE_S, g_ld_ab.cfg.start_b ? 'B' : 'A');
++}
++/* The end line of a phase: its settled part only. */
++static void ld_ab_end(long long now, u32 phase, int arm, int late, long long over_t)
++{
++    const double over_ms = (double)over_t * 1000.0 / (double)g_ld_ab.freq;
++    const double t = (double)(now - g_ld_ab.s.t0) / (double)g_ld_ab.freq;
++    const int row = g_ld_ab.cfg.row, mode = arm ? g_ld_ab.cfg.val : g_ld_ab.cfg.own;
++    if (!g_ld_ab.have0) {
++        fprintf(stderr, "[ab-toggle] t=%.1fs phase=%u end arm=%c late=%d over_ms=%.1f settled=0 offthread=%llu (ended inside its settle part)\n",
++                t, phase, arm ? 'B' : 'A', late, over_ms, g_ld_ab.offthread);
++        return;
++    }
++    long long p1[RSX_PERF_COUNT], sp1;
++    double u1[RSX_AB_U_N], du[RSX_AB_U_N];
++    rsx_perf_snap(p1, &sp1);
++    ld_ab_units(u1);
++    for (int i = 0; i < RSX_AB_U_N; i++) du[i] = u1[i] - g_ld_ab.u0[i];
++    const double tk = 1000.0 / (double)g_ld_ab.freq;
++    const long long* p0 = g_ld_ab.perf0;
++    char* L = g_ld_ab_line;
++    const size_t cap = sizeof g_ld_ab_line;
++    size_t n = (size_t)snprintf(L, cap,
++        "[ab-toggle] t=%.1fs phase=%u end arm=%c late=%d over_ms=%.1f settled=1 offthread=%llu var=%s mode=%d armok=%d presents=%lld"
++        " flips=%lld wall_ms=%.1f walk_ms=%.1f draws=%lld gpuwait_ms=%.1f wait_other_ms=%.1f split_tot_ms=%.1f | unit",
++        t, phase, arm ? 'B' : 'A', late, over_ms, g_ld_ab.offthread, rsx_ab_rows[row].name, mode,
++        rsx_ab_arm_ok(row, mode, du, g_ld_ab.draws), g_ld_ab.presents, p1[RSX_PERF_FLIPS] - p0[RSX_PERF_FLIPS],
++        (double)(now - g_ld_ab.settle_qpc) * tk, (double)(p1[RSX_PERF_WALK_T] - p0[RSX_PERF_WALK_T]) * tk, g_ld_ab.draws,
++        (double)(p1[RSX_PERF_GPUWAIT_T] - p0[RSX_PERF_GPUWAIT_T]) * tk,
++        (double)(p1[RSX_PERF_W_WAIT_OTHER_T] - p0[RSX_PERF_W_WAIT_OTHER_T]) * tk, (double)(sp1 - g_ld_ab.split0) * tk);
++    for (int i = 0; i < RSX_AB_U_N && n < cap; i++) {
++        const char* nm = rsx_ab_unit_names[i];
++        const size_t ln = strlen(nm);
++        const int is_ms = ln > 3 && !strcmp(nm + ln - 3, "_ms");
++        n += (size_t)snprintf(L + n, cap - n, is_ms ? " %s=%.3f" : " %s=%.0f", nm, du[i]);
++    }
++    if (n < cap) n += (size_t)snprintf(L + n, cap - n, " | ft_dropped=%u ft=", g_ld_ab.ft.dropped);
++    if (n < cap) rsx_ab_ft_fmt(&g_ld_ab.ft, L + n, cap - n);
++    fprintf(stderr, "%s\n", L);
++}
++/* ld_present_body, right after g_ld_frames++ (the frame thread, which also runs the walk). */
++static void ld_ab_frame(u32 frame_draws)
++{
++    if (!g_ld_ab.on) return;
++    LARGE_INTEGER q;
++    QueryPerformanceCounter(&q);
++    const long long now = q.QuadPart;
++    const DWORD tid = GetCurrentThreadId();
++    if (!g_ld_ab.tid) g_ld_ab.tid = tid;
++    else if (tid != g_ld_ab.tid) g_ld_ab.offthread++;
++    rsx_ab_sched* s = &g_ld_ab.s;
++    if (s->started) {   /* the frame that ends at this present belongs to the current phase */
++        const double ms = (double)(now - g_ld_ab.last_qpc) * 1000.0 / (double)g_ld_ab.freq;
++        if (g_ld_ab.have0) { rsx_ab_ft_add(&g_ld_ab.ft, ms, 1); g_ld_ab.presents++; g_ld_ab.draws += frame_draws; }
++        else {
++            rsx_ab_ft_add(&g_ld_ab.ft, ms, 0);
++            if (rsx_ab_settled(s, now)) {
++                g_ld_ab.have0 = 1; g_ld_ab.settle_qpc = now;
++                rsx_perf_snap(g_ld_ab.perf0, &g_ld_ab.split0);
++                ld_ab_units(g_ld_ab.u0);
++            }
++        }
++    }
++    g_ld_ab.last_qpc = now;
++    rsx_ab_step_out o;
++    if (rsx_ab_step(s, now, &o)) {
++        if (!o.first) ld_ab_end(now, o.old_phase, o.old_arm, o.late, o.over_t);
++        const int row = g_ld_ab.cfg.row;
++        const int from = ld_ab_mode(row), to = o.new_arm ? g_ld_ab.cfg.val : g_ld_ab.cfg.own;
++        ld_ab_apply(row, from, to);
++        fprintf(stderr, "[ab-toggle] t=%.1fs phase=%u switch arm=%c var=%s mode=%d->%d%s\n",
++                (double)(now - s->t0) / (double)g_ld_ab.freq, o.new_phase, o.new_arm ? 'B' : 'A', rsx_ab_rows[row].name,
++                from, to, o.first ? " start" : o.late ? " late" : "");
++        g_ld_ab.have0 = 0; g_ld_ab.presents = g_ld_ab.draws = 0; g_ld_ab.offthread = 0;
++        rsx_ab_ft_reset(&g_ld_ab.ft);
++    }
++    __atomic_store_n(&g_ld_ab_word, rsx_ab_word(s->phase, g_ld_ab.have0, s->arm), __ATOMIC_RELAXED);
++}
++/* The [perf] reporter, once per second: the tag for this second's [perf] and [perf-split] lines ("" when off). cellGcmSys.c
++ * declares it weak (host tests link that file without this one). */
++const char* rsx_ab_tag_next(void);
++const char* rsx_ab_tag_next(void)
++{
++    static char buf[48];
++    static unsigned long long prev;
++    const unsigned long long cur = __atomic_load_n(&g_ld_ab_word, __ATOMIC_RELAXED);
++    rsx_ab_tag_fmt(prev, cur, buf, sizeof buf);
++    prev = cur;
++    return buf;
++}
++
+ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+                        rsx_live_guest_ptr_fn guest_fn, void* guest_user)
+ {
+@@ -20328,6 +20552,7 @@
+                     r && *r && atoi(r) ? "; LD_CB_REUSE ignored (KZ3_CONST_DELTA wins)" : "",
+                     pmn && *pmn && atoi(pmn) <= 0 ? "; LD_PSO_MEMO_N=0: no used sets, every vertex slot is a full copy" : "");
+         }
++        ld_ab_init();   /* patch 2238: KZ3_AB_TOGGLE, after every mode it can switch was read */
+     }
+ 
+     g.ready = 1;
+@@ -22654,7 +22879,8 @@
+     ld_vn_flip();   /* patch 2231 */
+     ld_vg_frame();  /* patch 2076 */
+     ld_e31_flip();  /* patch 2237 */
+     g_ld_frames++;
++    ld_ab_frame(g_ld_last_frame_draws);   /* patch 2238: KZ3_AB_TOGGLE switches here, between two walker passes */
+ #if defined(YZ_PERF_PROFILE)
+     ld_profile_present(g_ld_frames);
+ #endif
+diff --git a/libs/video/rsx_live_draw.h b/libs/video/rsx_live_draw.h
+--- a/libs/video/rsx_live_draw.h
++++ b/libs/video/rsx_live_draw.h
+@@ -341,6 +341,7 @@
+ void      rsx_fcap_flip(u32 buffer, u32 src);
+ void      rsx_fcap_spu_note(u32 location, u32 offset, u32 size, int async);
+ void      rsx_fcap_drain(u32 tail, u32 head, u32 overflow);
++void      rsx_perf_snap(long long* out, long long* split_tot);   /* patch 2238: every counter + the [perf-split] total */
+ long long rsx_perf_get(int idx);               /* patch 2135: current value of a counter (0 unless RSX_PERF=1) */
+ int       rsx_perf_draw_on(void);              /* patch 2135: RSX_PERF_DRAW=1 and inside the window */
+ int       rsx_perf_x_on(void);                 /* patch 2125: RSX_PERF_X=1 and inside the window */
+diff --git a/libs/video/rsx_tex_block.h b/libs/video/rsx_tex_block.h
+--- a/libs/video/rsx_tex_block.h
++++ b/libs/video/rsx_tex_block.h
+@@ -51,6 +51,17 @@
+ #endif
+            v->cubemap == cubemap && v->dimension == dimension && v->raw_argb == raw_argb;
+ }
++/* Patch 2238: write_texture_srv's decision (moved, so the KZ3_AB_TOGGLE host test runs it). 1 = skip: the slot already holds
++ * the descriptor these inputs produce; 0 = write it, and with mode > 0 the record now names these inputs. With mode 0 nothing
++ * is recorded, so a switch to mode > 0 must first forget every record (rsx_ab_plan RSX_AB_ACT_TBP_INVAL). */
++static inline int rsx_tbp_write_skip(int mode, rsx_tbp_view* v, const void* tex, uint32_t format, uint32_t remap,
++                                     uint32_t cubemap, uint32_t dimension, uint32_t raw_argb)
++{
++    if (mode <= 0) return 0;
++    if (rsx_tbp_view_same(v, tex, format, remap, cubemap, dimension, raw_argb)) return 1;
++    rsx_tbp_view_set(v, tex, format, remap, cubemap, dimension, raw_argb);
++    return 0;
++}
+ 
+ /* ---- 2. block partition ---- */
+ enum { RSX_TBP_GEN = 0, RSX_TBP_BLK = 1 };
+@@ -61,6 +72,18 @@
+     unsigned long long steal;            /* block misses that took a general entry while the block list was below its quota */
+     unsigned long long gen_by_block;     /* block misses that took a general entry with the block list at its quota (mode 1: all of them) */
+ } rsx_tbp;
++/* Patch 2238 (KZ3_AB_TOGGLE TBP 0->1): mode 0 keeps no kind bookkeeping, so on the switch to mode 1 every slot's kind and
++ * the per-kind counts are rebuilt from what the slots hold now (now_kind[i], RSX_TBP_GEN or RSX_TBP_BLK); otherwise the first
++ * recycle of a slot filled under mode 0 decrements n[] of a kind it was never counted in. */
++static inline void rsx_tbp_recount(rsx_tbp* p, uint8_t* kind, const uint8_t* now_kind, uint32_t n_slots)
++{
++    p->n[RSX_TBP_GEN] = p->n[RSX_TBP_BLK] = 0;
++    for (uint32_t i = 0; i < n_slots; i++) {
++        const uint8_t k = now_kind[i] == RSX_TBP_BLK ? (uint8_t)RSX_TBP_BLK : (uint8_t)RSX_TBP_GEN;
++        kind[i] = k;
++        p->n[k]++;
++    }
++}
+ 
+ static inline void rsx_tbp_init(rsx_tbp* p, uint32_t quota)
+ {
+diff --git a/libs/video/rsx_tex_clean.h b/libs/video/rsx_tex_clean.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_tex_clean.h
+@@ -0,0 +1,82 @@
++/* KZ3 patch 2238: the texture hash decision of ld_tex_hash_due_body (patches 2033/2046/2079/2081/2083) as a pure function,
++ * so the KZ3_AB_TOGGLE host test runs the shipped rule while LD_TEX_CLEAN changes inside a run. rsx_live_draw.c keeps the
++ * counters, the patch-2219 path (decided before this) and the location > 1 / empty-span early return. Moved, not changed. */
++#ifndef RSX_TEX_CLEAN_H
++#define RSX_TEX_CLEAN_H
++#include <stdint.h>
++#include <stdlib.h>
++
++/* LD_TEX_CLEAN: 0 = the 2046 rule only, 1 = the clean rule at location 1, 2 (default) = at both locations. Default 2 (unset = 2;
++ * =1 / =0 still select the older modes): default-on per the A/B ( +1.97 fps window, 3/3 pairs; 1124k same-run
++ * toggle for LD_TEX_CLEAN=2). */
++static inline int rsx_tc_parse(const char* e) { return (e && e[0] == '0') ? 0 : (e && e[0] == '1') ? 1 : 2; }
++/* ld_tex_clean_on's body: the mode lives in the caller's cell (rsx_live_draw.c g_ld_tc_on, file scope), read from the
++ * environment once and written by KZ3_AB_TOGGLE afterwards; a function static here would ignore the toggle. */
++static inline int rsx_tc_mode(int* cell)
++{
++    if (*cell < 0) *cell = rsx_tc_parse(getenv("LD_TEX_CLEAN"));   /*TC_CELL*/
++    return *cell;
++}
++static inline int rsx_tc_loc(int on, uint32_t location) { return on == 2 ? location < 2u : on == 1 ? location == 1u : 0; }
++/* Frames a clean entry may go unhashed: P/2+1..P by offset (2079). */
++static inline uint32_t rsx_tc_limit(uint32_t offset, uint32_t per)
++{
++    const uint32_t half = (per + 1u) / 2u;
++    return per - (((offset >> 6) * 2654435761u) >> 16) % half;
++}
++
++enum {
++    RSX_TC_D_WRITTEN,      /* the flip-carried written flag: hash */
++    RSX_TC_D_TD,           /* the live bitmap shows a write: hash, written set */
++    RSX_TC_D_PINNED,       /* clean rule: an unseen writer, not quiet for P hashes yet */
++    RSX_TC_D_CHECK,        /* clean rule: LD_TEX_HASH_CHECK hashes anyway */
++    RSX_TC_D_NET,          /* clean rule: the periodic net */
++    RSX_TC_D_IOFRESH,      /* clean rule at location 1: a page noted just now (2083) */
++    RSX_TC_D_SKIP_CLEAN,   /* clean rule: keep the decode */
++    RSX_TC_D_HASH_2046,    /* the 2046 rule: hash */
++    RSX_TC_D_SKIP_2046,    /* the 2046 rule: keep the decode */
++};
++static inline int rsx_tc_due(int d) { return d != RSX_TC_D_SKIP_CLEAN && d != RSX_TC_D_SKIP_2046; }
++
++typedef int (*rsx_tc_td_fn)(const uint32_t* td, uint32_t offset, uint32_t span);
++typedef int (*rsx_tc_io_fn)(uint32_t io, uint32_t size);
++/* The fast paths, which need no mode: RSX_TC_D_WRITTEN / RSX_TC_D_TD, or -1 = the rule decides (rsx_tc_rule). The caller
++ * reads the mode getters only after this, so the common path costs what it cost before patch 2238. */
++static inline int rsx_tc_fast(rsx_tc_td_fn td_test, const uint32_t* td, uint32_t offset, uint32_t span, uint32_t* written)
++{
++    if (*written) return RSX_TC_D_WRITTEN;
++    if (td_test(td, offset, span)) { *written = 1; return RSX_TC_D_TD; }
++    return -1;
++}
++/* on = LD_TEX_CLEAN mode, check = LD_TEX_HASH_CHECK, per = LD_TEX_CLEAN_PERIOD, n = LD_TEX_HASH_SPAN, big = LD_TEX_HASH_BIG,
++ * frames = g_ld_frames, io_note = cellGcm_ppu_note_io_span (NULL when absent: 0 = the span's pages already carry the NOTE
++ * bit). location < 2 and span > 0 (the caller returned 1 otherwise); rsx_tc_fast returned -1. */
++static inline int rsx_tc_rule(int on, int check, uint32_t per, uint32_t n, uint32_t big, uint32_t location, uint32_t offset,
++                              uint32_t span, uint32_t last_hash_frame, uint32_t quiet, uint32_t frames, rsx_tc_io_fn io_note,
++                              uint32_t* dyn)
++{
++    if (rsx_tc_loc(on, location) || (location == 0u && on && check)) {   /* 2079/2081 */
++        if (*dyn & 2u) {
++            if (quiet < (per ? per : 1u)) return RSX_TC_D_PINNED;
++            *dyn &= ~2u;   /* the unseen writer went quiet */
++        }
++        if (check) return RSX_TC_D_CHECK;
++        if (per && frames - last_hash_frame >= rsx_tc_limit(offset, per)) return RSX_TC_D_NET;
++        /* Patch 2083: location 1 is IO-mapped main memory, where recompiled PPU stores land too; a page noted just now
++         * may have had an unseen store since the last hash. */
++        if (location == 1u && io_note && !io_note(offset, span)) return RSX_TC_D_IOFRESH;
++        return RSX_TC_D_SKIP_CLEAN;
++    }
++    const int due = !n || (big && (span < big || *dyn)) || quiet < n || frames - last_hash_frame >= n;
++    return due ? RSX_TC_D_HASH_2046 : RSX_TC_D_SKIP_2046;
++}
++/* The whole decision (the host test's entry point): rsx_tc_fast, then rsx_tc_rule, as ld_tex_hash_due_body calls them. */
++static inline int rsx_tc_decide(int on, int check, uint32_t per, uint32_t n, uint32_t big, uint32_t location, uint32_t offset,
++                                uint32_t span, uint32_t last_hash_frame, uint32_t quiet, uint32_t frames, rsx_tc_td_fn td_test,
++                                const uint32_t* td, rsx_tc_io_fn io_note, uint32_t* written, uint32_t* dyn)
++{
++    const int f = rsx_tc_fast(td_test, td, offset, span, written);
++    if (f >= 0) return f;
++    return rsx_tc_rule(on, check, per, n, big, location, offset, span, last_hash_frame, quiet, frames, io_note, dyn);
++}
++#endif

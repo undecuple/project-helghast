@@ -11,6 +11,10 @@ import types
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import firstrun as fr  # noqa: E402
+
+# These fixtures exercise Windows release paths; native Linux is covered by test_state_root.py.
+from unittest.mock import patch as _platform_patch
+_platform_patch("launch.on_linux", return_value=False).start()
 import launch as la  # noqa: E402
 
 ISS = os.path.join(os.path.dirname(os.path.dirname(HERE)), "installer", "kz3.iss")
@@ -66,7 +70,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # firstrun write
     root2, p2 = mkroot(tmp, "b")
     open(p2, "w", encoding="utf-8").write(HAND)
-    c = types.SimpleNamespace(root=root2, build=os.path.join(root2, "build"), dump=paths["dump"], update=paths["update"],
+    c = types.SimpleNamespace(portable=None, root=root2, build=os.path.join(root2, "build"), dump=paths["dump"], update=paths["update"],
                               eboot=paths["eboot"], b=lambda *a: os.path.join(root2, "build", *a))
     os.makedirs(os.path.join(root2, ".git"))
     fr.write_game_ini(c)

@@ -1,0 +1,335 @@
+KZ3 patch 2239 (walker plan, SPU accounting fix and measurement switches, action 0): exact run-level totals in the [wacct] thread lines (jobs= pmpre= pm= other= dropped= dropjob=) and KZ3_PM_EMPTY_STATS=1 (default off; needs KZ3_WAIT_ACCT), a [pm-empty] line per thread and window. Logging only: nothing in the game's behaviour changes, on or off.
+
+Cause (read from the code, NOT run in the game): the per-thread [wacct] lines list only each thread's 12 largest sites, so the SPU job time they show is truncated and the HiPrio job share could not be told apart from a listing artefact. KZ3_SPU_JOBPROF (patch 1156) already sums every thread untruncated, but HiPrio and LoPrio together, and "job" there means "module resident": kz3_wacct_job opens a span when an overlay DMA or a signature match announces a module and closes it at the next module or at the kz3_wacct_job(0) every PM site calls before its end, so a job's span includes the policy-module code that runs after the job returns. Nothing gave the time per run outside any module (pmpre), the module time of a thread outside any run (raw SPU threads), what the 12-entry list drops, or how many runs announce no module at all (walker plan item 5: wid0's runs, about 5.3 SPU-ms/flip at K4 in the baseline run).
+
+Change: runtime/diag/kz3_wait_acct.{h,c}: kz3_wacct_pm_begin() (one branch when off, as kz3_wacct_begin) opens the PMRUN bracket and starts a run. Module spans that close inside it add to the run's job time; spans that close outside any run add to other=. kz3_wacct_end(KZ3_WA_PMRUN) adds the run to pm=, its job time to jobs= and the rest to pmpre= (jobs + pmpre = pm exactly). A run whose job time exceeds its length is not clamped: it is counted in acct_inv= and the sum then misses. All of this is written under a per-thread sequence counter, so the printer reads a consistent set. print_window also sums every entry it ranks (kgap/kskip excluded, as before) and prints dropped= / dropjob= = all minus the listed ones, from the same pass. Every new field carries a decimal point, so wacct_summary.py's KIND regex (=(\d+)/(\d+)) and r110_pairsum's pmrun=(\d+)/ do not match them ("pm=", not "pmrun="). With KZ3_PM_EMPTY_STATS=1 every run end also counts, per wid (< 32; larger wids in oor=): runs, runs that announced no module (empty), their time, empty runs whose selectWorkload poll count was 0 (p0), and empty runs where the job number at LS 0x12E2 moved (jn: a hint that a module still in local store ran without a new announcement). libs/spurs/cellSpurs.c: the four PM-run brackets (pm-worker, lane worker, kz3_spu_loop, the old kernel) use kz3_wacct_pm_begin(). In kz3_spu_loop, with the switch on, the loop sets the thread-local g_spurs_pm_jn0 = -2 before the run; runtime/spu/spurs_policy.c's spu_run_policy_module then stores the job number at LS 0x12E2 AFTER its context setup (a new context, or a reset when the workload's data changes or under SPURS_PM_FRESH, reloads the PM image, so a read before the setup would count the reset as a moved job number). After the run the context is peeked (read-only host read on the same thread, no guest write) and kz3_wacct_pm_note(polls, jn moved) is called before kz3_wacct_job(0). The per-run pm-worker threads of the old kernel are named pm-worker:k<kernel>/wid<w>/spu<n>:<prefix> (was pm-worker:wid<w>/spu<n>): kz3_wacct_name binds a thread to an existing record of the same name, and the per-thread sequence counter assumes one writer per record, which two old-kernel threads running the same wid at once would break. Lane-worker and old-kernel runs get E/R/ms but p0=jn=0 (no note there). The SPU hot path (spu_channels.c's two gated kz3_wacct_job calls) is unchanged. Under KZ3_WACCT_TEST_CLOCK (host tests only) the non-Windows kz3_wacct_now returns kz3_test_clock_ns.
+
+Exactness: the run-level totals are exact per window; listed + dropped = all is exact per window (same pass); the job slot sum equals jobs + other only cumulatively, because a module span is added to its slot when the module changes, which can be up to one run ahead of the run total at a window boundary (host test T4).
+
+Expected effect: 0 ms, 0 fps (diagnostic). It gates walker plan item 5 (bounded by E x 5.3 SPU-ms/flip, E = the empty share it measures) and item 1's module ranking. Measurement env line (start from the baseline run's run.json config.env: 200 s, xvfb, same pad script and save; read the in-level window 130-170 s): KZ3_WAIT_ACCT=1000 KZ3_PM_EMPTY_STATS=1 KZ3_SPU_JOBPROF=24 KZ3_CPU_PROBE=1 KZ3_LL_STATS=1 KZ3_HOP_STATS=1 KZ3_FRAME_TRACE= KZ3_PROF=175,185 KZ3_PROF_FILTER=spurs-kern. The 175-185 s [prof] window is the cached-module cross-check: job=0 samples that prof_resolve.py maps to a lifted job-module function are job time counted as pmpre (ASSUMPTION: prof_resolve names identify the module); drop KZ3_PROF* for a clean ranking run. HOP_STATS, LL_STATS and CPU_PROBE perturb timing: if pmrun per flip rises more than 5 % or flips leave the baseline's spread, take the module ranking from a second run without HOP_STATS/LL_STATS.
+
+NOT verified: that runJobNum at LS 0x12E2 (patch 1085's site encoding) moves once per job (ASSUMPTION; jn is a hint, not proof); whether KZ3's job manager runs a module still in local store without a new DMA (ASSUMPTION: such a job lands in pmpre and its run counts as empty); that the switch combination above works under Proton; any number from the game. No .#win build of this patch was made (cellSpurs.c not compiled for Windows; kz3_wait_acct.c builds with gcc on Linux). Host test: tools/smoke/test_wacct_totals.sh (T1-T6, a source check of the four sites, a source check of the jn read order and the pm-worker names, nine negative controls; spurs_policy.c and cellSpurs.c are checked by source only, not compiled by the test); tools/spu/test_r156_jobprof.sh still passes.
+
+diff --git a/runtime/diag/kz3_wait_acct.h b/runtime/diag/kz3_wait_acct.h
+--- a/runtime/diag/kz3_wait_acct.h
++++ b/runtime/diag/kz3_wait_acct.h
+@@ -57,6 +57,17 @@
+ /* Returns 0 when off; kz3_wacct_end ignores t0 == 0. */
+ static inline uint64_t kz3_wacct_begin(void) { return kz3_wacct_on() ? kz3_wacct_begin_slow() : 0; }
+ 
++/* KZ3 patch 2239 (diagnostic, logging only): run-level accounting of policy-module runs. kz3_wacct_pm_begin opens a
++ * PMRUN bracket (closed by kz3_wacct_end(KZ3_WA_PMRUN, wid, t0) as before) and also starts the run's job/pre split:
++ * every [wacct] thread line then carries exact window totals jobs= (module-resident time inside runs), pmpre= (the
++ * rest of the run), pm= (= jobs + pmpre), other= (module time outside any run) and dropped= / dropjob= (what the
++ * 12-entry list leaves out). KZ3_PM_EMPTY_STATS=1 (needs KZ3_WAIT_ACCT) adds a [pm-empty] line per thread and window:
++ * per wid, runs that announced no job module. Off: one branch, as kz3_wacct_begin. */
++uint64_t kz3_wacct_pm_begin_slow(void);
++void     kz3_wacct_pm_note(uint32_t polls, int jn_moved);   /* this run: selectWorkload polls, job number moved */
++extern int g_kz3_pmempty;                                   /* KZ3_PM_EMPTY_STATS */
++static inline uint64_t kz3_wacct_pm_begin(void) { return kz3_wacct_on() ? kz3_wacct_pm_begin_slow() : 0; }
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/runtime/diag/kz3_wait_acct.c b/runtime/diag/kz3_wait_acct.c
+--- a/runtime/diag/kz3_wait_acct.c
++++ b/runtime/diag/kz3_wait_acct.c
+@@ -24,7 +24,8 @@
+ #endif
+ void (*g_kz3_wtrace)(const char* thr, int kind, uint32_t site, uint64_t t0, uint64_t t1) = 0;   /* patch 1085 */
+ 
+-enum { WA_SLOTS = 1024, WA_THREADS = 96 };
++enum { WA_SLOTS = 1024, WA_THREADS = 96, WA_PME = 32 /* patch 2239: wids counted by [pm-empty] */ };
++int g_kz3_pmempty = 0;   /* patch 2239: KZ3_PM_EMPTY_STATS=1 (needs KZ3_WAIT_ACCT) */
+ typedef struct { volatile uint64_t key; volatile uint64_t ns; volatile uint64_t n; } wa_slot;
+ typedef struct {
+     char name[40];
+@@ -35,6 +36,12 @@
+     unsigned cpu_tick; volatile uint32_t cpu_cnt[64], p_cpu_cnt[64];   /* patch 1135: KZ3_CPU_PROBE */
+     void* hq; uint64_t p_cpu_ns;
+     void* hthr;   /* patch 1033: duplicated thread handle when the profiler samples this thread */
++    /* patch 2239: the open run (owner only) and its exact totals (owner writes under acct_seq, printer reads) */
++    uint64_t pm_t0, run_job_ns; uint32_t run_ann, run_poll0, run_jn; int acct_seen;
++    volatile uint32_t acct_seq;
++    volatile uint64_t acct_pm, acct_jobs, acct_pmpre, acct_other, acct_inv;
++    volatile uint64_t e_run[WA_PME], e_n[WA_PME], e_ns[WA_PME], e_p0[WA_PME], e_jn[WA_PME], e_oor;
++    uint64_t p_acct[5], p_e_run[WA_PME], p_e_n[WA_PME], p_e_ns[WA_PME], p_e_p0[WA_PME], p_e_jn[WA_PME], p_e_oor;
+     wa_slot tab[WA_SLOTS];
+     /* printer-owned snapshot */
+     uint64_t p_ns[WA_SLOTS], p_n[WA_SLOTS], p_top_ns[KZ3_WA_NKIND], p_top_n[KZ3_WA_NKIND];
+@@ -58,11 +65,16 @@
+ static unsigned long os_tid(void) { return (unsigned long)GetCurrentThreadId(); }
+ #else
+ static __thread wa_thr* s_me;
++#ifdef KZ3_WACCT_TEST_CLOCK   /* patch 2239: host tests drive the clock (tools/smoke/test_wacct_totals.c) */
++extern uint64_t kz3_test_clock_ns;
++uint64_t kz3_wacct_now(void) { return kz3_test_clock_ns; }
++#else
+ uint64_t kz3_wacct_now(void)
+ {
+     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+ }
++#endif
+ static wa_thr* tls_get(void) { return s_me; }
+ static void tls_set(wa_thr* t) { s_me = t; }
+ static unsigned long os_tid(void) { return (unsigned long)pthread_self(); }
+@@ -118,6 +130,45 @@
+     if (g_kz3_wtrace) g_kz3_wtrace(t->name, kind, site, t0, t1);   /* patch 1085 */
+     add(t, kind, site, d, 1);
+     if (--t->depth == 0) { t->top_ns[kind] += d; t->top_n[kind]++; }
++    if (kind == KZ3_WA_PMRUN && t->pm_t0) {   /* patch 2239: close the run's job/pre split */
++        const uint64_t j = t->run_job_ns;
++        __atomic_store_n(&t->acct_seq, t->acct_seq + 1, __ATOMIC_RELAXED);   /* odd: printer retries */
++        __atomic_thread_fence(__ATOMIC_RELEASE);
++        t->acct_pm += d;
++        if (j <= d) { t->acct_jobs += j; t->acct_pmpre += d - j; }
++        else t->acct_inv++;   /* not clamped: jobs + pmpre then misses pm, and acct_inv= says why */
++        if (g_kz3_pmempty) {
++            if (site < WA_PME) {
++                t->e_run[site]++;
++                if (!t->run_ann) { t->e_n[site]++; t->e_ns[site] += d; t->e_p0[site] += t->run_poll0; t->e_jn[site] += t->run_jn; }
++            } else t->e_oor++;
++        }
++        __atomic_store_n(&t->acct_seq, t->acct_seq + 1, __ATOMIC_RELEASE);   /* even: consistent */
++        t->pm_t0 = 0;
++    }
++}
++
++/* patch 2239: a PMRUN bracket that also starts the run-level split (see kz3_wait_acct.h) */
++uint64_t kz3_wacct_pm_begin_slow(void)
++{
++    wa_thr* t = me();
++    if (!t) return 0;
++    t->depth++;
++    uint64_t v = kz3_wacct_now();
++    if (!v) v = 1;
++    t->pm_t0 = v;
++    t->run_job_ns = 0; /* pm-run-reset */
++    t->run_ann = 0; t->run_poll0 = 0; t->run_jn = 0; t->acct_seen = 1;
++    if (t->job_img) t->acct_inv++;   /* a module span still open from before the run: every PM site calls job(0) before its end */
++    return v;
++}
++
++void kz3_wacct_pm_note(uint32_t polls, int jn_moved)
++{
++    wa_thr* t = tls_get();   /* never allocates: off or outside a run this is a no-op */
++    if (!t || !t->pm_t0) return;
++    t->run_poll0 = polls == 0;
++    t->run_jn = jn_moved != 0;
+ }
+ 
+ void kz3_wacct_note(int kind, uint32_t site, uint64_t ns)
+@@ -142,9 +193,21 @@
+     if (!kz3_wacct_on()) return;
+     wa_thr* t = me();
+     if (t && g_kz3_wtrace) { const uint64_t n = kz3_wacct_now(); g_kz3_wtrace(t->name, KZ3_WA_JOB, (uint32_t)image, n, n); }   /* 1085 */
++    if (t && image && t->pm_t0) t->run_ann++;   /* patch 2239: this run announced a module (repeats included) */
+     if (!t || t->job_img == image) return;
+     uint64_t now = kz3_wacct_now();
+-    if (t->job_img) add(t, KZ3_WA_JOB, (uint32_t)t->job_img, now - t->job_t0, 0);
++    if (t->job_img) {
++        const uint64_t dj = now - t->job_t0;
++        add(t, KZ3_WA_JOB, (uint32_t)t->job_img, dj, 0);
++        if (t->pm_t0) t->run_job_ns += dj;   /* patch 2239 */
++        else {
++            __atomic_store_n(&t->acct_seq, t->acct_seq + 1, __ATOMIC_RELAXED);
++            __atomic_thread_fence(__ATOMIC_RELEASE);
++            t->acct_other += dj;
++            __atomic_store_n(&t->acct_seq, t->acct_seq + 1, __ATOMIC_RELEASE);
++        }
++    }
++    if (image) t->acct_seen = 1;
+     t->job_img = image; t->job_t0 = now;
+     if (image) add(t, KZ3_WA_JOB, (uint32_t)image, 0, 1);
+ }
+@@ -372,6 +435,7 @@
+         int best[TOPN]; uint64_t bns[TOPN], bn[TOPN]; int nb = 0;
+         uint64_t any = 0, skips = 0;
+         uint32_t gs[6]; uint64_t gns[6], gn[6]; int ng = 0;
++        uint64_t all_ns = 0, all_n = 0, job_ns_all = 0, job_n_all = 0;   /* patch 2239: every listed-kind entry */
+         for (int s = 0; s < WA_SLOTS; s++) {
+             uint64_t key = t->tab[s].key;
+             if (!key) continue;
+@@ -387,6 +451,8 @@
+                        if (dc > gn[lo]) { gs[lo] = (uint32_t)key; gns[lo] = dn; gn[lo] = dc; } }
+                 continue;
+             }
++            all_ns += dn; all_n += dc;   /* patch 2239 */
++            if ((int)(key >> 32) - 1 == KZ3_WA_JOB) { job_ns_all += dn; job_n_all += dc; }
+             /* insertion into the top list by ns (count as tie-break) */
+             int pos = nb;
+             while (pos > 0 && (bns[pos - 1] < dn || (bns[pos - 1] == dn && bn[pos - 1] < dc))) pos--;
+@@ -400,6 +466,26 @@
+             for (int c = 0; c < 64; c++) if (t->cpu_cnt[c] != t->p_cpu_cnt[c]) { any = 1; break; }
+         }
+         if (!any && !tot) continue;
++        /* patch 2239: what the top list leaves out, from the same pass (listed + dropped = all, exact) */
++        uint64_t drop_ns = all_ns, drop_n = all_n, dropj_ns = job_ns_all, dropj_n = job_n_all;
++        for (int b = 0; b < nb; b++) {
++            drop_ns -= bns[b]; drop_n -= bn[b];
++            if ((int)(t->tab[best[b]].key >> 32) - 1 == KZ3_WA_JOB) { dropj_ns -= bns[b]; dropj_n -= bn[b]; }
++        }
++        /* drop-computed */
++        /* patch 2239: seq-consistent snapshot of the run-level totals and the [pm-empty] counters */
++        uint64_t ac[5], er[WA_PME], en[WA_PME], ens[WA_PME], ep0[WA_PME], ejn[WA_PME], eoor;
++        for (;;) {
++            const uint32_t s1 = __atomic_load_n(&t->acct_seq, __ATOMIC_ACQUIRE);
++            if (s1 & 1) continue;
++            ac[0] = t->acct_pm; ac[1] = t->acct_jobs; ac[2] = t->acct_pmpre; ac[3] = t->acct_other; ac[4] = t->acct_inv;
++            for (int w = 0; w < WA_PME; w++) { er[w] = t->e_run[w]; en[w] = t->e_n[w]; ens[w] = t->e_ns[w]; ep0[w] = t->e_p0[w]; ejn[w] = t->e_jn[w]; }
++            eoor = t->e_oor;
++            __atomic_thread_fence(__ATOMIC_ACQUIRE);
++            if (__atomic_load_n(&t->acct_seq, __ATOMIC_RELAXED) == s1) break;
++        }
++        uint64_t dac[5];
++        for (int k = 0; k < 5; k++) { dac[k] = ac[k] - t->p_acct[k]; t->p_acct[k] = ac[k]; }
+         char nm[64], line[2000]; int o = 0;
+         thr_name(t, nm, sizeof nm);
+         o += snprintf(line + o, sizeof line - o, "[wacct] thr=%s wait=%llums", nm, (unsigned long long)(tot / 1000000ull));
+@@ -431,6 +517,12 @@
+                 if (d) o += snprintf(line + o, sizeof line - o, "%d:%u,", c, d);
+             }
+         }
++        if (t->acct_seen || drop_ns || drop_n) {   /* patch 2239: exact window totals (every value has a decimal point) */
++            o += snprintf(line + o, sizeof line - o, " jobs=%.3fms pmpre=%.3fms pm=%.3fms other=%.3fms dropped=%.3fms/%llu dropjob=%.3fms/%llu",
++                          (double)dac[1] / 1e6, (double)dac[2] / 1e6, (double)dac[0] / 1e6, (double)dac[3] / 1e6,
++                          (double)drop_ns / 1e6, (unsigned long long)drop_n, (double)dropj_ns / 1e6, (unsigned long long)dropj_n);
++            if (ac[4]) o += snprintf(line + o, sizeof line - o, " acct_inv=%llu", (unsigned long long)ac[4]);
++        }
+         o += snprintf(line + o, sizeof line - o, " |");
+         for (int b = 0; b < nb && o < (int)sizeof line - 80; b++) {
+             uint64_t key = t->tab[best[b]].key;
+@@ -440,6 +532,21 @@
+                           (double)bns[b] / 1e6, (unsigned long long)bn[b]);
+         }
+         fprintf(stderr, "%s\n", line);
++        if (g_kz3_pmempty) {   /* patch 2239: KZ3_PM_EMPTY_STATS, per wid: empty/all runs/ms in empty runs, p0, jn */
++            int po = snprintf(line, sizeof line, "[pm-empty] thr=%s", nm), runs = 0;
++            for (int w = 0; w < WA_PME; w++) {
++                const uint64_t dr = er[w] - t->p_e_run[w], dn = en[w] - t->p_e_n[w], dns = ens[w] - t->p_e_ns[w];
++                const uint64_t dp0 = ep0[w] - t->p_e_p0[w], djn = ejn[w] - t->p_e_jn[w];
++                t->p_e_run[w] = er[w]; t->p_e_n[w] = en[w]; t->p_e_ns[w] = ens[w]; t->p_e_p0[w] = ep0[w]; t->p_e_jn[w] = ejn[w];
++                if (!dr) continue;
++                runs++;
++                po += snprintf(line + po, sizeof line - po, " wid%d=%llu/%llu/%.3fms,p0=%llu,jn=%llu", w, (unsigned long long)dn,
++                               (unsigned long long)dr, (double)dns / 1e6, (unsigned long long)dp0, (unsigned long long)djn);
++            }
++            const uint64_t doo = eoor - t->p_e_oor; t->p_e_oor = eoor;
++            if (doo) { po += snprintf(line + po, sizeof line - po, " oor=%llu", (unsigned long long)doo); runs++; }
++            if (runs) fprintf(stderr, "%s\n", line);
++        }
+     }
+     jobprof_window();   /* patch 1156 */
+     fflush(stderr);
+@@ -717,6 +824,7 @@
+ #endif
+     s_t0 = kz3_wacct_now();
+     { const char* cp = getenv("KZ3_CPU_PROBE"); g_kz3_cpuprobe = (ms && cp && atoi(cp) > 0) ? 1 : 0; }
++    { const char* pe = getenv("KZ3_PM_EMPTY_STATS"); g_kz3_pmempty = (ms && pe && atoi(pe) > 0) ? 1 : 0; }   /* patch 2239 */
+ #ifdef _WIN32
+     if (g_kz3_cpuprobe) { cpu_topo(); }
+ #endif
+diff --git a/runtime/spu/spurs_policy.c b/runtime/spu/spurs_policy.c
+--- a/runtime/spu/spurs_policy.c
++++ b/runtime/spu/spurs_policy.c
+@@ -45,6 +45,10 @@
+  * clear the other's exit flag. */
+ SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls = 0;   /* selectWorkload calls this run */
+ SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_exited = 0;  /* set when exitToKernel was taken */
++/* KZ3 patch 2239 (KZ3_PM_EMPTY_STATS): the caller sets -2 to ask for the job number at LS 0x12E2 as the run
++ * starts; spu_run_policy_module stores it AFTER the context setup, so a fresh or reset context (new context,
++ * workload data changed, SPURS_PM_FRESH) is not read as a moved job number. -1 = not asked, -2 = asked, no run. */
++SPU_THREAD_LOCAL int g_spurs_pm_jn0 = -1;
+ volatile unsigned g_wws_batch_gets = 0;   /* loadCommands (LS 0xC00) fetch count, spu_dma.h */
+ 
+ /* KZ3 patch 1011: the persistent PM contexts at file scope, so a stuck run can be
+@@ -372,6 +376,8 @@
+ 
+     g_spurs_pm_polls  = 0;
+     g_spurs_pm_exited = 0;
++    if (g_spurs_pm_jn0 == -2)   /* patch 2239: asked (KZ3_PM_EMPTY_STATS); read-only, same thread */
++        g_spurs_pm_jn0 = ((int)ctx->ls[0x12E2] << 8) | ctx->ls[0x12E3];
+ 
+     /* RUN/END tracing: thousands of policy dispatches per second made these
+      * unconditional fprintf+fflush pairs a real fraction of movie playback.
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -2308,6 +2308,7 @@
+     spu_lifted_entry_fn fn; int image_id;
+     const uint8_t* pm; uint32_t pm_size;
+     uint64_t arg; uint32_t wid, ea, spu_num;
++    const char* prefix; int kt;   /* patch 2239: the spawning kernel, for a per-kernel [wacct] record name */
+ };
+ /* KZ3 patch 1032 (KZ3_WAIT_ACCT): wait accounting, runtime/diag/kz3_wait_acct.h */
+ #include "../../runtime/diag/kz3_wait_acct.h"
+@@ -2320,8 +2321,8 @@
+     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
+ #endif
+     struct spurs_pm_worker_arg* a = (struct spurs_pm_worker_arg*)p;
+-    if (kz3_wacct_on()) { char nm[40]; snprintf(nm, sizeof nm, "pm-worker:wid%u/spu%u", (unsigned)a->wid, (unsigned)a->spu_num); kz3_wacct_name(nm); }
+-    const uint64_t wa0 = kz3_wacct_begin();
++    if (kz3_wacct_on()) { char nm[40]; snprintf(nm, sizeof nm, "pm-worker:k%d/wid%u/spu%u:%s", a->kt, (unsigned)a->wid, (unsigned)a->spu_num, a->prefix ? a->prefix : ""); kz3_wacct_name(nm); }   /* patch 2239: kernel in the name: a record has one writer (seqlock) */
++    const uint64_t wa0 = kz3_wacct_pm_begin();   /* patch 2239 */
+     spu_run_policy_module(a->fn, a->image_id, a->pm, a->pm_size,
+                           a->arg, a->wid, a->ea, a->spu_num);
+     kz3_wacct_job(0);
+@@ -2515,7 +2516,7 @@
+     if (kz3_wacct_on()) { char nm[40]; snprintf(nm, sizeof nm, "pm-worker:%s/k%d/spu%u", L->prefix, L->kt, (unsigned)L->a.spu_num); kz3_wacct_name(nm); }
+     for (;;) {
+         WaitForSingleObject(L->go, INFINITE);
+-        const uint64_t wa0 = kz3_wacct_begin();
++        const uint64_t wa0 = kz3_wacct_pm_begin();   /* patch 2239 */
+         spu_run_policy_module(L->a.fn, L->a.image_id, L->a.pm, L->a.pm_size,
+                               L->a.arg, L->a.wid, L->a.ea, L->a.spu_num);
+         kz3_wacct_job(0);
+@@ -2595,9 +2596,13 @@
+             const uint64_t arg = vm_read64(ea + SPURS_WKL_INFO1 + sel * SPURS_WKL_INFO_SZ + 8);
+             if (g_kz3_pm_run_hook) g_kz3_pm_run_hook(ea, sel, 0);   /* KZ3 patch 1057 */
+             s_run_wid[j][kt & 7] = sel; s_run_t0[j][kt & 7] = GetTickCount64();   /* patch 1011/1047 */
+-            const uint64_t wa0 = kz3_wacct_begin();
++            const uint64_t wa0 = kz3_wacct_pm_begin();   /* patch 2239 */
+             if (wa0 && s_wa_wend[sel]) kz3_wacct_note(KZ3_WA_KGAP, sel, wa0 - s_wa_wend[sel]);
+             const uint64_t kt0 = GetTickCount64();
++            /* patch 2239: KZ3_PM_EMPTY_STATS asks spu_run_policy_module for the job number (LS 0x12E2, ASSUMPTION
++             * runJobNum) as the run starts, after its context setup (a reset context is not a moved job number) */
++            extern SPU_THREAD_LOCAL int g_spurs_pm_jn0;
++            if (wa0 && g_kz3_pmempty) g_spurs_pm_jn0 = -2;
+             if (kz3_jd_on()) { extern void* spu_pm_ctx_peek(uint32_t wid, uint32_t spu_num);   /* patch 1076 probe */
+                                t_kz3_kt = kt; t_kz3_pmc = (const spu_context*)spu_pm_ctx_peek(sel, (uint32_t)kt); }
+             spu_run_policy_module(r->fn, r->image_id, pm, s_workloads[sel].sizePm, arg, sel, ea, (uint32_t)kt);
+@@ -2618,6 +2623,15 @@
+                         L ? L[0x1440] : 0, L ? L[0x1441] : 0, L ? L[0x1442] : 0, L ? L[0x1443] : 0,
+                         L ? L[0x1510] : 0, L ? L[0x1511] : 0, L ? L[0x1512] : 0, L ? L[0x1513] : 0, pc ? (unsigned)(pc->pc & SPU_LS_MASK) : 0);
+             }
++            if (wa0 && g_kz3_pmempty) {   /* patch 2239: read-only host reads of this thread's context after its run */
++                extern void* spu_pm_ctx_peek(uint32_t wid, uint32_t spu_num);
++                extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls;
++                const spu_context* pc = (const spu_context*)spu_pm_ctx_peek(sel, (uint32_t)kt);
++                const int jn0 = g_spurs_pm_jn0;   /* -2: the run returned before its setup (no value) */
++                const int jn1 = pc ? (((int)pc->ls[0x12E2] << 8) | pc->ls[0x12E3]) : -1;
++                g_spurs_pm_jn0 = -1;
++                kz3_wacct_pm_note(g_spurs_pm_polls, jn0 >= 0 && jn1 >= 0 && jn1 != jn0);
++            }
+             kz3_wacct_job(0);
+             kz3_wacct_end(KZ3_WA_PMRUN, sel, wa0);
+             if (wa0) s_wa_wend[sel] = kz3_wacct_now();
+@@ -2917,7 +2931,7 @@
+                 s_run_wid[si - s_inst][kt & 7] = wid; s_run_t0[si - s_inst][kt & 7] = GetTickCount64();   /* patch 1011, per thread since 1047 */
+                 /* KZ3 patch 1032: run time per wid, and the gap since this wid's last run ended */
+                 static uint64_t s_wa_wend[CELL_SPURS_MAX_WORKLOAD];
+-                const uint64_t wa0 = kz3_wacct_begin();
++                const uint64_t wa0 = kz3_wacct_pm_begin();   /* patch 2239 */
+                 if (wa0 && s_wa_wend[wid]) kz3_wacct_note(KZ3_WA_KGAP, wid, wa0 - s_wa_wend[wid]);
+                 if (maxcont <= 1) {
+                     spu_run_policy_module(r->fn, r->image_id, pm, sz, arg, wid, ea, 0);
+@@ -2953,7 +2967,7 @@
+                         wa[nth].fn = r->fn; wa[nth].image_id = r->image_id;
+                         wa[nth].pm = pm; wa[nth].pm_size = sz;
+                         wa[nth].arg = arg; wa[nth].wid = wid; wa[nth].ea = ea;
+-                        wa[nth].spu_num = sn;
++                        wa[nth].spu_num = sn; wa[nth].prefix = si->prefix; wa[nth].kt = kt;   /* patch 2239 */
+                         th[nth] = CreateThread(NULL, 1u << 20, spurs_pm_worker, &wa[nth], 0, NULL);
+                     }
+                     if (!lane_pool) spu_run_policy_module(r->fn, r->image_id, pm, sz, arg, wid, ea, 0);

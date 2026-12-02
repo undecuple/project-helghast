@@ -1,0 +1,620 @@
+KZ3 patch 2236 (walker-plan item 5b-5d, the PPU game main thread's own cost): four-lane vmaddfp / vnmsubfp under -mfma (KZ3_PPU_ISA, default OFF), the indirect-call thread-locals folded into one per-thread object (KZ3_PPU_TLS_FOLD, default OFF) with ps3_indirect_call_to's target as an argument, always-inlined guest accessors with cold counted slow paths and an inline reservation-bitmap test for the raw stores (KZ3_PPU_ACC_FAST, default OFF); [ppu-acc]/[ppu-tls] counters that count and print only under KZ3_PPU_COST_LOG=1 (default off).
+
+Switches (each part its own A/B; all off = the code of before this patch, except the call_to argument, below):
+- KZ3_PPU_ISA (port/kz3 CMake option): -mfma on the lifted sources; ppu_vmx.h's four-lane path turns on with __FMA__.
+- KZ3_PPU_TLS_FOLD (port/kz3 CMake option -> compile definition on ppu_loader.cpp): part B. Off: the separate
+  thread-locals g_dispatch_depth / g_vcall_sp / g_vcall_stk / t_ic, each looked up where used, and the drain loop
+  naming g_trampoline_fn each step, as before. The call_to target travels as an argument in both arms (it replaces a
+  thread-local flag pair set and consumed with only diagnostics between; no behaviour change, two lookups fewer per
+  ps3_indirect_call_to only).
+- KZ3_PPU_ACC_FAST (port/kz3 CMake option -> -DKZ3_PPU_ACC_FAST=1 on the lifted sources): part C. The lifter's
+  preamble carries both arms, so one relift serves the A/B; off compiles to the accessors of before the patch (plain
+  static inline, extern spu_coh_is_reserved, direct vm_read* / vm_write* fallbacks, no counters).
+- KZ3_PPU_COST_LOG=1 (runtime, default off): sets ppu_cost_on at the first indirect call and starts the reporter.
+  Every counter (ppu_tramp_ref_slow's and the lifted slow paths') is behind that flag: with it off the hot paths read
+  one write-once int and write nothing shared, so neither arm of KZ3_TRAMP_TEB / KZ3_PPU_ACC_FAST pays for counting.
+  The three [ppu-acc] counters sit on separate 64-byte lines.
+
+Cause (read from the code, the test compiles and the mt-resolve-p1 profile, 29,594 samples over 33 s at 18.9 flips/s, so 1 % ~ 0.53 ms per flip; NOT measured in the game):
+- (A) vmx_vmaddfp + vmx_vnmsubfp 5.3 %, fmaf/fma 1.2 %: the lifted code already has -msse4.1 (runtime PUBLIC) but no -mfma, so each lane is a gather, a software-checked fused multiply-add and a scatter.
+- (B) __emutls_get_address -> _MCF_thread_self -> __MCF_tls_table_get -> do_linear_probe_nonempty 5.9 %: MinGW GCC has only emulated TLS (it rejects -fno-emulated-tls); this is mcfgthread's per-thread table probe, not lock traffic. One indirect call made about 8 lookups (g_active_ctx, g_icall_target and its flag, t_ic, g_dispatch_depth, g_vcall_sp, g_vcall_stk, g_trampoline_fn per drain step); DRAIN_TRAMPOLINE after each of ~240k lifted call sites makes one more (patch 1115's TEB slot removes that one; port/kz3 option KZ3_PPU_TRAMP_TEB builds it in).
+- (C) the inline accessors 6.6 %: GCC did not inline them; kz3.exe holds 50-62 out-of-line copies of each (62 x vm_read32_mm .isra, 57 x vm_raw_st16, 51 x vmx_vmaddfp), one per lifted TU, so most guest loads and stores paid a call. VM_RAW_ST and vm_raw_st16 called the extern spu_coh_is_reserved (0.4 %) for the bit vm_mm_st_ok reads inline.
+
+Change:
+- runtime/ppu/ppu_vmx.h: under __FMA__ && __SSE4_1__ (x86), vmaddfp = _mm_fmadd_ps and vnmsubfp = fmsub then a sign flip (not fnmadd: an exact zero must be -0 as -fmaf(x, z, -y) gives), with pshufb byte swap, the NJ input/result flush and the NaN -> 0x7FC00000 fix done on all four lanes. The scalar path is unchanged and is the reference (bit-identical: tools/smoke/test_ppu_vmx_fma.sh).
+- runtime/ppu/ppu_loader.cpp (KZ3_PPU_TLS_FOLD=1): t_thr (depth, vcall stack and pointer, icall cache) taken once per indirect call and passed to ppu_lookup_icall (PPU_THR_* macros select the storage); ps3_indirect_call / ps3_indirect_call_to both go through ps3_indirect_call_entry(ctx, addr) -> ps3_indirect_call_impl_at(ctx, addr) (no TLS flag; between the old set and consume only diagnostics ran, they still name ctx->ctr); the drain loop takes &g_trampoline_fn once. ps3_ppu_dispatch_depth_slot / ps3_ppu_vcall_sp_slot return the t_thr fields (guest_fiber.c and patch 1116 keep working). Storage stays per thread; caching the address across fn(ctx) is what the existing depth reference already did (a guest fiber stays on its host thread). [ppu-tls] counts patch 1115's ppu_tramp_ref_slow calls and slot fills; [ppu-acc] the lifted code's slow accesses.
+- tools/ppu_lifter.py (HEADER_PREAMBLE; needs a relift; all under #if KZ3_PPU_ACC_FAST): ppu_mm_take, vm_mm_in/ok/st_ok and vm_{read,write}{8,16,32,64}_mm are always_inline; every fallback is a static noinline cold stub (ppu_ld*_slow, ppu_st*_slow, ppu_raw_st_coh) that bumps a relaxed counter (only while ppu_cost_on) and calls the runtime's vm_read* / vm_write* / ppu_st_coh. VM_RAW_ST / vm_raw_st16 test g_spu_coh_bits inline (ppu_raw_reserved; the same bit spu_coh_is_reserved reads, spu_coherency.c:418/548). Watched-path semantics unchanged.
+
+Expected effect (ASSUMPTION, from the profile's per-frame cost carried over to today's 21-23 ms/flip main thread): A -2 to -3 ms/flip (with KZ3_PPU_ISA=ON), B -2 to -2.7 ms/flip with KZ3_PPU_TLS_FOLD=ON plus KZ3_PPU_TRAMP_TEB=ON (the drain/indirect split is unknown: the profile has no stacks), C -1.2 to -1.6 ms/flip with KZ3_PPU_ACC_FAST=ON. Main-thread busy ms, not fps: main waits on the walker (label75) while the walker binds the frame. Measure each part as its own A/B on [wacct] ppu-main busy ms or a resolved profile; nm kz3.exe | grep -c '_mm.*isra' should be 0 after the relift in a KZ3_PPU_ACC_FAST=ON build.
+
+NOT verified: any game run, any .#win build (syntax-checked on the Linux host only), MinGW's software fma/fmaf rounding (the host tests run glibc), the release clang build (likely native TLS, so B helps mainly the GCC dev builds), code growth / instruction-cache effect and compile time of always-inlined accessors at ~670k read32 sites. Existing hole, unchanged: vm_mm_st_ok tests only the first byte's line, so an unaligned store crossing from a free line into a reserved one takes the fast path.
+
+Host tests: tools/smoke/test_ppu_vmx_fma.sh, tools/smoke/test_ppu_icall_to.sh (both TLS_FOLD arms), tools/smoke/test_ppu_acc_fast.sh (both ACC_FAST arms, counters with the log off and on); each with negative controls.
+
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -1613,10 +1613,52 @@ static void pt_record(uint32_t addr) {
+ }
+ static void pt_restore(uint32_t addr) { for (int i=0;i<g_pt_n;i++) if (g_pt_addr[i]==addr) g_pt_live[i]=0; }
+ #endif
++/* ---- KZ3 patch 2236 begin: per-thread dispatch state (tools/smoke/test_ppu_icall_to.sh compiles this block) ---- */
++/* KZ3 patch 2236: the indirect-call path's thread-locals in one object. MinGW GCC has only emulated TLS (it rejects
++ * -fno-emulated-tls): every access to a PPU_THREAD_LOCAL is a call to __emutls_get_address, which walks mcfgthread's
++ * per-thread table (_MCF_thread_self, __MCF_tls_table_get, do_linear_probe_nonempty), and those four were 5.9 % of
++ * the PPU main thread's samples (mt-resolve-p1). One indirect call took about 8 of them (g_active_ctx, the target
++ * flag pair, t_ic, the depth, the vcall stack pointer and stack, g_trampoline_fn per drain step).
++ * KZ3_PPU_TLS_FOLD=1 (compile definition, port/kz3 option of the same name, default OFF): ps3_indirect_call_impl_at
++ * takes &t_thr once and passes it on, and the drain loop takes &g_trampoline_fn once. Without it (default) the four
++ * thread-locals stay separate objects, each looked up where it is used, as before this patch, so the fold is an A/B of
++ * its own. In both arms the target of ps3_indirect_call_to travels as an argument instead of through a thread-local
++ * flag pair (no behaviour change: between the old set and consume only diagnostics ran). Storage is per thread in
++ * both arms: only the number of lookups changes. Taking the address once is as safe as the depth reference the
++ * dispatch already held across fn(ctx): a guest fiber runs on the host thread that created it (guest_fiber.c shares
++ * that thread's register block). */
++struct ppu_icall_slot { uint32_t addr, gen; void (*fn)(ppu_context*); };
++#if defined(KZ3_PPU_TLS_FOLD) && KZ3_PPU_TLS_FOLD
++struct ppu_thr_state {
++    int            dispatch_depth;   /* was g_dispatch_depth (comment below) */
++    int            vcall_sp;         /* was g_vcall_sp */
++    uint32_t       vcall_stk[128];   /* was g_vcall_stk */
++    ppu_icall_slot ic[512];          /* was ppu_lookup_icall's t_ic */
++};
++static PPU_THREAD_LOCAL ppu_thr_state t_thr;
++#define PPU_THR_TAKE()      (&t_thr)
++#define PPU_THR_DEPTH(T)    ((T)->dispatch_depth)
++#define PPU_THR_VSP(T)      ((T)->vcall_sp)
++#define PPU_THR_VSTK(T)     ((T)->vcall_stk)
++#define PPU_THR_IC(T)       ((T)->ic)
++#define PPU_THR_TRAMP_TAKE() (&g_trampoline_fn)   /* one lookup for the whole drain loop */
++#else
++/* default: the separate thread-locals of before patch 2236 (each use is its own lookup) */
++struct ppu_thr_state;
++static PPU_THREAD_LOCAL int            g_dispatch_depth = 0;
++static PPU_THREAD_LOCAL int            g_vcall_sp = 0;
++static PPU_THREAD_LOCAL uint32_t       g_vcall_stk[128];
++static PPU_THREAD_LOCAL ppu_icall_slot t_ic[512];
++#define PPU_THR_TAKE()      ((ppu_thr_state*)0)
++#define PPU_THR_DEPTH(T)    ((void)(T), g_dispatch_depth)
++#define PPU_THR_VSP(T)      ((void)(T), g_vcall_sp)
++#define PPU_THR_VSTK(T)     ((void)(T), g_vcall_stk)
++#define PPU_THR_IC(T)       ((void)(T), t_ic)
++#define PPU_THR_TRAMP_TAKE() ((void (**)(void*))0)   /* unused: the loop names g_trampoline_fn each time */
++#endif
+ /* Stack of currently-executing indirect-call (vtable) targets on this thread, so a
+- * write hook can name the virtual method that is running when it writes a value. */
+-static PPU_THREAD_LOCAL uint32_t g_vcall_stk[128];
+-static PPU_THREAD_LOCAL int      g_vcall_sp = 0;
++ * write hook can name the virtual method that is running when it writes a value
++ * (t_thr.vcall_stk / vcall_sp, patch 2236). */
+ /* Nesting depth of ps3_indirect_call on this host thread (the recursion guard
+  * in ps3_indirect_call_impl). A host coroutine that runs guest code and ends by
+  * switching away from inside an indirect call never unwinds its frames, so one
+@@ -1625,10 +1667,10 @@ static PPU_THREAD_LOCAL int      g_vcall_sp = 0;
+  * A coroutine layer keeps one count per coroutine by saving *slot when it
+  * switches away and restoring it when it switches back; threads that never
+  * switch keep using their thread-local count. The vcall stack pointer leaks
+- * the same way. */
+-static PPU_THREAD_LOCAL int      g_dispatch_depth = 0;
+-extern "C" int* ps3_ppu_dispatch_depth_slot(void) { return &g_dispatch_depth; }
+-extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall_sp; }
++ * the same way. (t_thr.dispatch_depth, patch 2236.) */
++extern "C" int* ps3_ppu_dispatch_depth_slot(void) { return &PPU_THR_DEPTH(PPU_THR_TAKE()); }
++extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &PPU_THR_VSP(PPU_THR_TAKE()); }
++/* ---- KZ3 patch 2236 end ---- */
+ 
+ /* Every guest store commits through this: on a line no SPU has reserved (all of
+  * them, until SPU code runs) it is the plain memcpy it replaced. */
+@@ -2358,9 +2400,16 @@ extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*) = nullptr;
+ extern "C" unsigned g_ppu_tramp_slot = 0;
+ static volatile long s_ppu_tramp_state = 0;   /* 0 undecided, 1 deciding, 2 decided */
+ static DWORD s_ppu_tramp_idx = TLS_OUT_OF_INDEXES;
++static unsigned long long s_ppu_tramp_slow_calls = 0;   /* KZ3 patch 2236: [ppu-tls] counters (KZ3_PPU_COST_LOG=1 only) */
++static volatile long s_ppu_tramp_threads = 0;
++extern "C" int ppu_cost_on;   /* patch 2236, below: nonzero only under KZ3_PPU_COST_LOG=1 */
+ extern "C" void (**ppu_tramp_ref_slow(void))(void*)
+ {
+     void (**p)(void*) = &g_trampoline_fn;
++    /* patch 2236: counted only under KZ3_PPU_COST_LOG=1 (with the slot off every access comes here, so an
++     * unconditional shared write would tax the KZ3_TRAMP_TEB=0 arm of the A/B); lossy relaxed count, no locked add. */
++    if (__builtin_expect(__atomic_load_n(&ppu_cost_on, __ATOMIC_RELAXED), 0))
++        __atomic_store_n(&s_ppu_tramp_slow_calls, __atomic_load_n(&s_ppu_tramp_slow_calls, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+     if (s_ppu_tramp_state != 2) {
+         if (InterlockedCompareExchange(&s_ppu_tramp_state, 1, 0) == 0) {
+             const char* e = getenv("KZ3_TRAMP_TEB");
+@@ -2376,7 +2425,7 @@ extern "C" void (**ppu_tramp_ref_slow(void))(void*)
+     }
+     const DWORD idx = s_ppu_tramp_idx;
+     if (idx == TLS_OUT_OF_INDEXES) return p;
+-    if (TlsGetValue(idx) != (void*)p) TlsSetValue(idx, (void*)p);
++    if (TlsGetValue(idx) != (void*)p) { TlsSetValue(idx, (void*)p); if (__atomic_load_n(&ppu_cost_on, __ATOMIC_RELAXED)) InterlockedIncrement(&s_ppu_tramp_threads); }
+     if (!g_ppu_tramp_slot) {
+         /* Self-check of the TEB layout (TlsSlots at 0x1480, also under Wine): the raw gs read must see what
+          * TlsSetValue stored, or the fast path stays off. */
+@@ -2395,6 +2444,68 @@ extern "C" void (**ppu_tramp_ref_slow(void))(void*)
+ }
+ #endif
+ 
++/* ---- KZ3 patch 2236 begin: PPU main-thread cost counters ---- */
++/* KZ3_PPU_COST_LOG=1 (default off): a reporter thread logs
++ *   [ppu-tls] teb=on slot=0x1488 slow_calls=N threads=M      at 10 s and at exit: patch 1115's TEB slot for
++ *             g_trampoline_fn (built in with -DKZ3_PPU_TRAMP_TEB=ON); slow_calls = ppu_tramp_ref_slow calls (one per
++ *             thread with the slot on; every drain with it off), threads = threads that filled the slot;
++ *   [ppu-acc] slow_ld=N slow_st=N coh_st=N                   every 10 s, cumulative: guest loads / stores of the lifted
++ *             code that left the inline fast path (out of the inline range, poll word, armed diagnostic, SPU-reserved
++ *             line, NOTE_ST page), and raw stores (stvx, stwbrx, dcbz...) that committed through ppu_st_coh.
++ * The ppu_acc_* counters are bumped by the lifted code's out-of-line (cold) access paths only (ppu_lifter.py, patch
++ * 2236, KZ3_PPU_ACC_FAST=1 lifted builds), as relaxed load + store: lossy under contention, no locked instruction.
++ * Every counter (these and [ppu-tls]'s) counts only while ppu_cost_on is set, i.e. under KZ3_PPU_COST_LOG=1: with
++ * the log off the hot paths read one flag that is written once, and write nothing shared. Each counter has a cache
++ * line of its own, so threads counting different things do not share one. Counting starts at the first indirect
++ * call (when the switch is read); what ran before is not counted. */
++#include <thread>
++#include <chrono>
++extern "C" {
++int ppu_cost_on = 0;
++alignas(64) unsigned long long ppu_acc_slow_ld = 0;
++alignas(64) unsigned long long ppu_acc_slow_st = 0;
++alignas(64) unsigned long long ppu_acc_coh_st = 0;
++}
++static void ppu_cost_print_tls(void)
++{
++#if defined(_WIN32) && defined(__GNUC__) && !defined(_MSC_VER) && defined(__x86_64__)
++    fprintf(stderr, "[ppu-tls] teb=%s slot=0x%x slow_calls=%llu threads=%ld\n", g_ppu_tramp_slot ? "on" : "off",
++            g_ppu_tramp_slot, __atomic_load_n(&s_ppu_tramp_slow_calls, __ATOMIC_RELAXED), (long)s_ppu_tramp_threads);
++#else
++    fprintf(stderr, "[ppu-tls] teb=n/a (not a MinGW x86-64 build)\n");
++#endif
++}
++static void ppu_cost_print_acc(void)
++{
++    fprintf(stderr, "[ppu-acc] slow_ld=%llu slow_st=%llu coh_st=%llu\n", __atomic_load_n(&ppu_acc_slow_ld, __ATOMIC_RELAXED),
++            __atomic_load_n(&ppu_acc_slow_st, __ATOMIC_RELAXED), __atomic_load_n(&ppu_acc_coh_st, __ATOMIC_RELAXED));
++}
++static void ppu_cost_at_exit(void) { ppu_cost_print_tls(); ppu_cost_print_acc(); }
++/* Read at the first indirect call (after main has applied kz3.ini to the environment), started once. */
++static int ppu_cost_log_start(void)
++{
++    static std::atomic<int> s_state{0};   /* 0 not decided, 1 deciding, 2 off, 3 on */
++    int expect = 0;
++    if (!s_state.compare_exchange_strong(expect, 1)) { while (s_state.load() == 1) std::this_thread::yield(); return s_state.load() == 3; }
++    const char* e = getenv("KZ3_PPU_COST_LOG");
++    const int on = e && e[0] == '1';
++    if (on) {
++        __atomic_store_n(&ppu_cost_on, 1, __ATOMIC_RELAXED);
++        atexit(ppu_cost_at_exit);
++        std::thread([] {
++            for (unsigned t = 1;; t++) {
++                std::this_thread::sleep_for(std::chrono::seconds(10));
++                if (t == 1) ppu_cost_print_tls();
++                ppu_cost_print_acc();
++            }
++        }).detach();
++        fprintf(stderr, "[ppu-acc] KZ3_PPU_COST_LOG=1: [ppu-tls] at 10 s and exit, [ppu-acc] every 10 s (KZ3 patch 2236)\n");
++    }
++    s_state.store(on ? 3 : 2);
++    return on;
++}
++/* ---- KZ3 patch 2236 end ---- */
++
+ /* Per-thread active guest context, for the crash handler to report the guest PC
+  * (ctx->pc, updated by lifted code at block boundaries) of a host AV. */
+ extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx = nullptr;
+@@ -2498,18 +2609,19 @@ static ppu_fn ppu_lookup(uint32_t a);
+  * probe of an indirect call missed the cache: about a fifth of
+  * ps3_indirect_call_impl in God of War HD gameplay. Targets repeat (vtables,
+  * callbacks), so each thread keeps its last hits, tagged with the registration
+- * count they were found under; any later registration retires them. */
+-static ppu_fn ppu_lookup_icall(uint32_t a)
++ * count they were found under; any later registration retires them.
++ * KZ3 patch 2236: the slots come from the caller's per-thread state (t_thr.ic under KZ3_PPU_TLS_FOLD, else t_ic). */
++/* ---- KZ3 patch 2236 begin: icall lookup (tools/smoke/test_ppu_icall_to.sh compiles this block) ---- */
++static ppu_fn ppu_lookup_icall(ppu_thr_state* T, uint32_t a)
+ {
+-    struct IcSlot { uint32_t addr, gen; ppu_fn fn; };
+-    static PPU_THREAD_LOCAL IcSlot t_ic[512];
+-    IcSlot& s = t_ic[(a >> 2) & 511u];
++    ppu_icall_slot& s = PPU_THR_IC(T)[(a >> 2) & 511u];
+     const uint32_t gen = __atomic_load_n(&g_fn_gen, __ATOMIC_ACQUIRE);
+     if (s.fn && s.addr == a && s.gen == gen) return s.fn;
+     ppu_fn fn = ppu_lookup(a);
+     if (fn) { s.addr = a; s.gen = gen; s.fn = fn; }
+     return fn;
+ }
++/* ---- KZ3 patch 2236 end ---- */
+ 
+ static ppu_fn ppu_lookup(uint32_t a)
+ {
+@@ -2827,7 +2939,7 @@ extern "C" void ppu_dump_bctrl_ring(uint32_t thread_id, const char* tag)
+  * half restores from the wrong frame -- hands its caller garbage in a register
+  * the caller trusts, and the damage surfaces far away as a "vtable used as an
+  * object" or a double-allocated heap block. Reports the target once each. */
+-static void ps3_indirect_call_impl(ppu_context* ctx);
++static void ps3_indirect_call_impl_at(ppu_context* ctx, uint32_t addr);   /* KZ3 patch 2236: target as an argument */
+ /* The impl declares these at block scope; outside an extern "C" function that
+  * would give them C++ linkage, so pin it here. */
+ extern "C" uint32_t ps3_hle_count(void);
+@@ -2878,30 +2990,25 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
+     ReleaseSRWLockExclusive(&lk);
+ }
+ 
++/* ---- KZ3 patch 2236 begin: indirect-call entries (tools/smoke/test_ppu_icall_to.sh compiles this block) ---- */
+ /* ps3_indirect_call_to: dispatch to an explicit guest target with CTR left as
+- * the guest had it (b<cond>lrl branches through LR; CTR must not change). */
+-static PPU_THREAD_LOCAL uint32_t g_icall_target;
+-static PPU_THREAD_LOCAL int      g_icall_target_set;
+-extern "C" void ps3_indirect_call(ppu_context* ctx);
+-extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target)
+-{
+-    g_icall_target = target;
+-    g_icall_target_set = 1;
+-    ps3_indirect_call(ctx);
+-}
+-
+-extern "C" void ps3_indirect_call(ppu_context* ctx)
++ * the guest had it (b<cond>lrl branches through LR; CTR must not change).
++ * KZ3 patch 2236: the target is passed down as an argument (it was a thread-local
++ * flag pair set here and consumed at the top of the impl; between the two only
++ * diagnostics ran, never guest code). The diagnostics still name ctx->ctr, as
++ * before. */
++static void ps3_indirect_call_entry(ppu_context* ctx, uint32_t addr)
+ {
+     static int on = -1;
+-    if (on < 0) on = getenv("PPU_CSCHECK") ? 1 : 0;
++    if (on < 0) { on = getenv("PPU_CSCHECK") ? 1 : 0; ppu_cost_log_start(); }
+     { static int hg = -1; if (hg < 0) hg = getenv("PS3_ICALL_GATE") ? 1 : 0;
+       if (hg) { const uint32_t tgt = (uint32_t)ctx->ctr; icall_hist(ctx, tgt, 0);
+-                ps3_indirect_call_impl(ctx); icall_hist(ctx, tgt, 1); return; } }
+-    if (!on) { ps3_indirect_call_impl(ctx); return; }
++                ps3_indirect_call_impl_at(ctx, addr); icall_hist(ctx, tgt, 1); return; } }
++    if (!on) { ps3_indirect_call_impl_at(ctx, addr); return; }
+     uint64_t save[19]; uint32_t tgt = (uint32_t)ctx->ctr;
+     save[0] = ctx->gpr[1];
+     for (int r = 14; r < 32; r++) save[r - 13] = ctx->gpr[r];
+-    ps3_indirect_call_impl(ctx);
++    ps3_indirect_call_impl_at(ctx, addr);
+     if (ctx->gpr[1] != save[0] || memcmp(&ctx->gpr[14], &save[1], 18 * sizeof(uint64_t))) {
+         static uint32_t seen[256]; static unsigned n;
+         for (unsigned i = 0; i < n; i++) if (seen[i] == tgt) return;
+@@ -2916,9 +3023,13 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
+         fprintf(stderr, "%s\n", buf);
+     }
+ }
++extern "C" void ps3_indirect_call(ppu_context* ctx) { ps3_indirect_call_entry(ctx, (uint32_t)ctx->ctr); }
++extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target) { ps3_indirect_call_entry(ctx, target); }
++/* ---- KZ3 patch 2236 end ---- */
+ 
+-static void ps3_indirect_call_impl(ppu_context* ctx)
++static void ps3_indirect_call_impl_at(ppu_context* ctx, uint32_t addr)
+ {
++    ppu_thr_state* const T = PPU_THR_TAKE();   /* KZ3 patch 2236: KZ3_PPU_TLS_FOLD: one TLS lookup for the depth, vcall stack and icall cache */
+     g_active_ctx = ctx;
+     /* BCTRL_RING=1: keep the last N indirect-call targets per thread, and let
+      * anything that can name a moment dump them. A render path built out of
+@@ -2943,8 +3054,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+         for(int i=0;i<fr;i++) p+=snprintf(ln+p,sizeof(ln)-p," %llX",(unsigned long long)((char*)bt[i]-mb));
+         fprintf(stderr,"%s\n",ln); } } }
+ #endif
+-    uint32_t addr = (uint32_t)ctx->ctr;
+-    if (g_icall_target_set) { addr = g_icall_target; g_icall_target_set = 0; }
++    /* addr: ctx->ctr for ps3_indirect_call, the explicit target for ps3_indirect_call_to (patch 2236) */
+     /* PS3_CALLTRACE=N: log the first N indirect calls (target + r3/r4) --
+      * generic visibility into vtable/callback dispatch (e.g. which job body a
+      * JobManager worker runs). */
+@@ -3170,7 +3280,8 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+         }
+     }
+ 
+-    ppu_fn fn = ppu_lookup_icall(addr);
++    /* ---- KZ3 patch 2236 begin: dispatch core (tools/smoke/test_ppu_icall_to.sh compiles this block) ---- */
++    ppu_fn fn = ppu_lookup_icall(T, addr);
+     if (!fn) {
+         /* OPD-swap clobber fixup: a malformed memcpy (game func_0036FA74) writes
+          * some handler/vtable OPDs as {TOC, func} (code & toc SWAPPED), so lifted
+@@ -3192,7 +3303,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+         /* Recursion-depth guard: a malformed/cyclic jump table (or a tail-call
+          * chain that never converges) can dispatch recursively without bound
+          * and blow the host stack. Cap the depth, log once, then unwind. */
+-        int& s_depth = g_dispatch_depth;
++        int& s_depth = PPU_THR_DEPTH(T);
+         if (s_depth > 4000) {
+             static int warned = 0;
+             if (PS3_LOG_FIRST(warned, 8))
+@@ -3209,16 +3320,26 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+          * to the dispatched toc before each link so the chain stays consistent. */
+         uint32_t _toc0 = (uint32_t)ctx->gpr[2];
+         static int _tf=-1; if(_tf<0)_tf=getenv("PPU_TOCFIX")?1:0;
+-        if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
+-        g_vcall_sp++;
++        if (PPU_THR_VSP(T) < 128) PPU_THR_VSTK(T)[PPU_THR_VSP(T)] = addr;
++        PPU_THR_VSP(T)++;
+         fn(ctx);
++#if defined(KZ3_PPU_TLS_FOLD) && KZ3_PPU_TLS_FOLD
++        void (**const tr)(void*) = PPU_THR_TRAMP_TAKE();   /* patch 2236: one TLS lookup for the drain loop */
++        while (*tr) {
++            void (*tf)(void*) = *tr;
++            *tr = 0;
++            if (_tf) ctx->gpr[2] = _toc0;
++            tf(ctx);
++        }
++#else
+         while (g_trampoline_fn) {
+             void (*tf)(void*) = g_trampoline_fn;
+             g_trampoline_fn = 0;
+             if (_tf) ctx->gpr[2] = _toc0;
+             tf(ctx);
+         }
+-        if (g_vcall_sp > 0) g_vcall_sp--;
++#endif
++        if (PPU_THR_VSP(T) > 0) PPU_THR_VSP(T)--;
+         /* PPU_RETWATCH=<hex>: catch the first vcall(s) whose RETURN value (r3)
+          * equals this, pinning the exact virtual method that produces the poison. */
+         { static int64_t rw=-2; if(rw==-2){const char*e=getenv("PPU_RETWATCH"); rw=e?(int64_t)strtoul(e,0,16):-1;}
+@@ -3236,6 +3357,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+         s_depth--;
+         return;
+     }
++    /* ---- KZ3 patch 2236 end ---- */
+     /* Garbage virtual-call guard: a call target that resolves to no registered
+      * function AND lands in the data/string-pool range (0x10000000..0x30000000 is
+      * mapped data/SPURS/heap, never valid PPU code -- game .text is <0x10000000,
+diff --git a/runtime/ppu/ppu_vmx.h b/runtime/ppu/ppu_vmx.h
+--- a/runtime/ppu/ppu_vmx.h
++++ b/runtime/ppu/ppu_vmx.h
+@@ -18,6 +18,11 @@
+ #include <stdint.h>
+ #include <string.h>
+ #include <math.h>
++/* KZ3 patch 2236: the four-lane vmaddfp / vnmsubfp (below) when the lifted code is built with -mfma. */
++#if defined(__FMA__) && defined(__SSE4_1__) && (defined(__x86_64__) || defined(__i386__)) && !defined(VMX_NO_SIMD_FMA)
++#include <immintrin.h>
++#define VMX_SIMD_FMA 1
++#endif
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -296,6 +301,44 @@ VMX_INL float vmx_fmaf(float x, float z, float y) {
+     return fmaf(x, z, y);
+ #endif
+ }
++/* ---- KZ3 patch 2236 begin: vmaddfp / vnmsubfp, four lanes at once under -mfma (tools/smoke/test_ppu_vmx_fma.sh) ---- */
++/* KZ3_PPU_ISA=ON (port/kz3/CMakeLists.txt) builds the lifted PPU sources with -mfma. The scalar helpers below then
++ * still did one fmaf per lane plus a byte-by-byte gather and scatter: vmx_vmaddfp + vmx_vnmsubfp were 5.3 % of the
++ * PPU main thread's samples (fps-static-1119 profile). The same instruction on all four lanes:
++ *   - load 16 bytes and swap each 32-bit word to host order (pshufb);
++ *   - VSCR[NJ]: an input lane whose exponent is 0 becomes its sign alone (vmx_flush);
++ *   - vmaddfp = a*c + b fused (_mm_fmadd_ps, = fmaf(x, z, y));
++ *   - vnmsubfp = -(a*c - b): fmsub, then a sign flip, as the scalar -fmaf(x, z, -y). Not fnmadd: for an exact zero
++ *     (a*c == b) fnmadd gives +0 where the scalar path (and the instruction) gives -0;
++ *   - a NaN result becomes the default QNaN 0x7FC00000 (vmx_fix: these two never propagated NaN payloads);
++ *   - flush the result under NJ, swap back, store 16 bytes.
++ * Bit-identical to the scalar #else path, which is unchanged and is the host test's reference. */
++#if defined(VMX_SIMD_FMA)
++VMX_INL __m128i vmx_bswap32x4(__m128i v) {
++    return _mm_shuffle_epi8(v, _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3));
++}
++VMX_INL __m128i vmx_flush4(__m128i x, uint32_t vscr) {   /* vmx_flush on each lane */
++    if (!(vscr & VMX_NJ)) return x;
++    const __m128i den = _mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
++    return _mm_blendv_epi8(x, _mm_and_si128(x, _mm_set1_epi32((int)0x80000000u)), den);
++}
++VMX_INL __m128 vmx_ld4f(const void* p, uint32_t vscr) {
++    return _mm_castsi128_ps(vmx_flush4(vmx_bswap32x4(_mm_loadu_si128((const __m128i*)p)), vscr));
++}
++VMX_INL void vmx_st4f(void* p, __m128 r, uint32_t vscr) {
++    const __m128 fixed = _mm_blendv_ps(r, _mm_castsi128_ps(_mm_set1_epi32(0x7FC00000)), _mm_cmpunord_ps(r, r));   /* vmx_fix */
++    _mm_storeu_si128((__m128i*)p, vmx_bswap32x4(vmx_flush4(_mm_castps_si128(fixed), vscr)));
++}
++VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
++    const __m128 a = vmx_ld4f(a_, vscr), b = vmx_ld4f(b_, vscr), c = vmx_ld4f(c_, vscr);
++    vmx_st4f(d_, _mm_fmadd_ps(a, c, b), vscr);
++}
++VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
++    const __m128 a = vmx_ld4f(a_, vscr), b = vmx_ld4f(b_, vscr), c = vmx_ld4f(c_, vscr);
++    vmx_st4f(d_, _mm_xor_ps(_mm_fmsub_ps(a, c, b), _mm_set1_ps(-0.0f)), vscr);
++}
++#else
++/* ---- KZ3 patch 2236 end ---- */
+ VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
+     for (int i = 0; i < 4; i++) {
+         float x = vmx_f(vmx_flush(vmx_w(a, i), vscr)), y = vmx_f(vmx_flush(vmx_w(b, i), vscr)),
+@@ -306,6 +349,7 @@ VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_
+         float x = vmx_f(vmx_flush(vmx_w(a, i), vscr)), y = vmx_f(vmx_flush(vmx_w(b, i), vscr)),
+               z = vmx_f(vmx_flush(vmx_w(c, i), vscr));
+         vmx_sw(r, i, vmx_flush(vmx_fix(vmx_u(-vmx_fmaf(x, z, -y))), vscr)); } VMX_OUT; }
++#endif   /* KZ3 patch 2236: VMX_SIMD_FMA */
+ 
+ #define VMX_FUN(name, expr, flush_in, nanmode) \
+ VMX_INL void name(VMX_D, VMX_B, uint32_t vscr) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16]; \
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -158,15 +158,51 @@ extern uint8_t* vm_base;
+  * store), and an SPU waiting on the line hears of it only from the RdEventStat poll. */
+ int  spu_coh_is_reserved(uint32_t addr);
+ void ppu_st_coh(uint32_t ea, const void* src, uint32_t n);
++/* KZ3 patch 2236 (tools/smoke/test_ppu_acc_fast.sh), compiled in only with -DKZ3_PPU_ACC_FAST=1 (port/kz3 option
++ * KZ3_PPU_ACC_FAST, default OFF; without it this preamble compiles to the code of before the patch, so one relift
++ * serves both arms of the A/B). With it:
++ *   - the raw stores test the SPU reservation bitmap inline, as vm_mm_st_ok does, instead of calling
++ *     spu_coh_is_reserved (the same bit: spu_coherency.c publishes its bitmap as g_spu_coh_bits on the first
++ *     reservation, NULL until then);
++ *   - the accessors below are always inlined, and what leaves their fast path (and the reserved-line raw commit)
++ *     calls a cold, never-inlined stub that takes the runtime's out-of-line vm_read* / vm_write* / ppu_st_coh;
++ *   - the stubs count into the [ppu-acc] counters (ppu_loader.cpp) only while ppu_cost_on is set
++ *     (KZ3_PPU_COST_LOG=1): with the log off they read one flag and write nothing shared. Relaxed load + store,
++ *     lossy under contention, no locked instruction. */
++#if defined(KZ3_PPU_ACC_FAST) && KZ3_PPU_ACC_FAST
++extern const unsigned char* g_spu_coh_bits;
++extern int                  ppu_cost_on;
++extern unsigned long long   ppu_acc_slow_ld, ppu_acc_slow_st, ppu_acc_coh_st;
++#define PPU_ACC_BUMP(c) do { if (__builtin_expect(__atomic_load_n(&ppu_cost_on, __ATOMIC_RELAXED), 0)) \
++    __atomic_store_n(&(c), __atomic_load_n(&(c), __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED); } while (0)
++static inline __attribute__((always_inline)) int ppu_raw_reserved(uint32_t ea) {
++    const unsigned char* bits = __atomic_load_n(&g_spu_coh_bits, __ATOMIC_RELAXED);
++    if (!bits) return 0;
++    const uint32_t line = ea >> 7;
++    return (__atomic_load_n(&bits[line >> 3], __ATOMIC_RELAXED) >> (line & 7)) & 1u; }
++static __attribute__((noinline, cold, unused)) void ppu_raw_st_coh(uint32_t ea, const void* src, uint32_t n) {
++    PPU_ACC_BUMP(ppu_acc_coh_st); ppu_st_coh(ea, src, n); }
++#define PPU_ACC_INL               static inline __attribute__((always_inline))
++#define PPU_RAW_RESERVED(ea)      ppu_raw_reserved(ea)
++#define PPU_RAW_COMMIT(ea, s, n)  ppu_raw_st_coh(ea, s, n)
++#define PPU_LD_SLOW(w, a)         ppu_ld##w##_slow(a)
++#define PPU_ST_SLOW(w, a, v)      ppu_st##w##_slow(a, v)
++#else
++#define PPU_ACC_INL               static inline
++#define PPU_RAW_RESERVED(ea)      spu_coh_is_reserved(ea)
++#define PPU_RAW_COMMIT(ea, s, n)  ppu_st_coh(ea, s, n)
++#define PPU_LD_SLOW(w, a)         vm_read##w(a)
++#define PPU_ST_SLOW(w, a, v)      vm_write##w(a, v)
++#endif
+ #define VM_RAW_ST(T, ea, val) do { uint8_t* _p = vm_base + (uint32_t)(ea); T _v = (val); \
+-    if (__builtin_expect(spu_coh_is_reserved((uint32_t)(ea)), 0)) ppu_st_coh((uint32_t)(ea), &_v, sizeof(T)); \
++    if (__builtin_expect(PPU_RAW_RESERVED((uint32_t)(ea)), 0)) PPU_RAW_COMMIT((uint32_t)(ea), &_v, sizeof(T)); \
+     else if (!((uintptr_t)_p & (sizeof(T) - 1))) __atomic_store_n((T*)_p, _v, __ATOMIC_RELAXED); \
+     else memcpy(_p, &_v, sizeof(T)); } while (0)
+ static inline void vm_raw_ld16(void* dst, uint64_t ea) {   /* quadword-aligned */
+     uint64_t lo = VM_RAW_LD(uint64_t, ea), hi = VM_RAW_LD(uint64_t, ea + 8);
+     memcpy(dst, &lo, 8); memcpy((uint8_t*)dst + 8, &hi, 8); }
+ static inline void vm_raw_st16(uint64_t ea, const void* src) {   /* one line: one locked commit (patch 1111) */
+-    if (__builtin_expect(spu_coh_is_reserved((uint32_t)ea), 0)) { ppu_st_coh((uint32_t)ea, src, 16); return; }
++    if (__builtin_expect(PPU_RAW_RESERVED((uint32_t)ea), 0)) { PPU_RAW_COMMIT((uint32_t)ea, src, 16); return; }
+     uint64_t lo, hi; memcpy(&lo, src, 8); memcpy(&hi, (const uint8_t*)src + 8, 8);
+     VM_RAW_ST(uint64_t, ea, lo); VM_RAW_ST(uint64_t, ea + 8, hi); }
+ extern int      vm_inline_ok;
+@@ -202,7 +238,7 @@ extern unsigned char        g_ppu_vm_page[65536];   /* KZ3 patch 2219: the NOTE_
+  * they also turned away, the gcm ref-poll word, is only special to vm_read32,
+  * so only the 32-bit load still tests it. */
+ typedef struct ppu_mm { uint8_t* vb; int64_t ld_span, st_span; uint32_t poll; } ppu_mm;
+-static inline ppu_mm ppu_mm_take(void)
++PPU_ACC_INL ppu_mm ppu_mm_take(void)   /* always_inline under KZ3_PPU_ACC_FAST: patch 2236 */
+ {
+     const uint32_t hi = (ppu_vm_size != 0 && ppu_vm_size < 0xE0000000u) ? ppu_vm_size : 0xE0000000u;
+     const int64_t span = hi > 0x10000u ? (int64_t)(hi - 0x10000u) : 0;
+@@ -217,15 +253,15 @@ static inline ppu_mm ppu_mm_take(void)
+ /* [ea, ea + n) inside [0x10000, 0x10000 + span). Below 0x10000 the 32-bit
+  * subtraction wraps past any span. Signed, so span - n is computed once per
+  * function and a span of 0 still turns everything away. */
+-static inline int vm_mm_in(int64_t span, uint32_t ea, uint32_t n)
++PPU_ACC_INL int vm_mm_in(int64_t span, uint32_t ea, uint32_t n)
+ {
+     return (int64_t)(uint32_t)(ea - 0x10000u) <= span - (int64_t)n;
+ }
+-static inline int vm_mm_ok(const ppu_mm* m, uint32_t ea, uint32_t n)
++PPU_ACC_INL int vm_mm_ok(const ppu_mm* m, uint32_t ea, uint32_t n)
+ {
+     return vm_mm_in(m->ld_span, ea, n);
+ }
+-static inline int vm_mm_st_ok(const ppu_mm* m, uint32_t ea, uint32_t n)
++PPU_ACC_INL int vm_mm_st_ok(const ppu_mm* m, uint32_t ea, uint32_t n)
+ {
+     if (!__builtin_expect(vm_mm_in(m->st_span, ea, n), 1) ||
+         __builtin_expect((g_barrier_sync_watch | g_null_sweep_hi) != 0, 0))
+@@ -241,13 +277,26 @@ static inline int vm_mm_st_ok(const ppu_mm* m, uint32_t ea, uint32_t n)
+     return 1;
+ }
+ /* ---- KZ3 patch 2219 end ---- */
+-static inline uint8_t vm_read8_mm(const ppu_mm* m, uint64_t a)
++/* KZ3 patch 2236 (KZ3_PPU_ACC_FAST=1 only): the accessors below are always inlined (kz3.exe held 50-62 out-of-line .isra copies of each, one
++ * per lifted TU, so most guest loads and stores paid a call); what leaves the fast path calls one of these cold,
++ * never-inlined stubs, which counts it ([ppu-acc]) and takes the runtime's out-of-line vm_read* / vm_write*. */
++#if defined(KZ3_PPU_ACC_FAST) && KZ3_PPU_ACC_FAST
++static __attribute__((noinline, cold, unused)) uint8_t  ppu_ld8_slow (uint64_t a) { PPU_ACC_BUMP(ppu_acc_slow_ld); return vm_read8(a); }
++static __attribute__((noinline, cold, unused)) uint16_t ppu_ld16_slow(uint64_t a) { PPU_ACC_BUMP(ppu_acc_slow_ld); return vm_read16(a); }
++static __attribute__((noinline, cold, unused)) uint32_t ppu_ld32_slow(uint64_t a) { PPU_ACC_BUMP(ppu_acc_slow_ld); return vm_read32(a); }
++static __attribute__((noinline, cold, unused)) uint64_t ppu_ld64_slow(uint64_t a) { PPU_ACC_BUMP(ppu_acc_slow_ld); return vm_read64(a); }
++static __attribute__((noinline, cold, unused)) void ppu_st8_slow (uint64_t a, uint8_t  v) { PPU_ACC_BUMP(ppu_acc_slow_st); vm_write8(a, v); }
++static __attribute__((noinline, cold, unused)) void ppu_st16_slow(uint64_t a, uint16_t v) { PPU_ACC_BUMP(ppu_acc_slow_st); vm_write16(a, v); }
++static __attribute__((noinline, cold, unused)) void ppu_st32_slow(uint64_t a, uint32_t v) { PPU_ACC_BUMP(ppu_acc_slow_st); vm_write32(a, v); }
++static __attribute__((noinline, cold, unused)) void ppu_st64_slow(uint64_t a, uint64_t v) { PPU_ACC_BUMP(ppu_acc_slow_st); vm_write64(a, v); }
++#endif
++PPU_ACC_INL uint8_t vm_read8_mm(const ppu_mm* m, uint64_t a)
+ {
+     const uint32_t ea = (uint32_t)a;
+     if (__builtin_expect(vm_mm_ok(m, ea, 1), 1)) return __atomic_load_n(m->vb + ea, __ATOMIC_RELAXED);
+-    return vm_read8(a);
++    return PPU_LD_SLOW(8, a);
+ }
+-static inline uint16_t vm_read16_mm(const ppu_mm* m, uint64_t a)
++PPU_ACC_INL uint16_t vm_read16_mm(const ppu_mm* m, uint64_t a)
+ {
+     const uint32_t ea = (uint32_t)a;
+     if (__builtin_expect(vm_mm_ok(m, ea, 2), 1)) {   /* aligned: single-copy atomic, as on Cell */
+@@ -255,9 +304,9 @@ static inline uint16_t vm_read16_mm(const ppu_mm* m, uint64_t a)
+         if (!(ea & 1u)) v = __atomic_load_n((const uint16_t*)(m->vb + ea), __ATOMIC_RELAXED);
+         else memcpy(&v, m->vb + ea, 2);
+         return __builtin_bswap16(v); }
+-    return vm_read16(a);
++    return PPU_LD_SLOW(16, a);
+ }
+-static inline uint32_t vm_read32_mm(const ppu_mm* m, uint64_t a)
++PPU_ACC_INL uint32_t vm_read32_mm(const ppu_mm* m, uint64_t a)
+ {
+     const uint32_t ea = (uint32_t)a;
+     if (__builtin_expect(vm_mm_ok(m, ea, 4), 1) && __builtin_expect(ea != m->poll, 1)) {   /* aligned: single-copy atomic, as on Cell */
+@@ -265,9 +314,9 @@ static inline uint32_t vm_read32_mm(const ppu_mm* m, uint64_t a)
+         if (!(ea & 3u)) v = __atomic_load_n((const uint32_t*)(m->vb + ea), __ATOMIC_RELAXED);
+         else memcpy(&v, m->vb + ea, 4);
+         return __builtin_bswap32(v); }
+-    return vm_read32(a);
++    return PPU_LD_SLOW(32, a);
+ }
+-static inline uint64_t vm_read64_mm(const ppu_mm* m, uint64_t a)
++PPU_ACC_INL uint64_t vm_read64_mm(const ppu_mm* m, uint64_t a)
+ {
+     const uint32_t ea = (uint32_t)a;
+     if (__builtin_expect(vm_mm_ok(m, ea, 8), 1)) {   /* aligned: single-copy atomic, as on Cell */
+@@ -275,15 +324,15 @@ static inline uint64_t vm_read64_mm(const ppu_mm* m, uint64_t a)
+         if (!(ea & 7u)) v = __atomic_load_n((const uint64_t*)(m->vb + ea), __ATOMIC_RELAXED);
+         else memcpy(&v, m->vb + ea, 8);
+         return __builtin_bswap64(v); }
+-    return vm_read64(a);
++    return PPU_LD_SLOW(64, a);
+ }
+-static inline void vm_write8_mm(const ppu_mm* m, uint64_t a, uint8_t v)
++PPU_ACC_INL void vm_write8_mm(const ppu_mm* m, uint64_t a, uint8_t v)
+ {
+     const uint32_t ea = (uint32_t)a;
+     if (__builtin_expect(vm_mm_st_ok(m, ea, 1), 1)) { __atomic_store_n(m->vb + ea, v, __ATOMIC_RELAXED); return; }
+-    vm_write8(a, v);
++    PPU_ST_SLOW(8, a, v);
+ }
+-static inline void vm_write16_mm(const ppu_mm* m, uint64_t a, uint16_t v)
++PPU_ACC_INL void vm_write16_mm(const ppu_mm* m, uint64_t a, uint16_t v)
+ {
+     const uint32_t ea = (uint32_t)a;
+     if (__builtin_expect(vm_mm_st_ok(m, ea, 2), 1)) {   /* aligned: single-copy atomic, as on Cell */
+@@ -291,9 +340,9 @@ static inline void vm_write16_mm(const ppu_mm* m, uint64_t a, uint16_t v)
+         if (!(ea & 1u)) __atomic_store_n((uint16_t*)(m->vb + ea), be, __ATOMIC_RELAXED);
+         else memcpy(m->vb + ea, &be, 2);
+         return; }
+-    vm_write16(a, v);
++    PPU_ST_SLOW(16, a, v);
+ }
+-static inline void vm_write32_mm(const ppu_mm* m, uint64_t a, uint32_t v)
++PPU_ACC_INL void vm_write32_mm(const ppu_mm* m, uint64_t a, uint32_t v)
+ {
+     const uint32_t ea = (uint32_t)a;
+     if (__builtin_expect(vm_mm_st_ok(m, ea, 4), 1)) {
+@@ -301,9 +350,9 @@ static inline void vm_write32_mm(const ppu_mm* m, uint64_t a, uint32_t v)
+         if (!(ea & 3u)) __atomic_store_n((uint32_t*)(m->vb + ea), be, __ATOMIC_RELAXED);
+         else memcpy(m->vb + ea, &be, 4);
+         return; }
+-    vm_write32(a, v);
++    PPU_ST_SLOW(32, a, v);
+ }
+-static inline void vm_write64_mm(const ppu_mm* m, uint64_t a, uint64_t v)
++PPU_ACC_INL void vm_write64_mm(const ppu_mm* m, uint64_t a, uint64_t v)
+ {
+     const uint32_t ea = (uint32_t)a;
+     if (__builtin_expect(vm_mm_st_ok(m, ea, 8), 1)) {
+@@ -311,7 +360,7 @@ static inline void vm_write64_mm(const ppu_mm* m, uint64_t a, uint64_t v)
+         if (!(ea & 7u)) __atomic_store_n((uint64_t*)(m->vb + ea), be, __ATOMIC_RELAXED);
+         else memcpy(m->vb + ea, &be, 8);
+         return; }
+-    vm_write64(a, v);
++    PPU_ST_SLOW(64, a, v);
+ }
+ /* Outside a lifted function: a fresh copy per access. */
+ static inline uint8_t  vm_read8_inl (uint64_t a) { const ppu_mm m = ppu_mm_take(); return vm_read8_mm(&m, a); }

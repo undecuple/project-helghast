@@ -33,8 +33,15 @@ if [[ -f "$V/rsx_live_draw.c" ]]; then
   srcchk "$F" 'ld_smp_bind(i);' 1
   srcchk "$F" 'ld_smp_bind(g.smp_ring_used);' 1
   srcchk "$F" 'rsx_smpu_submit(&g_ld_smpu, fence);' 1
-  srcchk "$F" 'ld_smp_note_submit(v);' 2   # both submit paths of g.list
-  srcchk "$F" 'if (!smp_only) { g.srv_ring_used = 0; g_srv_desc_gen++; }' 1
+  if grep -qF 'static int ld_submit_core(' "$F"; then   # patch 2217: one submit core (called by both submit paths) and one ring reset
+    srcchk "$F" 'ld_smp_note_submit(v);' 1
+    srcchk "$F" 'ld_submit_core("' 2
+    srcchk "$F" 'ld_ring_reset(RR_SITE_DESC, rsx_rr_desc_mask(smp_only));' 1
+    srcchk "$V/rsx_ring_reset.h" 'return smp_only ? RR_SMP : (RR_SRV | RR_SMP);' 1
+  else
+    srcchk "$F" 'ld_smp_note_submit(v);' 2   # both submit paths of g.list
+    srcchk "$F" 'if (!smp_only) { g.srv_ring_used = 0; g_srv_desc_gen++; }' 1
+  fi
   grep -v 'ld_smp_bind(i);' "$F" > "$O/mut/rsx_live_draw.c"
   if srcchk "$O/mut/rsx_live_draw.c" 'ld_smp_bind(i);' 1 >/dev/null 2>&1; then echo "[test_smp_nodrain] FAIL: source-check control not detected"; exit 1; fi
   echo "[test_smp_nodrain] source check + negative control: PASS"

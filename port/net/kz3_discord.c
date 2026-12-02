@@ -6,6 +6,7 @@
 #include "kz3_discord.h"
 #define KZ3_TR_IMPLEMENTATION   /* network pass 45: the port UI text table lives in this always-linked file */
 #include "kz3_tr.h"
+#include "../kz3/kz3_config_dir.h"   /* KZ3_CONFIG_DIR: where kz3.ini lives when set */
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -384,7 +385,7 @@ void kz3_exe_ini_read(char* buf, size_t cap)
     if (m <= 0) exe[0] = 0; else exe[m] = 0;
     sl = strrchr(exe, '/');
     if (sl) *sl = 0;
-    snprintf(path, sizeof path, "%s/kz3.ini", sl ? exe : ".");
+    kz3_config_path(sl ? exe : ".", "kz3.ini", path, sizeof path);   /* KZ3_CONFIG_DIR, else beside the exe */
     FILE* f = fopen(path, "rb");
     if (f) { size_t n = fread(buf, 1, cap - 1, f); buf[n] = 0; fclose(f); }
 }
@@ -406,7 +407,7 @@ void kz3_exe_ini_read(char* buf, size_t cap)
     s2 = strrchr(exe, '/');
     if (s2 > sl) sl = s2;
     if (sl) *sl = 0;
-    snprintf(path, sizeof path, "%s/kz3.ini", sl ? exe : ".");
+    kz3_config_path(sl ? exe : ".", "kz3.ini", path, sizeof path);   /* KZ3_CONFIG_DIR, else beside the exe */
     FILE* f = fopen(path, "rb");
     if (f) { size_t n = fread(buf, 1, cap - 1, f); buf[n] = 0; fclose(f); }
 }
@@ -612,7 +613,8 @@ static void kd_save(int on)
         fprintf(stderr, "[discord] kz3.ini too large to update: discord_presence not saved\n");
         return;
     }
-    snprintf(tmp, sizeof tmp, "%s.tmp", g_ini);
+    kz3_config_ensure_dir();
+    kz3_config_tmp_path(g_ini, tmp, sizeof tmp);   /* same folder as the target: the replace stays atomic */
     f = fopen(tmp, "wb");
     size_t len = strlen(out);
     int ok = f && fwrite(out, 1, len, f) == len;
@@ -680,7 +682,7 @@ void kz3_discord_start(void)
     char* s2 = strrchr(exe, '/');
     if (s2 > sl) sl = s2;
     if (sl) *sl = 0;
-    snprintf(g_ini, sizeof g_ini, "%s/kz3.ini", sl ? exe : ".");
+    kz3_config_path(sl ? exe : ".", "kz3.ini", g_ini, sizeof g_ini);   /* KZ3_CONFIG_DIR, else beside the exe */
     static char text[65536];
     FILE* f = fopen(g_ini, "rb");
     size_t n = 0;

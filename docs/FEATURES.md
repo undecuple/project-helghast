@@ -12,7 +12,7 @@ What the PS3 version of Killzone 3 does and how far the port reproduces it (sect
 | declined | will not be done | 0 |
 | not applicable | has no equivalent on PC | 2 |
 
-Port-only features: 38 available now, 31 planned.
+Port-only features: 38 available now, 32 planned.
 
 **Estimated parity with the PS3 version: 65 %** (an estimate: works counts 1, partial 1/2, not yet verified 1/4, not yet 0; declined and not-applicable features are left out).
 
@@ -186,6 +186,7 @@ Non-original features are opt-in where they change gameplay; display and input i
 | Widescreen: 16:10 and 4:3 bars, ultrawide Hor+ field of view | planned | bars on; ultrawide opt-in | Gameplay view at the window aspect and the HUD, menus, subtitles and movies kept 16:9 and centred are built (see Available now); not done: 4:3 and 16:10 bars as an option and a HUD anchored to the screen edges |
 | VRR, frame limiter, low-latency mode | planned | - | The game's own 60 Hz clock stays fixed whatever the monitor |
 | 60 frames/s and above | planned | off where it changes gameplay | The game is paced from its vblank; some elements misbehave at higher rates |
+| Physics and input stepped at 60/120 fps | planned | off (opt-in) | KZ3_SIXTY_STEP=1 steps physics and input at the higher rate; host tests only, it needs a relift of both game versions before a build and has not run in the game |
 | Keyboard and mouse with native mouse aim | planned | on when a mouse or keyboard is used | Raw mouse deltas into the game's view, not a fake stick. On foot it is available now and on by default, with the cursor hidden and locked to the window (see “Native mouse look” and “Cursor hiding and mouse lock” below); mounted guns follow the mouse within the gun's range (one scripted run); vehicles and aim assist are planned |
 | Aim assist as a setting | planned | off on mouse and keyboard, on with a gamepad | Decided 2026-10-07 |
 | Aim response (lighter stick smoothing and acceleration) as a setting | planned | original response by default (opt-in) | Community request 2026-10-15 |

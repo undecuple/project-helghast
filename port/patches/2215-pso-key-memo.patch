@@ -1,0 +1,515 @@
+KZ3 patch 2215 (walker plan W3, re-scoped): KZ3_PSO_KEYMEMO=1 (default off; 2 = verify): get_pso reuses the pipeline key and the pipeline index while no key input changed.
+
+Cause (read from the code and older perf logs, NOT run in the game): get_pso rebuilds the pipeline key on every draw. [perf-walk] pso splits pre/units/key/find; the key bucket (render-state decode, FP constant collection, VP/FP hash lookups, the unnorm loop, ld_pso_key_tail) measured 1.10-1.29 us per draw against find 0.08-0.10 us (RSX pass 126, K4), 2.5 ms/frame against find 0.12 ms/frame in coord-fullclk-k4 (27.2 and 1.3 ms/s at ~11 flips/s), and 1.9-2.3 ms/frame in rounds 45 and 54. find (both drains + the linear scan of g.psos) was 0.1 ms/frame in pass 45 but 0.5 ms/frame in pass 54 (the RE notes pass 54 table), exactly the W3 plan's drop threshold; the two recent measurements (RSX pass 126, coord-fullclk-k4) give 0.1-0.15 ms. A hash index for the scan (the W3 plan's first idea) would therefore save at most about 0.15 ms per flip on recent data, so this patch targets the key build instead; re-read find from [perf-walk] before dropping the index for good.
+
+Change: rsx_pso_keymemo.h (new, pure) holds a QUIET list of NV4097 methods that can never change the key (vertex array offsets/formats, draw and index methods, transform constants and the upload window, viewport, scissor, clears, semaphores, blend colour, stencil refs, depth-bounds min/max, texture unit blocks; a deny list on purpose: a register missing from it only costs memo hits, never a stale key) and the per-draw input record rsx_pkm_in. rsx_dispatch.c: rsx_dispatch.pso_gen gets a fresh value from a never-reset counter on every store outside the quiet list that changes a value or is the register's first write (decode_render_state reads seen[]), on every changed transform program word, on the seeds and on init; the bitmap stays zero until rsx_dispatch_pkm_enable, so with the switch off a store pays one bit test. rsx_live_draw.c get_pso: the unnorm loop moves ahead of the vertex-texture decode (pure: texture state, zetas, surfaces; nothing in between changes them); then, with the switch on, the memo hits when pso_gen, the VP start/size/memo entry, the FP location/offset/size/memo entry with the pre stage's byte proof (fp_same), the FP constant mode, the sampled units, the shader control word, every texture-derived key input (cube/gamma/shadow/ARGB/unnorm, recomputed per draw by the unit and unnorm loops) and the vertex layout + payload kind all equal the record of the last get_pso that found its pipeline. A hit skips the vertex-texture decode, sRGB/TXL masks, decode_render_state, the program hash lookups, ld_pso_key_tail and the linear scan; it keeps the pre stage, the unit loop, the unnorm loop, the FP constant collection (constants change per draw), both drains and the preloaded/pending handling (a pending build is awaited, never skipped); the index is checked against the cache (idx < n_psos and same key) BEFORE any hit-path work, and a released cache falls back to the full path (counted stale; nothing is timed or collected twice). Every get_pso that does not end in a found pipeline drops the memo, so a fragment-program memo entry rewritten by a miss can never stand behind a later hit. Off while the template writer (g_pt.out_on) or LD_PSO_MEMO_VERIFY=1 runs, and in YZ_PERF_PROFILE builds. Switch parsing is strict: 1|on, 2|verify; 0, off, empty or anything else is off (an unknown value prints a warning). KZ3_PSO_KEYMEMO=2: the full key and the scan still run; every would-be hit compares key, index, VP hash, vertex-texture mask, TXL mask and alpha reference with the memo ([pso-keymemo] verify MISMATCH lines, first 16). [pso-keymemo] (every 256 frames and at exit): calls, hits, misses by reason (empty, fp, gen, vp, tex, layout), stale, bypass, verified, mismatch, full_us/hit_us and est_saved_ms_per_frame (RSX_PERF_WALK=1 only; 0 otherwise; a MODEL, hits x (full-path mean - hit mean), that leans high because the full-path mean comes from draws right after a state change; judge the gain only from walker ms / fps in an A/B), gen_top = the four registers whose changes broke the most hits (the next quiet-list candidates; tools/smoke/test_pso_keymemo.sh refuses a quiet range that holds a key-region read).
+
+Expected effect: ESTIMATE -0.5 to -1.2 ms walker time per flip at K4 (the key bucket times the hit rate, minus the FP constant collection that stays). NOT verified: the hit rate (how often render state repeats from draw to draw is unmeasured), the key bucket split (RSX_PERF_X=1 fpcc/vph/fph counters), and the fps gain (needs an A/B; walker ms do not convert reliably). Side effects with the switch on: g_ld_vtex_enabled / g_ld_vtex_unsupported / g_ld_vtex_missing_for_txl (diagnostic counters) and the patch 2163 per-draw VP/FP hash verify count only full-path draws. With the switch off the only change is the unnorm loop's position (same work; it is now timed in the units bucket of [perf-walk] instead of key). Verify in a run: KZ3_PSO_KEYMEMO=2 on K4 with mismatch=0 (this proves the recorded key, VP hash, masks, alpha ref and index; it does NOT run the hit branch: the g_ld_current_pso fill on a hit, the alpha-ref restore and the hit-path drains/pending handling run only in mode 1), then =1 against off with hits, the walker-ms/fps A/B and a pixel-identical screenshot (the only check of the hit branch; no host test compiles rsx_live_draw.c). Host test: tools/smoke/test_pso_keymemo.sh.
+
+diff --git a/libs/video/rsx_dispatch.c b/libs/video/rsx_dispatch.c
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -160,11 +160,27 @@
+     else return;
+     if (rsx->regs[idx] != arg) rsx->tex_ep[u] = ++g_tex_ep_ctr;
+ }
++/* Patch 2215 (KZ3_PSO_KEYMEMO): pipeline-key generation. g_pkm_bits stays all zero until rsx_dispatch_pkm_enable, so
++ * with the switch off a store pays one bit test and pso_gen never moves. One never-reset counter, as tex_ep. */
++#include "rsx_pso_keymemo.h"
++static u32 g_pkm_ctr, g_pkm_on;
++static u32 g_pkm_bits[RSX_PKM_NREGS / 32u];
++static inline void pkm_bump(rsx_dispatch* rsx, u32 method)
++{
++    rsx->pso_gen = ++g_pkm_ctr;
++    rsx->pso_gen_m = method;
++}
++void rsx_dispatch_pkm_enable(rsx_dispatch* rsx)
++{
++    if (!g_pkm_on) { rsx_pkm_build(g_pkm_bits); g_pkm_on = 1; }
++    pkm_bump(rsx, 0);
++}
+ 
+ void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink)
+ {
+     memset(rsx, 0, sizeof(*rsx));
+     tex_ep_all(rsx);   /* patch 2159 */
++    pkm_bump(rsx, 0);   /* patch 2215: a re-initialised file never matches an older memo */
+     if (sink)
+         rsx->sink = *sink;
+ 
+@@ -261,6 +277,7 @@
+         count = RSX_DSP_NUM_REGS;
+     memcpy(rsx->regs, regs, count * sizeof(u32));
+     tex_ep_all(rsx);   /* patch 2159 */
++    pkm_bump(rsx, 0);   /* patch 2215 */
+ }
+ 
+ void rsx_dispatch_seed_transform_program(rsx_dispatch* rsx, const u32* words, u32 count)
+@@ -268,6 +285,7 @@
+     if (count > RSX_DSP_VP_WORDS)
+         count = RSX_DSP_VP_WORDS;
+     memcpy(rsx->vp, words, count * sizeof(u32));
++    pkm_bump(rsx, 0);   /* patch 2215 */
+ }
+ 
+ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, u32 count)
+@@ -360,6 +378,8 @@
+         if (ignore)
+             return;
+     }
++    if (rsx_pkm_bit(g_pkm_bits, idx) && (rsx->regs[idx] != arg || !rsx->seen[idx]))   /* patch 2215: before seen++ and the store */
++        pkm_bump(rsx, method);
+     rsx->seen[idx]++;
+     tex_ep_store(rsx, method, idx, arg);   /* patch 2159: before the store (compares with the old value) */
+     rsx->regs[idx] = arg;
+@@ -393,8 +413,10 @@
+         const u32 lane = ((method - M_VP_UPLOAD_INST) >> 2) & 3;
+         u32* load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
+         const u32 pos = *load * 4 + lane;
+-        if (pos < RSX_DSP_VP_WORDS)
++        if (pos < RSX_DSP_VP_WORDS) {
++            if (g_pkm_on && rsx->vp[pos] != arg) pkm_bump(rsx, method);   /* patch 2215 */
+             rsx->vp[pos] = arg;
++        }
+         if (lane == 3)
+             (*load)++;
+         return;
+diff --git a/libs/video/rsx_dispatch.h b/libs/video/rsx_dispatch.h
+--- a/libs/video/rsx_dispatch.h
++++ b/libs/video/rsx_dispatch.h
+@@ -130,6 +130,11 @@
+     u32 tex_ep[16];                   /* patch 2159: per-unit texture-state epoch, a fresh value from a never-reset counter
+                                        * whenever a store CHANGES one of the unit's 9 registers (0x1A00+u*32..+0x1C, SIZE1
+                                        * 0x1840+u*4); identical rewrites leave it alone */
++    u32 pso_gen;                      /* patch 2215: fresh value from a never-reset counter whenever a key-relevant register
++                                       * changes (rsx_pso_keymemo.h: any store outside its quiet list that changes a value
++                                       * or is the register's first write) or a transform program word changes; only counts
++                                       * once rsx_dispatch_pkm_enable ran (KZ3_PSO_KEYMEMO) */
++    u32 pso_gen_m;                    /* patch 2215: the method of the last store that bumped pso_gen (miss attribution) */
+ 
+     rsx_dispatch_sink sink;
+ 
+@@ -158,6 +163,8 @@
+ /* ---- lifecycle -------------------------------------------------------- */
+ 
+ void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink);
++/* Patch 2215: start counting pso_gen changes (builds the quiet bitmap once; idempotent). */
++void rsx_dispatch_pkm_enable(rsx_dispatch* rsx);
+ 
+ /* Seed the register file / transform program from a captured initial state.
+  * No side effects, no callbacks — mirrors loading hardware context. */
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -275,6 +275,7 @@
+ #include "rsx_smp_index.h"      /* patch 2161 */
+ #include "rsx_texloop_split.h"   /* patch 2205 */
+ #include "rsx_pso_memo.h"       /* patch 2163 */
++#include "rsx_pso_keymemo.h"    /* patch 2215 */
+ #include "rsx_pl_lock.h"        /* patch 2182 */
+ #include "rsx_gpupass.h"        /* patch 2086 */
+ #include "rsx_upscale.h"        /* patch 2145: RSX_UPSCALE=fsr1 */
+@@ -4156,6 +4157,7 @@
+ static void ld_vc_stat_print(void);              /* patch 2047 */
+ static void ld_apso_stat_print(void);            /* patch 2048 */
+ static void ld_pso_cover_print(const char* when);   /* patch 2187 (RSX_ATTRIB=1) */
++static void ld_pkm_print(const char* when);   /* patch 2215 (KZ3_PSO_KEYMEMO) */
+ static int g_ld_tex_hash_span = -1;
+ static struct { u64 hashes, skipped, changes, tracked, untracked, hashed_bytes, flip_flags, dyn_forced, wr_unchanged; } g_ld_th;
+ 
+@@ -4540,7 +4542,7 @@
+         rsx_vd_reclaim(&g_vd.a, done); rsx_vd_reclaim(&g_vd.sa, done);
+     }
+     if (rsx_perf_enabled() && (g_ld_frames % 256u) == 255u) ld_vc_stat_print();   /* patch 2047 */
+-    if ((g_ld_frames % 256u) == 255u) { ld_apso_stat_print(); ld_pso_cover_print("frame"); }   /* patch 2048 (prints only once builds ran); 2187 */
++    if ((g_ld_frames % 256u) == 255u) { ld_apso_stat_print(); ld_pso_cover_print("frame"); ld_pkm_print("frame"); }   /* patch 2048 (prints only once builds ran); 2187; 2215 */
+     if (rsx_perf_enabled() && (g_ld_frames % 256u) == 255u) {
+         fprintf(stderr, "[tex-hash] span=%d big=%u frame=%u hashes=%llu skipped=%llu bytes=%.1fMB changes=%llu tracked=%llu"
+                         " untracked=%llu flip-flags=%llu wr-unchanged=%llu dyn-forced=%llu inplace=%llu b8-direct=%llu"
+@@ -9240,6 +9242,7 @@
+             g_ld_pl_used, g_ld_pl.n_dup, g_ld_pl.n_lib_hit_walker);
+     ld_pl_print_lib_stats("end");
+     ld_pso_cover_print("exit");   /* patch 2187 */
++    ld_pkm_print("exit");   /* patch 2215 */
+     if (g_ld_pl.lib) { g_ld_pl.lib->lpVtbl->Release(g_ld_pl.lib); g_ld_pl.lib = NULL; }
+     if (g_ld_pl.dev1) { g_ld_pl.dev1->lpVtbl->Release(g_ld_pl.dev1); g_ld_pl.dev1 = NULL; }
+     free(g_ld_pl.lib_blob); g_ld_pl.lib_blob = NULL;
+@@ -10749,6 +10752,81 @@
+                 (unsigned long long)pm->vp_miss, (unsigned long long)pm->fp_hit, (unsigned long long)pm->fp_miss, (unsigned long long)pm->big,
+                 (unsigned long long)pm->mismatch); }
+ }
++/* KZ3 patch 2215 (walker plan W3): pipeline-key memo, KZ3_PSO_KEYMEMO=1 (default off; 2 = verify: the full key build and
++ * the linear scan still run, and every memo hit is compared with them, [pso-keymemo] mismatch=). get_pso rebuilds the
++ * pipeline key on every draw (vertex texture decode, render-state decode, the program hashes, the key tail, the linear
++ * scan of g.psos). When no key input changed since the last get_pso that found its pipeline, the key and the pipeline
++ * index are the same, so the memo reuses them. Key inputs, and what proves each unchanged:
++ *   - NV4097 registers: rsx_dispatch.pso_gen (any store outside the quiet list of rsx_pso_keymemo.h that changes a value
++ *     or is a first write); transform program words: the same counter (vp[] upload, seeds);
++ *   - fragment program bytes (guest memory, no register write): the pre stage's own proof (fp_same: rsx_pm entry or
++ *     g_ld_fpm memcmp), with the same entry, location, offset and size; without that proof the memo never hits;
++ *   - texture-derived inputs (units sampled, cube/gamma/shadow/ARGB/unnorm): recomputed every draw (the unit loop and
++ *     the unnorm loop, moved ahead of the memo check), compared by value;
++ *   - the vertex layout and payload kind (parameters), the FP constant mode: compared by value.
++ * Still per draw on a hit: the pre stage, the unit loop, the unnorm loop, the FP constant collection, both drains, the
++ * pending/preloaded handling (a pending build is awaited, never skipped). The memo is dropped by every get_pso that does
++ * not end in a found pipeline, so no fragment program entry can change under it. Off while the template writer
++ * (g_pt.out_on) or LD_PSO_MEMO_VERIFY runs (both need the full path), and in YZ_PERF_PROFILE builds. */
++static struct {
++    int mode, valid;
++    rsx_pkm_in in;
++    u64 key, vp_h;
++    u32 idx, vtex_mask, txl_mask;
++    float fp_alpha_ref;
++    unsigned long long n[RSX_PKM_MISS_N], stale, bypass, mismatch, verified;
++    unsigned long long full_t, full_n, hit_t, hit_n;   /* QPC ticks from the memo check to the return (RSX_PERF_WALK only) */
++    u32 gen_m[RSX_PKM_NREGS];   /* the register whose change caused a gen miss (the last bump before the draw) */
++} g_ld_pkm = { -1 };
++static int ld_pkm_mode(void)
++{
++#if defined(YZ_PERF_PROFILE)
++    return 0;
++#else
++    if (__builtin_expect(g_ld_pkm.mode < 0, 0)) {
++        const char* e = getenv("KZ3_PSO_KEYMEMO");   /* strict: 1/on, 2/verify; anything else (0, off, false, unknown) is off */
++        g_ld_pkm.mode = !e ? 0 : (!strcmp(e, "2") || !strcmp(e, "verify")) ? 2 : (!strcmp(e, "1") || !strcmp(e, "on")) ? 1 : 0;
++        if (e && e[0] && !g_ld_pkm.mode && strcmp(e, "0") && strcmp(e, "off"))
++            fprintf(stderr, "[pso-keymemo] KZ3_PSO_KEYMEMO=%s not understood (1|on, 2|verify, 0|off): off\n", e);
++        if (g_ld_pkm.mode) {
++            rsx_dispatch_pkm_enable(&g.rsx);
++            fprintf(stderr, "[pso-keymemo] KZ3_PSO_KEYMEMO=%d: the pipeline key is reused while no key input changed%s (patch 2215)\n",
++                    g_ld_pkm.mode, g_ld_pkm.mode == 2 ? ", verify (full key still built and compared)" : "");
++        }
++    }
++    return g_ld_pkm.mode;
++#endif
++}
++static void ld_pkm_print(const char* when)
++{
++    if (g_ld_pkm.mode <= 0) return;
++    unsigned long long calls = 0;
++    for (int k = 0; k < RSX_PKM_MISS_N; k++) calls += g_ld_pkm.n[k];
++    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
++    const double tu = f.QuadPart ? 1e6 / (double)f.QuadPart : 0.0;
++    const double full_us = g_ld_pkm.full_n ? (double)g_ld_pkm.full_t * tu / (double)g_ld_pkm.full_n : 0.0;
++    const double hit_us = g_ld_pkm.hit_n ? (double)g_ld_pkm.hit_t * tu / (double)g_ld_pkm.hit_n : 0.0;
++    /* est_saved: hits x (mean full-path time - mean hit time). A MODEL, not a measurement, and it leans high: the full-path
++     * mean comes from the draws right after a state change (the ones that also miss the 2163 VP/FP hash memo). Judge the
++     * gain only from walker ms / fps in an A/B. */
++    const double saved = (g_ld_pkm.full_n && g_ld_pkm.hit_n && g_ld_frames)
++        ? (double)g_ld_pkm.n[RSX_PKM_HIT] * (full_us - hit_us) / 1000.0 / (double)g_ld_frames : 0.0;
++    u32 top[4] = { 0 }; u32 topn[4] = { 0 };   /* the four registers that broke the most memo hits */
++    for (u32 r = 0; r < RSX_PKM_NREGS; r++) {
++        const u32 c = g_ld_pkm.gen_m[r];
++        for (int k = 0; k < 4; k++) if (c > topn[k]) {
++            for (int j = 3; j > k; j--) { top[j] = top[j - 1]; topn[j] = topn[j - 1]; }
++            top[k] = r * 4u; topn[k] = c; break;
++        }
++    }
++    fprintf(stderr, "[pso-keymemo] %s frame=%u calls=%llu hits=%llu (%.1f%%) miss empty=%llu fp=%llu gen=%llu vp=%llu tex=%llu layout=%llu "
++            "stale=%llu bypass=%llu verified=%llu mismatch=%llu full_us=%.2f hit_us=%.2f est_saved_ms_per_frame=%.3f "
++            "gen_top=0x%04X:%u,0x%04X:%u,0x%04X:%u,0x%04X:%u\n",
++            when, g_ld_frames, calls, g_ld_pkm.n[RSX_PKM_HIT], calls ? 100.0 * (double)g_ld_pkm.n[RSX_PKM_HIT] / (double)calls : 0.0,
++            g_ld_pkm.n[RSX_PKM_MISS_EMPTY], g_ld_pkm.n[RSX_PKM_MISS_FP], g_ld_pkm.n[RSX_PKM_MISS_GEN], g_ld_pkm.n[RSX_PKM_MISS_VP],
++            g_ld_pkm.n[RSX_PKM_MISS_TEX], g_ld_pkm.n[RSX_PKM_MISS_LAYOUT], g_ld_pkm.stale, g_ld_pkm.bypass, g_ld_pkm.verified,
++            g_ld_pkm.mismatch, full_us, hit_us, saved, top[0], topn[0], top[1], topn[1], top[2], topn[2], top[3], topn[3]);
++}
+ /* KZ3 patch 2159 (RSX pass 147): RSX_TEX_EPOCH (opt-in since pass 151: unset or 0 off, 1 on, verify = recompute and count). The per-unit texture
+  * registers decode through a cache keyed by the dispatcher's per-unit epoch (rsx_tex_epoch.h); the texture loop adds a
+  * per-unit binding row on top (g_ld_te, below). The diagnostics that read or rewrite units inside the loop keep the full
+@@ -10938,6 +11016,111 @@
+         else if (texture.enabled && texture.dimension == 3)
+             cube_mask |= 1u << (16 + unit);
+     }
++    /* Texel-addressed (RSX_TEX_FMT_UNNORM) units need their coordinates divided
++     * by the texture size in the shader -- D3D12 has no unnormalised addressing
++     * mode. The divisor is baked into the HLSL, so the sizes are part of the
++     * PSO identity and must be in the key. (Patch 2215: computed here, ahead of
++     * the key memo check, instead of after the program hashes; it reads only
++     * texture state, zetas and surfaces, which nothing in between changes.) */
++    u32 unnorm_mask = 0;
++    u32 unnorm_dim[16][3] = {{0}};
++    for (u32 uu = 0; uu < 16; uu++) {
++        if (!((fp_units >> uu) & 1u)) continue;   /* patch 2042 */
++        rsx_dsp_texture ut; ld_tex_get(uu, &ut);   /* patch 2159 */
++        if (!ut.enabled || !(ut.format & TEX_FMT_UNNORM)) continue;
++        if (!ut.width || !ut.height) continue;
++        unnorm_mask |= 1u << uu;
++        unnorm_dim[uu][0] = ut.width;
++        unnorm_dim[uu][1] = ut.height;
++        /* Patch 2021: a unit that binds a zeta snapshot (patch 2011) reads
++         * the host depth resource, which is as large as the biggest pass that
++         * used that zeta offset (KZ3: the 1408x1408 shadow map and the
++         * 640x360 half-resolution depth share 0x2980000). Texel coordinates
++         * then address that resource, so divide by its size, not by the
++         * texture's: 640x360 texels sit in its top-left corner, as in VRAM. */
++        if (ld_shader_zalias_kind(&ut) != ZALIAS_NONE) {   /* patch 2059: only when the zeta is bound */
++            const int zi = zdepth_index_at(ut.location, ut.offset);
++            if (zi >= 0 && g.zdepths[zi].snapshot &&
++                g.zdepths[zi].snapshot_w >= ut.width &&
++                g.zdepths[zi].snapshot_h >= ut.height &&
++                !ld_no_zalias_unnorm_fix() && !ld_zwin_on()) {   /* patch 2063: the window is the texture's size */
++                unnorm_dim[uu][0] = g.zdepths[zi].snapshot_w;
++                unnorm_dim[uu][1] = g.zdepths[zi].snapshot_h;
++            }
++        }
++    }
++    /* Patch 2215 (KZ3_PSO_KEYMEMO): reuse the key and the pipeline index when no key input changed (header above
++     * ld_pkm_mode). pkm_rec = this draw's inputs were filled; the full path records them once it found the pipeline. */
++    const int pkm = ld_pkm_mode();
++    int pkm_rec = 0, pkm_pred = 0;
++    rsx_pkm_in pkm_in;
++    const long long pkm_t0 = (pkm && rsx_perf_walk_on()) ? rsx_perf_now() : 0;
++    if (pkm) {
++        if (g_pt.out_on || (pm && pm->verify)) { g_ld_pkm.bypass++; g_ld_pkm.valid = 0; }
++        else {
++            memset(&pkm_in, 0, sizeof pkm_in);
++            pkm_in.gen = g.rsx.pso_gen;
++            pkm_in.vp_start = start; pkm_in.vp_instrs = vp_instrs; pkm_in.pv = (u64)(uintptr_t)pv;
++            pkm_in.fp_loc = fp_loc; pkm_in.fp_off = fp_off; pkm_in.fp_size = fp_size; pkm_in.pf = (u64)(uintptr_t)pf;
++            pkm_in.fp_units = fp_units; pkm_in.fp_ctrl = fp_ctrl; pkm_in.fp_hmode = ld_fp_constants_buffered() ? 1u : 2u;
++            pkm_in.cube_mask = cube_mask; pkm_in.shadow_mask = shadow_mask; pkm_in.argb_mask = argb_mask;
++            pkm_in.unnorm_mask = unnorm_mask; pkm_in.gamma_mask = gamma_mask;
++            pkm_in.lay_on = masked_layout != NULL;
++            if (masked_layout) { pkm_in.lay_mask = masked_layout->mask; pkm_in.lay_stride = masked_layout->stride; }
++            pkm_in.packed = packed_payload;
++            for (u32 uu = 0; uu < 16; uu++) { pkm_in.unnorm_dim[uu][0] = unnorm_dim[uu][0]; pkm_in.unnorm_dim[uu][1] = unnorm_dim[uu][1]; }
++            memcpy(pkm_in.argb_remap, argb_remap, sizeof pkm_in.argb_remap);
++            memcpy(pkm_in.shadow_zfunc, shadow_zfunc, sizeof pkm_in.shadow_zfunc);
++            pkm_rec = 1;
++            const int why = rsx_pkm_classify(&g_ld_pkm.in, g_ld_pkm.valid, &pkm_in, fp_same);
++            g_ld_pkm.n[why]++;
++            if (why == RSX_PKM_MISS_GEN) g_ld_pkm.gen_m[(g.rsx.pso_gen_m >> 2) & (RSX_PKM_NREGS - 1u)]++;
++            if (why == RSX_PKM_HIT && pkm == 2) pkm_pred = 1;
++            else if (why == RSX_PKM_HIT && !(g_ld_pkm.idx < g.n_psos && g.psos[g_ld_pkm.idx].key == g_ld_pkm.key))
++                g_ld_pkm.stale++;   /* the cache was released (it only appends otherwise): checked before any hit-path work,
++                                     * so the full path below runs once, with no double-counted timer or constant collection */
++            else if (why == RSX_PKM_HIT) {
++                LDW_ADD(RSX_PERF_W_PSO_UNITS_T, gp_t1);
++                LDW_T0(gp_t2m);
++                { LD_FX_T0(fx);   /* the FP constants stay per draw (patch 2125 counters as in the full path) */
++                if ((pf ? rsx_pm_fp_consts(pm, pf, fp_uc, &g.fp_constants) : rsx_fp_collect_constants(
++                        fp_uc, fp_size, &g.fp_constants)) < 0) {
++                    g_ld_pkm.valid = 0;
++                    LD_PSO_BAIL("fragment program constant collection failed");
++                    return NULL;
++                }
++                if (fx) { rsx_perf_add(RSX_PERF_X_FPCC_T, rsx_perf_now() - fx); rsx_perf_add(RSX_PERF_X_FPCC_N, 1); } }
++                g.fp_alpha_ref = g_ld_pkm.fp_alpha_ref;   /* alpha ref register + surface format: covered by pso_gen */
++                g_ld_current_pso.valid = 1;
++                g_ld_current_pso.key = g_ld_pkm.key;
++                g_ld_current_pso.vp_hash = g_ld_pkm.vp_h;
++                g_ld_current_pso.vp_start = start;
++                g_ld_current_pso.vp_instrs = vp_instrs;
++                g_ld_current_pso.fp_location = fp_loc;
++                g_ld_current_pso.fp_offset = fp_off;
++                g_ld_current_pso.fp_size = fp_size;
++                g_ld_current_pso.fp_control = fp_ctrl;
++                g_ld_current_pso.cube_mask = cube_mask;
++                g_ld_current_pso.vtex_mask = g_ld_pkm.vtex_mask;
++                g_ld_current_pso.txl_mask = g_ld_pkm.txl_mask;
++                g_ld_current_pso.input_mask = masked_layout ? masked_layout->mask : 0xFFFFu;
++                g_ld_current_pso.input_stride = masked_layout && packed_payload ? masked_layout->stride : VERT_STRIDE;
++                g_ld_current_pso.packed_offsets = masked_layout && packed_payload;
++                LDW_ADD(RSX_PERF_W_PSO_KEY_T, gp_t2m);
++                LDW_T0(gp_t3m);
++                ld_pl_drain();   /* patch 2031 */
++                ld_apso_drain();   /* patch 2048 */
++                const u32 i = g_ld_pkm.idx;   /* checked against the cache above; the drains only append (2031 refuses
++                                                 * duplicates, the 2048 merge fills pso/pending in place), so it still holds */
++                if (g.psos[i].preloaded) { if (g.psos[i].preloaded == 2) g_pt.used++; g.psos[i].preloaded = 0; g_ld_pl_used++; }
++                LDW_ADD(RSX_PERF_W_PSO_FIND_T, gp_t3m);
++                if (pkm_t0) { g_ld_pkm.hit_t += (unsigned long long)(rsx_perf_now() - pkm_t0); g_ld_pkm.hit_n++; }
++                if (g.psos[i].pending) return ld_apso_await(i, packed_payload);   /* RSX pass 57: wait, never skip */
++                return g.psos[i].pso;
++            }
++            g_ld_pkm.valid = 0;   /* recorded again only when the full path finds its pipeline */
++        }
++    }
+     const u32 vtex_mask = vertex_texture_mask();
+     /* Patch 2055 (PR #304): SET_SHADER_PACKER output sRGB, default on, LD_SRGB_OUT=0 off. Part of the PSO key (baked in the HLSL). */
+     static int srgb_sw = -1;
+@@ -11040,37 +11223,6 @@
+     }
+     const u64 kl_fp = key;   /* patch 2042: LD_PSO_KEYLOG component */
+     const u32 fp_ctrl_key = fp_ctrl & 0x4Eu;   /* the key tail's value, for the keylog */
+-    /* Texel-addressed (RSX_TEX_FMT_UNNORM) units need their coordinates divided
+-     * by the texture size in the shader -- D3D12 has no unnormalised addressing
+-     * mode. The divisor is baked into the HLSL, so the sizes are part of the
+-     * PSO identity and must be in the key. */
+-    u32 unnorm_mask = 0;
+-    u32 unnorm_dim[16][3] = {{0}};
+-    for (u32 uu = 0; uu < 16; uu++) {
+-        if (!((fp_units >> uu) & 1u)) continue;   /* patch 2042 */
+-        rsx_dsp_texture ut; ld_tex_get(uu, &ut);   /* patch 2159 */
+-        if (!ut.enabled || !(ut.format & TEX_FMT_UNNORM)) continue;
+-        if (!ut.width || !ut.height) continue;
+-        unnorm_mask |= 1u << uu;
+-        unnorm_dim[uu][0] = ut.width;
+-        unnorm_dim[uu][1] = ut.height;
+-        /* Patch 2021: a unit that binds a zeta snapshot (patch 2011) reads
+-         * the host depth resource, which is as large as the biggest pass that
+-         * used that zeta offset (KZ3: the 1408x1408 shadow map and the
+-         * 640x360 half-resolution depth share 0x2980000). Texel coordinates
+-         * then address that resource, so divide by its size, not by the
+-         * texture's: 640x360 texels sit in its top-left corner, as in VRAM. */
+-        if (ld_shader_zalias_kind(&ut) != ZALIAS_NONE) {   /* patch 2059: only when the zeta is bound */
+-            const int zi = zdepth_index_at(ut.location, ut.offset);
+-            if (zi >= 0 && g.zdepths[zi].snapshot &&
+-                g.zdepths[zi].snapshot_w >= ut.width &&
+-                g.zdepths[zi].snapshot_h >= ut.height &&
+-                !ld_no_zalias_unnorm_fix() && !ld_zwin_on()) {   /* patch 2063: the window is the texture's size */
+-                unnorm_dim[uu][0] = g.zdepths[zi].snapshot_w;
+-                unnorm_dim[uu][1] = g.zdepths[zi].snapshot_h;
+-            }
+-        }
+-    }
+     ld_xl_in xi;   /* patch 2071 */
+     xi.vp_uc = vp_uc; xi.vp_instrs = vp_instrs; xi.vp_start = start; xi.layout = masked_layout; xi.vtex_mask = vtex_mask;
+     xi.fp_uc = fp_uc; xi.fp_size = fp_size; xi.fp_ctrl = fp_ctrl; xi.cube_mask = cube_mask; xi.rs = &rs;
+@@ -11088,6 +11240,17 @@
+     }
+     u64 kl_pre_rs = 0;
+     key = ld_pso_key_tail(key, &xi, packed_payload, &kl_pre_rs);   /* patch 2071: shared with the prewarm */
++    if (pkm_pred) {   /* patch 2215, KZ3_PSO_KEYMEMO=2: everything the memo would have reused must match the full build */
++        g_ld_pkm.verified++;
++        if (key != g_ld_pkm.key || vp_h != g_ld_pkm.vp_h || vtex_mask != g_ld_pkm.vtex_mask || txl_mask != g_ld_pkm.txl_mask ||
++            memcmp(&g.fp_alpha_ref, &g_ld_pkm.fp_alpha_ref, sizeof g.fp_alpha_ref)) {
++            if (++g_ld_pkm.mismatch <= 16)
++                fprintf(stderr, "[pso-keymemo] verify MISMATCH #%llu frame=%u key %016llx/%016llx vp_h %d vtex %d txl %d aref %d "
++                        "fp %u:0x%08X vp %u gen_m 0x%04X\n", g_ld_pkm.mismatch, g_ld_frames, (unsigned long long)key,
++                        (unsigned long long)g_ld_pkm.key, vp_h != g_ld_pkm.vp_h, vtex_mask != g_ld_pkm.vtex_mask,
++                        txl_mask != g_ld_pkm.txl_mask, g.fp_alpha_ref != g_ld_pkm.fp_alpha_ref, fp_loc, fp_off, start, g.rsx.pso_gen_m);
++        }
++    }
+ #if defined(YZ_PERF_PROFILE)
+     ld_profile_note_fp_variants(
+         fp_uc, fp_size, fp_ctrl_key, cube_mask, &rs);
+@@ -11129,6 +11292,12 @@
+ #if defined(YZ_PERF_PROFILE)
+             g_ld_profile.total.pso_hits++;
+ #endif
++            if (pkm_rec) {   /* patch 2215: remember what this draw's inputs resolved to */
++                if (pkm_pred && i != g_ld_pkm.idx && key == g_ld_pkm.key) g_ld_pkm.mismatch++;
++                g_ld_pkm.in = pkm_in; g_ld_pkm.valid = 1; g_ld_pkm.key = key; g_ld_pkm.idx = i; g_ld_pkm.vp_h = vp_h;
++                g_ld_pkm.vtex_mask = vtex_mask; g_ld_pkm.txl_mask = txl_mask; g_ld_pkm.fp_alpha_ref = g.fp_alpha_ref;
++                if (pkm_t0) { g_ld_pkm.full_t += (unsigned long long)(rsx_perf_now() - pkm_t0); g_ld_pkm.full_n++; }
++            }
+             if (g.psos[i].preloaded) { if (g.psos[i].preloaded == 2) g_pt.used++; g.psos[i].preloaded = 0; g_ld_pl_used++; }
+             LDW_ADD(RSX_PERF_W_PSO_FIND_T, gp_t3);
+             if (g.psos[i].pending) return ld_apso_await(i, packed_payload);   /* RSX pass 57: wait, never skip */
+diff --git a/libs/video/rsx_pso_keymemo.h b/libs/video/rsx_pso_keymemo.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_pso_keymemo.h
+@@ -0,0 +1,111 @@
++/* KZ3 patch 2215 (walker plan W3, re-scoped): pipeline-key memo, KZ3_PSO_KEYMEMO (default off).
++ *
++ * Pure, platform-neutral parts shared by rsx_dispatch.c, rsx_live_draw.c and the host test tools/smoke/test_pso_keymemo.c:
++ *
++ *  1. The QUIET method list: register stores that can never change the PSO key. Every other register store that changes
++ *     a value (or is the first write of that register: decode_render_state reads seen[]) bumps rsx_dispatch.pso_gen.
++ *     A deny list instead of an allow list on purpose: a register missing here only costs memo hits, never a stale key.
++ *     A range belongs here only when nothing in get_pso's key region reads it (the host test greps those reads from
++ *     rsx_live_draw.c / rsx_dispatch.c and fails when one falls in a quiet range). Texture units (0x1A00 blocks, SIZE1)
++ *     are quiet because get_pso recomputes every texture-derived key input (unit loop and unnorm loop) per draw and
++ *     compares the results in rsx_pkm_in.
++ *  2. rsx_pkm_in: every key input that is NOT covered by pso_gen, filled per draw; the memo hits only when the whole
++ *     struct is byte-equal to the one recorded with the remembered key (memset before filling, so padding compares).
++ *
++ * RSX_PKM_BROKEN (host test negative control only): makes the blend source factor (a key input) quiet. */
++#ifndef RSX_PSO_KEYMEMO_H
++#define RSX_PSO_KEYMEMO_H
++
++#include <stdint.h>
++#include <string.h>
++
++#define RSX_PKM_NREGS (0x10000u / 4u)
++
++typedef struct rsx_pkm_range { uint32_t lo, hi; } rsx_pkm_range;   /* byte method addresses, [lo, hi) */
++
++static const rsx_pkm_range rsx_pkm_quiet[] = {
++    { 0x0100u, 0x0104u },   /* NV4097 NOP */
++    { 0x031Cu, 0x0320u },   /* BLEND_COLOR (dynamic OMSetBlendFactor) */
++    { 0x0334u, 0x0338u },   /* STENCIL_FUNC_REF (dynamic OMSetStencilRef) */
++    { 0x0354u, 0x0358u },   /* BACK_STENCIL_FUNC_REF */
++    { 0x037Cu, 0x0380u },   /* BLEND_COLOR2 */
++    { 0x0384u, 0x038Cu },   /* DEPTH_BOUNDS_MIN / MAX (dynamic; the enable 0x0380 stays loud) */
++    { 0x08C0u, 0x08C8u },   /* SCISSOR_HORIZONTAL / VERTICAL */
++    { 0x0A00u, 0x0A08u },   /* VIEWPORT_HORIZ / VERT */
++    { 0x0A20u, 0x0A40u },   /* VIEWPORT_TRANSLATE / SCALE */
++    { 0x0B80u, 0x0C00u },   /* transform program upload window (rsx_dispatch bumps pso_gen when vp[] changes) */
++    { 0x1680u, 0x16C0u },   /* vertex array offsets */
++    { 0x1714u, 0x1718u },   /* vertex cache invalidate */
++    { 0x1738u, 0x1780u },   /* vertex data base, element base, vertex array formats (layout reaches get_pso as a parameter) */
++    { 0x1800u, 0x1804u },   /* GET_REPORT */
++    { 0x1808u, 0x180Cu },   /* BEGIN_END */
++    { 0x1814u, 0x1828u },   /* DRAW_ARRAYS, INLINE_ARRAY, index array offset/format, DRAW_INDEX_ARRAY */
++    { 0x1840u, 0x1880u },   /* texture SIZE1 (control3), per draw in get_pso */
++    { 0x1A00u, 0x1C00u },   /* texture unit blocks, per draw in get_pso */
++    { 0x1C00u, 0x1D00u },   /* VERTEX_DATA4F (current attribute values) */
++    { 0x1D6Cu, 0x1D74u },   /* semaphore offset / back-end write release */
++    { 0x1D8Cu, 0x1D98u },   /* clear values, CLEAR_SURFACE */
++    { 0x1E9Cu, 0x1EA0u },   /* transform program upload slot */
++    { 0x1EFCu, 0x1F80u },   /* transform constant slot + upload window */
++#if defined(RSX_PKM_BROKEN)
++    { 0x0314u, 0x0318u },   /* NEGATIVE CONTROL: BLEND_SFACTOR is a key input */
++#endif
++};
++
++static inline int rsx_pkm_is_quiet(uint32_t method)
++{
++    for (uint32_t i = 0; i < sizeof rsx_pkm_quiet / sizeof rsx_pkm_quiet[0]; i++)
++        if (method >= rsx_pkm_quiet[i].lo && method < rsx_pkm_quiet[i].hi) return 1;
++    return 0;
++}
++
++/* bits[idx >> 5] bit (idx & 31) set = a changed store to register idx (method idx * 4) bumps pso_gen. */
++static inline void rsx_pkm_build(uint32_t bits[RSX_PKM_NREGS / 32u])
++{
++    for (uint32_t idx = 0; idx < RSX_PKM_NREGS; idx++) {
++        if (rsx_pkm_is_quiet(idx * 4u)) bits[idx >> 5] &= ~(1u << (idx & 31u));
++        else bits[idx >> 5] |= 1u << (idx & 31u);
++    }
++}
++static inline int rsx_pkm_bit(const uint32_t* bits, uint32_t idx)
++{
++    return (int)((bits[idx >> 5] >> (idx & 31u)) & 1u);
++}
++
++/* Key inputs pso_gen does not cover (get_pso fills it after the unit loop). */
++typedef struct rsx_pkm_in {
++    uint32_t gen;                           /* rsx_dispatch.pso_gen */
++    uint32_t vp_start, vp_instrs;
++    uint32_t fp_loc, fp_off, fp_size;
++    uint32_t fp_units, fp_ctrl, fp_hmode;
++    uint32_t cube_mask, shadow_mask, argb_mask, unnorm_mask;
++    uint32_t lay_on, lay_mask, lay_stride;
++    int32_t packed;
++    uint32_t pad0;
++    uint64_t gamma_mask;
++    uint64_t pv, pf;                        /* rsx_pm entries (patch 2163) as integers, 0 without the memo table */
++    uint32_t unnorm_dim[16][2];
++    uint16_t argb_remap[16];
++    uint8_t shadow_zfunc[16];
++} rsx_pkm_in;
++
++/* Why a memo lookup missed (counter index). */
++enum { RSX_PKM_HIT = 0, RSX_PKM_MISS_EMPTY, RSX_PKM_MISS_FP, RSX_PKM_MISS_GEN, RSX_PKM_MISS_VP,
++       RSX_PKM_MISS_TEX, RSX_PKM_MISS_LAYOUT, RSX_PKM_MISS_N };
++
++/* fp_same: the pre stage proved the fragment program bytes equal to its memo (rsx_pm entry or g_ld_fpm). Without that
++ * proof the bytes may have changed with no register write, so the memo never hits. */
++static inline int rsx_pkm_classify(const rsx_pkm_in* m, int m_valid, const rsx_pkm_in* c, int fp_same)
++{
++    if (!m_valid) return RSX_PKM_MISS_EMPTY;
++    if (!memcmp(m, c, sizeof *c)) return fp_same ? RSX_PKM_HIT : RSX_PKM_MISS_FP;
++    if (!fp_same || m->fp_loc != c->fp_loc || m->fp_off != c->fp_off || m->fp_size != c->fp_size || m->pf != c->pf ||
++        m->fp_units != c->fp_units || m->fp_ctrl != c->fp_ctrl || m->fp_hmode != c->fp_hmode) return RSX_PKM_MISS_FP;
++    if (m->gen != c->gen) return RSX_PKM_MISS_GEN;
++    if (m->vp_start != c->vp_start || m->vp_instrs != c->vp_instrs || m->pv != c->pv) return RSX_PKM_MISS_VP;
++    if (m->lay_on != c->lay_on || m->lay_mask != c->lay_mask || m->lay_stride != c->lay_stride || m->packed != c->packed)
++        return RSX_PKM_MISS_LAYOUT;
++    return RSX_PKM_MISS_TEX;
++}
++
++#endif /* RSX_PSO_KEYMEMO_H */

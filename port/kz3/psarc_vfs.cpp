@@ -52,6 +52,7 @@ extern "C" int (*g_ps3_fs_stat_hook)(const char* guest_path);     /* runtime/ppu
 extern "C" int stbi_zlib_decode_buffer(char* obuffer, int olen, const char* ibuffer, int ilen); /* stb_image, in the runtime */
 #include "kz3_splitfile.h"                               /* port/vfs: data_ps3.psarc.666NN parts read as one file (issue 4) */
 #include "kz3_overlay.h"                                   /* port/vfs: 1.14 update layers */
+#include "kz3_psarc_par.h"                                 /* port/vfs: KZ3_PSARC_PAR block-parallel inflate (RE-08) */
 extern "C" const char* edat_resolve(const char* host_path, char* buf, size_t cap);   /* libs/filesystem/edat.c */
 extern "C" void edat_set_cache_dir(const char* dir);                                 /* patch 5002 */
 extern "C" void edat_add_klicensee(const uint8_t klic[16]);                          /* patch 5001 */
@@ -150,11 +151,31 @@ std::string lower(std::string s)
     return s;
 }
 
-/* Inflate entry `idx` into memory. Caller holds g_arc.lock (the FILE* is shared). */
-bool read_entry(size_t idx, std::vector<uint8_t>& out)
+/* A byte vector whose resize leaves new bytes uninitialised: the parallel path fills every byte itself, and zeroing a
+ * 184 MB entry first would cost about 50 ms. The serial path only uses reserve/insert, which this does not change. */
+template <class T> struct NoInitAlloc : std::allocator<T> {
+    template <class U> struct rebind { typedef NoInitAlloc<U> other; };
+    NoInitAlloc() = default;
+    template <class U> NoInitAlloc(const NoInitAlloc<U>&) {}
+    template <class U> void construct(U* p) { ::new ((void*)p) U; }
+    template <class U, class... A> void construct(U* p, A&&... a) { ::new ((void*)p) U(std::forward<A>(a)...); }
+};
+typedef std::vector<uint8_t, NoInitAlloc<uint8_t>> Bytes;
+
+/* Inflate entry `idx` into memory. Caller holds g_arc.lock (the FILE* is shared). With KZ3_PSARC_PAR the blocks are
+ * inflated on a worker pool (port/vfs/kz3_psarc_par.h), same bytes; any anomaly reruns the serial walk below. */
+bool read_entry(size_t idx, Bytes& out)
 {
     const Entry& e = g_arc.entries[idx];
     out.clear();
+    if (const int w = kz3_psarc_par_workers()) {
+        out.resize((size_t)e.size);
+        const int r = kz3_psarc_par_read(g_arc.f, e.offset, g_arc.blocks.data(), g_arc.blocks.size(), e.block,
+                                         g_arc.block_size, e.size, stbi_zlib_decode_buffer, w, out.data());
+        if (r == KZ3_PSARC_PAR_OK) return true;
+        out.clear();
+        if (r == KZ3_PSARC_PAR_ERROR) return false;
+    }
     out.reserve((size_t)e.size);
     if (kz3_sf_seek(g_arc.f, (int64_t)e.offset) != 0) return false;
     std::vector<uint8_t> in(g_arc.block_size);
@@ -262,7 +283,7 @@ void miss_hook(char* path, size_t cap)
     const long long q_locked = att ? attrib_qpc() : 0;
     bool inflated = false;
     if (stat(host.c_str(), &st) != 0) {
-        std::vector<uint8_t> data;
+        Bytes data;
         if (!read_entry(it->second, data)) {
             fprintf(stderr, "[psarc] read FAILED for %s\n", g_arc.names[it->second].c_str());
             return;
@@ -374,7 +395,7 @@ extern "C" int kz3_psarc_vfs_init(const char* archive, const char* cache_dir)
         for (unsigned k = 0; k < w; k++) v = v << 8 | toc[j + k];
         g_arc.blocks.push_back(v);
     }
-    std::vector<uint8_t> man;
+    Bytes man;
     if (!read_entry(0, man)) { fprintf(stderr, "[psarc] cannot read the manifest\n"); return -1; }
     g_arc.names.assign(1, std::string());
     std::string cur;
@@ -468,6 +489,8 @@ extern "C" int kz3_psarc_vfs_init(const char* archive, const char* cache_dir)
         cfg.native_patch = g_native_patch ? 1 : 0;
         if (g_native_patch) fprintf(stderr, "[overlay] KZ3_NATIVE_PATCH=1: FIOS's patch layer composes the .pspatch files, the host applies none\n");
         cfg.inflate = stbi_zlib_decode_buffer;
+        cfg.par_read = kz3_psarc_par_read;
+        cfg.par_workers = kz3_psarc_par_workers();
         cfg.edat_resolve = edat_resolve;
         g_overlay_on = kz3_overlay_init(&cfg) == 0;
         /* The game registers the update archive's key only from FIOS's media executor (1.14 0xE1AB2C), which the port

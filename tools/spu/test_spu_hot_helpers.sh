@@ -9,7 +9,7 @@ H="${SPU_HDR:-$P/runtime/spu}"   # SPU_HDR=DIR tests other spu_helpers.h/spu_con
 for v in "sse41:-msse4.1" "base:" "fma:-msse4.1 -mfma"; do
   n="${v%%:*}"; f="${v#*:}"
   gcc -std=gnu17 -O2 -w -ffp-contract=off $f -I "$H" -I "$P/include" -I "$P/runtime/spu" -I "$P/runtime/platform" \
-      -o "$O/t_hot_$n" "$ROOT/tools/spu/test_spu_hot_helpers.c" -lm 2>&1 | grep -m5 error
+      -o "$O/t_hot_$n" "$ROOT/tools/spu/test_spu_hot_helpers.c" "$P/runtime/spu/tests/spu_gate_stubs.c" -lm 2>&1 | grep -m5 error
   echo "== $n"; "$O/t_hot_$n" 2>/dev/null || rc=1
 done
 exit $rc

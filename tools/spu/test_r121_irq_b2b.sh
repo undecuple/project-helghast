@@ -70,6 +70,6 @@ int main(void)
 C
 INC=(-I "$T/runtime/spu" -I "$T/include" -I "$T/runtime")
 ${CC:-cc} -std=gnu17 -O1 -w -fno-strict-aliasing -msse4.1 -mfma "${INC[@]}" -o "$OUT/t" "$OUT/main.c" \
-    "$T/runtime/spu/spu_drain.c" "$T/runtime/spu/spu_interp.c" -lm >"$OUT/b.log" 2>&1 ||
+    "$T/runtime/spu/spu_drain.c" "$T/runtime/spu/spu_interp.c" "$T/runtime/spu/tests/spu_gate_stubs.c" -DSPU_GATE_STUBS_NO_IRQWAIT -lm >"$OUT/b.log" 2>&1 ||
   { echo "FAIL build: $(grep -m2 -E 'error|undefined' "$OUT/b.log" | cut -c1-200)"; exit 1; }
 if r="$("$OUT/t")"; then echo "PASS $r"; echo "== test_r121_irq_b2b: PASS"; else echo "FAIL $r"; echo "== test_r121_irq_b2b: FAIL"; exit 1; fi

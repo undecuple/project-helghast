@@ -1,0 +1,331 @@
+KZ3 patch 2232 (W7 texture part, wf-1124): KZ3_TEX_BLOCK_POOL (default 0 = off; 1 = skip SRV writes that would put the same descriptor bytes into a texture-cache slot; 2 = also give the 8x8 LightProbe blocks their own LRU slice of the texture cache). Mode 1: byte-identical by construction. Mode 2: identical only if no cached texture is written untracked (below); it can show different texels otherwise. NOT run in the game.
+
+Why this and not KZ3_TEX_WORKER (read from the code and the series 1124e log the baseline log, NOT measured in a run of this patch): patch 2218's "serial% tex" (19.75 % of 1,636 groups a flip) counts draw groups that record a texture upload inline, not a wait. The texture lookup runs in sink_end_impl's unit loop for the draw being recorded now, so a texture handed to a worker would be waited on by the same draw: ~0-1 jobs in flight, no overlap. The hash (2.21 ms/frame) is already at memory speed and is patch 2219's business (KZ3_TEX_GEN_SKIP); the decode is mostly a copy into the upload ring that must stay in command order. The texture cost that is not hashing is the K4 LightProbe block ring (patch 2075 notes): ~200 new cache entries a frame, 96 % of them 8x8 W16Z16Y16X16_FLOAT blocks in main memory, 255 evictions a frame from the full 8,192-entry cache.
+
+Cause addressed: (1) every block that recycles the LRU victim's resource (patch 2075: same format and size, so create_texture_mipped copies into the victim's resource) then rewrote the slot's SRV with the same resource and the same view inputs: a CreateShaderResourceView and a g_srv_desc_gen++ that invalidates every patch-2045 SRV-table memo entry, ~193 times a frame (estimate from [tex-hash] recycle counts). (2) the moving block ring shares one LRU with every other texture, so it pushes general textures out of the cache and they are decoded again.
+
+Change: rsx_tex_block.h (new, pure): a per-slot view record (resource pointer, format, remap, cubemap, dimension, raw_argb: every input write_texture_srv reads; the default-view branch reads the resource's own description, a property of the same resource), a two-list LRU partition (general / block, rsx_lpb_is_block) with a quota of 2,048 block entries, and a 4,096-slot table of recently evicted general keys. rsx_live_draw.c: write_texture_srv returns early when the slot's record equals the new inputs (mode >= 1), otherwise records them and writes as before; the record array is cleared when the CPU SRV heap is created and at teardown. Mode 2: texture_srv_slot_new picks the victim per kind (a block takes the block list's LRU entry once that list holds its quota, a general miss takes the general list's LRU entry unless the block list is over its quota), and moves the victim to its new key's list only when the decode succeeded (a failed decode leaves the old entry in place, as the serial path does); texture_srv_slot_entry touches the entry's own list. Mode 2 needs LD_TEX_RECYCLE (default on); with LD_TEX_RECYCLE=0 it runs as 1. Mode 1 keeps the single LRU and only counts. Counters every 256 frames with [tex-hash] (RSX_PERF on): [tex-block] mode new (block entries created) inplace (of those, into the victim's resource) srv_skip gen_evicted_by_block (a block's victim was a general entry: mode 1 all such, mode 2 only beyond the quota fill, which must stay 0) steal (mode 2 quota fill) recreate (general keys created again within 64 frames of their eviction) blocks general (entries per kind).
+
+Not done from the design: part (b), the fp16 decode straight into the upload ring. Patch 2217 already moved decode_guest_texture_float's level buffers from malloc/free into a per-scratch arena (rsx_ta_alloc), so the remaining saving is one 512-byte memcpy per block, not worth a second upload path in create_texture_mipped.
+
+Why mode 1 is byte-identical: the skipped write would have produced the same descriptor bytes in the same CPU slot (the record holds the inputs of the last write actually done to that slot; srv_cpu(SRV_TEXTURE_BASE + i) is written only by write_texture_srv), so every later CopyDescriptors and every SRV-table memo hit copies the bytes serial would have copied; not bumping g_srv_desc_gen is correct because no descriptor changed. Mode 1 keeps the serial victim order, so the set of cached entries is unchanged too. Why mode 2 is NOT identical by construction: the partition changes which entries stay cached, and a cached entry is re-hashed only when ld_tex_hash_due says so, while an evicted-and-recreated one is always decoded fresh from guest memory. With the default LD_TEX_CLEAN=1 a quiet general entry that serial would have evicted (block churn) and decoded fresh at its next bind stays cached under mode 2 and is skipped until the 30-frame net (LD_TEX_CLEAN_PERIOD_DEFAULT); a location-0 texture >= 64 KB with quiet >= 4 is hashed only every LD_TEX_HASH_SPAN_DEFAULT (4) frames. If anything writes such a texture's memory without being tracked, mode 2 shows older texels for up to ~30 (location 1) or 3 (location 0) frames where off shows new ones. The reverse also happens: blocks recycle within a 2,048-entry slice instead of the whole 8,192-entry cache, so they are decoded fresh sooner than off. ASSUMPTION: no texture is written untracked; the LD_TEX_CLEAN=2 check mode found miss 0 in 76,105 checks in a check run, but that was the check mode under the old eviction order, not the default settings with mode 2. Before mode 2 is called output-neutral, its A/B must run with KZ3_TEX_GEN_SKIP=verify (or LD_TEX_HASH_CHECK=1) and show 0 misses; a pixel-identical screenshot is not enough, because the stale case only shows on frames where guest texture memory changes.
+
+Expected effect: NOT measured, and not estimated as a range. Mode 1 changes no miss and no decode (host model: serial misses = mode-1 misses); it saves only the CreateShaderResourceView calls of recycled blocks (~193 a frame, from [tex-hash] recycle) and whatever the patch-2045 SRV-table memo gains from fewer g_srv_desc_gen bumps; g_srv_desc_gen is also bumped by 12 ld_create_srv sites and by ring resets, so that memo gain may be close to nil. Expect mode 1 well under the 0.73 ms/frame total block cost (193 new + 81 redecoded blocks at ~2.65 us each in W0P, mostly decode work); measure it before quoting a number. Mode 2 can also save re-decodes of general entries (recreate counter) and costs earlier re-decodes of blocks. Verify in a run: [tex-block] srv_skip close to [tex-hash] recycle, mode 2 gen_evicted_by_block 0 and recreate lower than mode 1, fewer [tex-hash] evict/new entries, [perf-newtex] time down per mode, a pixel-identical screenshot against the off side, and for mode 2 the KZ3_TEX_GEN_SKIP=verify / LD_TEX_HASH_CHECK=1 miss count 0. recreate under mode 1 decides whether mode 2 is worth keeping. Host test: tools/smoke/test_tex_block_pool.sh (a model of the cache plus source checks; it executes rsx_tex_block.h, not rsx_live_draw.c, which needs D3D12; negative controls TBP_BROKEN_REMAP, TBP_BROKEN_PART, one mutation per view-predicate term, and source-check controls).
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -277,6 +277,8 @@
+ #include "rsx_first_frame.h"     /* patch 2199: "[frame] first frame presented" */
+ #include "rsx_pso_keys_hdr.h"   /* patch 2141: key file header with the translator id */
+ #include "rsx_tex_lru.h"        /* patch 2075 */
++#include "rsx_tex_block.h"      /* patch 2232 */
++static void ld_tbp_print(void);   /* patch 2232: [tex-block], printed with [tex-hash] */
+ #include "rsx_smp_index.h"      /* patch 2161 */
+ #include "rsx_texloop_split.h"   /* patch 2205 */
+ #include "rsx_pso_memo.h"       /* patch 2163 */
+@@ -4990,6 +4992,7 @@
+         g_ld_tex_inplace_n = 0;
+         g_ld_b8_direct_n = 0;
+         g_ld_argb_direct_n = 0;
++        ld_tbp_print();   /* patch 2232 */
+     }
+     if (ld_tex_clean_on() && (rsx_perf_enabled() || ld_tex_hash_check()) && (g_ld_frames % 256u) == 255u) {
+         fprintf(stderr, "[tex-clean] period=%u check=%d frame=%u skipped=%llu net=%llu checked=%llu pinned=%llu"
+@@ -5897,8 +5900,71 @@
+             zdepth_index_at(t->location, t->offset), p ? "mapped" : "unmapped", nz, tot, p ? mn : 0, mx, tot ? sum / tot : 0);
+ }
+ 
++/* KZ3 patch 2232: KZ3_TEX_BLOCK_POOL (default 0 = off; 1 = skip SRV writes that would rewrite the slot's descriptor with the same
++ * bytes; 2 = also give the 8x8 LightProbe blocks their own LRU slice of the texture cache). rsx_tex_block.h has the pure parts.
++ * The K4 block ring (patch 2075 notes) creates ~200 cache entries a frame; with the cache full each one recycles the LRU victim's
++ * resource and then wrote the SRV again with the same resource and the same view inputs: a CreateShaderResourceView and a
++ * g_srv_desc_gen bump that invalidates every patch-2045 SRV-table memo entry. Mode 2 keeps the block churn out of the general
++ * entries' LRU (victim policy in rsx_tex_block.h). Counted every 256 frames as [tex-block]. */
++#define LD_TBP_QUOTA_S "2048"
++#define LD_TBP_QUOTA 2048u   /* ASSUMPTION: 2,048 block entries hold ~10 frames of K4's ~200 new blocks a frame; not measured */
++static int g_ld_tbp_mode = -1;
++static rsx_tbp g_ld_tbp;
++static u8 g_ld_tbp_kind[MAX_TEXTURES];
++static rsx_tbp_view g_ld_tbp_view[MAX_TEXTURES];   /* the inputs each slot's descriptor was last written from */
++static rsx_tbp_recent g_ld_tbp_recent;
++static unsigned long long g_ld_tbp_new, g_ld_tbp_inplace, g_ld_tbp_srv_skip;
++static int ld_tex_recycle_on(void);
++static int ld_tbp_mode(void)
++{
++    if (g_ld_tbp_mode < 0) {
++        const char* e = getenv("KZ3_TEX_BLOCK_POOL");
++        int m = (e && e[0] >= '1' && e[0] <= '9') ? (e[0] == '1' ? 1 : 2) : 0;
++        if (m == 2 && !ld_tex_recycle_on()) {
++            fprintf(stderr, "[tex-block] KZ3_TEX_BLOCK_POOL=2 needs LD_TEX_RECYCLE (on by default); running as 1\n");
++            m = 1;
++        }
++        rsx_tbp_init(&g_ld_tbp, LD_TBP_QUOTA);
++        g_ld_tbp_mode = m;
++        if (m)
++            fprintf(stderr, "[tex-block] KZ3_TEX_BLOCK_POOL=%d: same-view SRV writes skipped%s (patch 2232)\n", m,
++                    m == 2 ? ", LightProbe blocks in their own LRU slice (quota " LD_TBP_QUOTA_S " entries)" : "");
++    }
++    return g_ld_tbp_mode;
++}
++static int ld_tbp_kind_of(const rsx_dsp_texture* t)
++{
++    return rsx_lpb_is_block(t->location, t->format, t->width, t->height, t->dimension, t->cubemap) ? RSX_TBP_BLK : RSX_TBP_GEN;
++}
++static void ld_tbp_print(void)
++{
++    if (ld_tbp_mode() <= 0) return;
++    fprintf(stderr, "[tex-block] mode=%d frame=%u new=%llu inplace=%llu srv_skip=%llu gen_evicted_by_block=%llu steal=%llu"
++                    " recreate=%llu blocks=%u general=%u\n",
++            g_ld_tbp_mode, g_ld_frames, g_ld_tbp_new, g_ld_tbp_inplace, g_ld_tbp_srv_skip, g_ld_tbp.gen_by_block, g_ld_tbp.steal,
++            g_ld_tbp_recent.recreate, g_ld_tbp.n[RSX_TBP_BLK], g_ld_tbp.n[RSX_TBP_GEN]);
++    g_ld_tbp_new = g_ld_tbp_inplace = g_ld_tbp_srv_skip = 0;
++    g_ld_tbp.gen_by_block = g_ld_tbp.steal = 0;
++    g_ld_tbp_recent.recreate = 0;
++}
++/* the cache and the CPU SRV heap start empty (device init / teardown) */
++static void ld_tbp_reset(void)
++{
++    memset(g_ld_tbp_view, 0, sizeof g_ld_tbp_view);
++    memset(g_ld_tbp_kind, 0, sizeof g_ld_tbp_kind);
++    memset(&g_ld_tbp_recent, 0, sizeof g_ld_tbp_recent);
++    rsx_tbp_init(&g_ld_tbp, LD_TBP_QUOTA);
++}
+ static void write_texture_srv(u32 index, const texcache_t* entry)
+ {
++    if (ld_tbp_mode() > 0 && index < MAX_TEXTURES) {   /* patch 2232 */
++        rsx_tbp_view* v = &g_ld_tbp_view[index];
++        if (rsx_tbp_view_same(v, entry->tex, entry->format, entry->remap, entry->cubemap, entry->dimension, entry->raw_argb)) {
++            g_ld_tbp_srv_skip++;   /* the slot already holds these descriptor bytes */
++            return;
++        }
++        rsx_tbp_view_set(v, entry->tex, entry->format, entry->remap, entry->cubemap, entry->dimension, entry->raw_argb);
++    }
+     const u32 base_fmt = entry->format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM;
+     const int compressed = base_fmt == TEX_FMT_DXT1 ||
+                            base_fmt == TEX_FMT_DXT23 ||
+@@ -6778,7 +6844,10 @@
+             }
+         }
+         entry->last_use_serial = ++g_ld_texture_use_serial;
+-        if (ld_tex_recycle_on()) rsx_tex_lru_touch(&g_ld_tex_lru, g_ld_tex_lru_link, i);   /* patch 2075 */
++        if (ld_tex_recycle_on()) {   /* patch 2075 */
++            if (g_ld_tbp_mode == 2) rsx_tbp_touch(&g_ld_tbp, g_ld_tex_lru_link, g_ld_tbp_kind, i);   /* patch 2232: its own list */
++            else rsx_tex_lru_touch(&g_ld_tex_lru, g_ld_tex_lru_link, i);
++        }
+         return entry->tex ? SRV_TEXTURE_BASE + i : SRV_WHITE;
+     }
+ }
+@@ -6792,12 +6861,18 @@
+     ID3D12Resource* evicted = NULL;
+     const int cache_was_full = g.n_textures >= MAX_TEXTURES;
+     const int recycle = ld_tex_recycle_on();   /* patch 2075 */
++    const int tbp = ld_tbp_mode();   /* patch 2232 */
++    const int tbp_kind = tbp ? ld_tbp_kind_of(t) : RSX_TBP_GEN;
+     if (!cache_was_full) {
+         index = g.n_textures++;
+-        if (recycle) rsx_tex_lru_push_front(&g_ld_tex_lru, g_ld_tex_lru_link, index);
++        if (tbp == 2) rsx_tbp_add(&g_ld_tbp, g_ld_tex_lru_link, g_ld_tbp_kind, index, tbp_kind);   /* patch 2232 */
++        else {
++            if (tbp) { g_ld_tbp_kind[index] = (u8)tbp_kind; g_ld_tbp.n[tbp_kind]++; }   /* patch 2232: counters only */
++            if (recycle) rsx_tex_lru_push_front(&g_ld_tex_lru, g_ld_tex_lru_link, index);
++        }
+     } else if (recycle) {   /* patch 2075: the LRU victim without the scan; same counters and log as below */
+         g_ld_texture_cache_full++;
+-        index = rsx_tex_lru_victim(&g_ld_tex_lru);
++        index = tbp == 2 ? rsx_tbp_victim(&g_ld_tbp, tbp_kind) : rsx_tex_lru_victim(&g_ld_tex_lru);   /* patch 2232: per kind */
+         evicted = g.textures[index].tex;
+         ld_tex_index_remove(index);
+         g_ld_texture_cache_evictions++;
+@@ -6871,7 +6946,26 @@
+             g_ld_tex_recycle_n++;   /* patch 2075: same resource, new texels; nothing to retire */
+         else if (evicted)
+             retire_texture(evicted);
+-        if (recycle && cache_was_full) rsx_tex_lru_touch(&g_ld_tex_lru, g_ld_tex_lru_link, index);   /* patch 2075 */
++        if (tbp) {   /* patch 2232 */
++            if (tbp_kind == RSX_TBP_BLK) { g_ld_tbp_new++; if (evicted && replacement.tex == evicted) g_ld_tbp_inplace++; }
++            if (cache_was_full && g_ld_tbp_kind[index] == RSX_TBP_GEN)   /* a general key leaves the cache */
++                rsx_tbp_recent_evict(&g_ld_tbp_recent, rsx_tbp_key(entry->location, entry->offset, entry->format, entry->width,
++                                     entry->height, entry->pitch, entry->remap, entry->cubemap, entry->dimension, entry->depth),
++                                     g_ld_frames);
++            if (tbp_kind == RSX_TBP_GEN)
++                (void)rsx_tbp_recent_create(&g_ld_tbp_recent, rsx_tbp_key(t->location, t->offset, t->format, t->width, t->height,
++                                            t->pitch, remap, t->cubemap, t->dimension, t->depth), g_ld_frames);
++        }
++        if (tbp == 2) {   /* patch 2232: the victim (or the new index) joins its key's list as the most recent */
++            if (cache_was_full) rsx_tbp_commit(&g_ld_tbp, g_ld_tex_lru_link, g_ld_tbp_kind, index, tbp_kind);
++        } else {
++            if (tbp && cache_was_full) {   /* patch 2232, mode 1: kind bookkeeping and counters only */
++                const int old = g_ld_tbp_kind[index];
++                if (tbp_kind == RSX_TBP_BLK && old == RSX_TBP_GEN) g_ld_tbp.gen_by_block++;
++                g_ld_tbp.n[old]--; g_ld_tbp.n[tbp_kind]++; g_ld_tbp_kind[index] = (u8)tbp_kind;
++            }
++            if (recycle && cache_was_full) rsx_tex_lru_touch(&g_ld_tex_lru, g_ld_tex_lru_link, index);   /* patch 2075 */
++        }
+         *entry = replacement;
+         ld_tex_index_insert(index);   /* patch 2033 */
+         g_ld_tsl_index = index;   /* patch 2136 */
+@@ -18756,6 +18850,7 @@
+     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+     hd.NumDescriptors = SRV_CPU_HEAP_SLOTS; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+     g.dev->lpVtbl->CreateDescriptorHeap(g.dev, &hd, &IID_ID3D12DescriptorHeap, (void**)&g.srv_cpu_heap);
++    memset(g_ld_tbp_view, 0, sizeof g_ld_tbp_view);   /* patch 2232: no slot of the new CPU heap holds a written descriptor */
+     hd.NumDescriptors = SRV_RING_TABLES * SRV_TABLE_SIZE;
+     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+     g.dev->lpVtbl->CreateDescriptorHeap(g.dev, &hd, &IID_ID3D12DescriptorHeap, (void**)&g.srv_heap);
+@@ -22324,6 +22419,7 @@
+     memset(&g, 0, sizeof(g));
+     g_ld_tex_memo_epoch++;   /* patch 2136 */
+     rsx_tex_lru_init(&g_ld_tex_lru);   /* patch 2075: the cache is empty again */
++    ld_tbp_reset();   /* patch 2232 */
+     if (dc.verts) { free(dc.verts); dc.verts = NULL; dc.cap_verts = 0; }
+     if (dc.refs) { free(dc.refs); dc.refs = NULL; dc.cap_refs = 0; }
+     if (dc.compact_verts) {
+diff --git a/libs/video/rsx_tex_block.h b/libs/video/rsx_tex_block.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_tex_block.h
+@@ -0,0 +1,143 @@
++/* KZ3 patch 2232 (KZ3_TEX_BLOCK_POOL): the pure parts of the texture-cache block pool.
++ *
++ * 1. The SRV view record. write_texture_srv builds the descriptor of cache slot i from the slot's resource and five entry
++ *    fields (format, remap, cubemap, dimension, raw_argb); for the default-view branch it reads the resource's own
++ *    description, which is a property of the same resource. The walker keeps, per slot, the record of the inputs the
++ *    descriptor was last written from. A write whose inputs equal that record (same resource pointer, same five fields)
++ *    would write the same descriptor bytes, so it can be skipped. This is what a recycled 8x8 LightProbe block does
++ *    (patch 2075: the new key is decoded into the victim's resource, same format and remap).
++ *
++ * 2. The block partition (KZ3_TEX_BLOCK_POOL=2). Two exact-LRU lists (rsx_tex_lru.h) over the same entry indices:
++ *    general entries and LightProbe blocks (rsx_lpb_is_block). A block miss on a full cache takes the block list's
++ *    least recent entry once the block list holds `quota` entries; below the quota it takes the general list's least
++ *    recent entry (the partition fills up to its quota, counted as `steal`). A general miss takes the general list's
++ *    least recent entry unless the block list is over its quota (only possible while the general list was empty).
++ *    So, once full, the ring of blocks recycles its own slice and never pushes general textures out.
++ *    Victim choice is a peek; rsx_tbp_commit moves the index to the list of its new key only when the decode succeeded
++ *    (a failed decode leaves the old entry where it was, as the serial path does).
++ *
++ * 3. The recreate table: a 4096-slot direct-mapped table of general keys evicted in the last frames, to count general
++ *    keys created again within RSX_TBP_RECENT frames of their eviction (the cost the partition is meant to remove).
++ *
++ * Pure C, no allocation, no locking (the walker thread owns the cache). Host test: tools/smoke/test_tex_block_pool.sh. */
++#ifndef RSX_TEX_BLOCK_H
++#define RSX_TEX_BLOCK_H
++
++#include <stdint.h>
++#include <string.h>
++#include "rsx_tex_lru.h"
++
++/* ---- 1. SRV view record ---- */
++typedef struct {
++    const void* tex;   /* the resource the descriptor names (NULL = no valid record) */
++    uint32_t format, remap, cubemap, dimension, raw_argb;
++} rsx_tbp_view;
++
++static inline void rsx_tbp_view_set(rsx_tbp_view* v, const void* tex, uint32_t format, uint32_t remap, uint32_t cubemap,
++                                    uint32_t dimension, uint32_t raw_argb)
++{
++    v->tex = tex; v->format = format; v->remap = remap; v->cubemap = cubemap; v->dimension = dimension; v->raw_argb = raw_argb;
++}
++/* 1 = a write with these inputs would produce the descriptor the slot holds now */
++static inline int rsx_tbp_view_same(const rsx_tbp_view* v, const void* tex, uint32_t format, uint32_t remap, uint32_t cubemap,
++                                    uint32_t dimension, uint32_t raw_argb)
++{
++#ifdef TBP_BROKEN_REMAP
++    (void)remap;   /* control: the predicate ignores the remap */
++#endif
++    return v->tex != 0 && v->tex == tex && v->format == format &&
++#ifndef TBP_BROKEN_REMAP
++           v->remap == remap &&
++#endif
++           v->cubemap == cubemap && v->dimension == dimension && v->raw_argb == raw_argb;
++}
++
++/* ---- 2. block partition ---- */
++enum { RSX_TBP_GEN = 0, RSX_TBP_BLK = 1 };
++typedef struct {
++    rsx_tex_lru lru[2];
++    uint32_t n[2];
++    uint32_t quota;
++    unsigned long long steal;            /* block misses that took a general entry while the block list was below its quota */
++    unsigned long long gen_by_block;     /* block misses that took a general entry with the block list at its quota (mode 1: all of them) */
++} rsx_tbp;
++
++static inline void rsx_tbp_init(rsx_tbp* p, uint32_t quota)
++{
++    memset(p, 0, sizeof *p);
++    rsx_tex_lru_init(&p->lru[0]);
++    rsx_tex_lru_init(&p->lru[1]);
++    p->quota = quota;
++}
++/* a new index (cache not full) holding a key of `kind` */
++static inline void rsx_tbp_add(rsx_tbp* p, rsx_tex_lru_link* k, uint8_t* kind, uint32_t i, int kd)
++{
++    kind[i] = (uint8_t)kd;
++    p->n[kd]++;
++    rsx_tex_lru_push_front(&p->lru[kd], k, i);
++}
++static inline void rsx_tbp_touch(rsx_tbp* p, rsx_tex_lru_link* k, const uint8_t* kind, uint32_t i)
++{
++    rsx_tex_lru_touch(&p->lru[kind[i]], k, i);
++}
++/* the victim for a miss of kind `kd` on a full cache (peek, nothing changes) */
++static inline uint32_t rsx_tbp_victim(const rsx_tbp* p, int kd)
++{
++    const uint32_t g = p->lru[RSX_TBP_GEN].tail, b = p->lru[RSX_TBP_BLK].tail;
++    if (kd == RSX_TBP_BLK) {
++#ifdef TBP_BROKEN_PART
++        return g != RSX_TEX_LRU_NIL ? g : b;   /* control: blocks evict general entries as the single list did */
++#else
++        if (p->n[RSX_TBP_BLK] < p->quota && g != RSX_TEX_LRU_NIL) return g;   /* fill the partition */
++        return b != RSX_TEX_LRU_NIL ? b : g;
++#endif
++    }
++    if ((p->n[RSX_TBP_BLK] > p->quota || g == RSX_TEX_LRU_NIL) && b != RSX_TEX_LRU_NIL) return b;
++    return g;
++}
++/* the victim i now holds a key of kind `kd` (decode succeeded): make it the most recent of its new list */
++static inline void rsx_tbp_commit(rsx_tbp* p, rsx_tex_lru_link* k, uint8_t* kind, uint32_t i, int kd)
++{
++    const int old = kind[i];
++    if (kd == RSX_TBP_BLK && old == RSX_TBP_GEN) {
++        if (p->n[RSX_TBP_BLK] < p->quota) p->steal++; else p->gen_by_block++;
++    }
++    rsx_tex_lru_unlink(&p->lru[old], k, i);
++    p->n[old]--;
++    kind[i] = (uint8_t)kd;
++    p->n[kd]++;
++    rsx_tex_lru_push_front(&p->lru[kd], k, i);
++}
++
++/* ---- 3. recreate table ---- */
++#define RSX_TBP_RECENT_SLOTS 4096u
++#define RSX_TBP_RECENT 64u
++typedef struct { uint64_t key; uint32_t frame, used; } rsx_tbp_recent_slot;
++typedef struct { rsx_tbp_recent_slot s[RSX_TBP_RECENT_SLOTS]; unsigned long long recreate; } rsx_tbp_recent;
++
++static inline uint64_t rsx_tbp_key(uint32_t location, uint32_t offset, uint32_t format, uint32_t width, uint32_t height,
++                                   uint32_t pitch, uint32_t remap, uint32_t cubemap, uint32_t dimension, uint32_t depth)
++{
++    const uint32_t w[10] = { location, offset, format, width, height, pitch, remap, cubemap, dimension, depth };
++    uint64_t h = 0xCBF29CE484222325ull;   /* FNV-1a over the words */
++    for (int i = 0; i < 10; i++) { h ^= w[i]; h *= 0x100000001B3ull; }
++    return h | 1u;   /* never 0 */
++}
++static inline uint32_t rsx_tbp_recent_at(uint64_t key) { return (uint32_t)(key >> 40) & (RSX_TBP_RECENT_SLOTS - 1u); }
++static inline void rsx_tbp_recent_evict(rsx_tbp_recent* r, uint64_t key, uint32_t frame)
++{
++    rsx_tbp_recent_slot* s = &r->s[rsx_tbp_recent_at(key)];
++    s->key = key; s->frame = frame; s->used = 1;
++}
++/* a general key is created: 1 when it was evicted within RSX_TBP_RECENT frames */
++static inline int rsx_tbp_recent_create(rsx_tbp_recent* r, uint64_t key, uint32_t frame)
++{
++    rsx_tbp_recent_slot* s = &r->s[rsx_tbp_recent_at(key)];
++    if (!s->used || s->key != key) return 0;
++    s->used = 0;
++    if (frame - s->frame > RSX_TBP_RECENT) return 0;
++    r->recreate++;
++    return 1;
++}
++
++#endif

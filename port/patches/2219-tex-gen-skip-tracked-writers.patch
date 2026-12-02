@@ -1,0 +1,585 @@
+KZ3 patch 2219 (walker plan W7, texture part, first slice): KZ3_TEX_GEN_SKIP (default 0; 1 = on, verify = hash anyway and count misses) lets the texture cache trust its tracked writers at both locations, with no periodic re-hash, after closing the writer gaps that kept location 0 out.
+
+Cause (read from the code and earlier logs, NOT run in the game): the write-tracked skip already exists (patches 2033, 2079, 2082, 2083: a 64 KB page bitmap per location; a cached texture with no tracked write since its last hash keeps its decode). LD_TEX_CLEAN=1 (default) applies it to location 1 only, with a 30-frame net, because location 0 had an unseen writer (r74/r75: DXT1 misses at 0:0x0FFxxxxx, written by PPU stores). Patch 2082 notes the out-of-line vm_write* and the lifted raw/vector stores into NOTE pages, but not the lifted inline stores (vm_write*_mm fast path, default on: KZ3_VM_INLINE unset), which cover [0x10000, 0xE0000000) and so the local window at 0xC0000000. Other writers that note nothing: successful stwcx./stdcx. (a host CAS on guest memory), SPU PUTLLC/PUTLLUC/PUTQLLUC commits (128-byte lock-line stores; the 2033 hook sits in the DMA put path only), SPU SDCRZ zeroing (spu_dma.h: memset, returns before the put hook), and IO map/unmap (the same location-1 offsets then name other bytes; 2083 only clears NOTE bits). The 2033 DMA PUT hook runs before the copy: a walker flip and bind between the two hash the old bytes and clear the entry's `written` (harmless while location 0 is hashed every bind, a permanent stale skip without the periodic net). The host test found one more: 2083 arms the PPU NOTE bits of a location-1 span lazily and hashes only the texture whose decision armed them, so another cached texture over the same 64 KB pages skips past a PPU store made before the arming (the noarmmark negative control: without the fix the test finds stale skips). On K4 most of the per-frame hash cost is location-0 textures nothing wrote (s1-r1c: ~124 of 222 hashes a frame), hashed every bind only because location 0 is not trusted. Series 1119's T1 verdict on LD_TEX_CLEAN=2 ("miss1=10") was a parser artifact (tr -dc 0-9 keeps the 1 of the key "miss1"; [tex-clean-miss] lines=0 agrees), so nothing measured contradicts trusting location 0.
+
+Change:
+ - New page bit NOTE_ST (0x20 in g_ppu_vm_page), set next to NOTE (0x10) only under the switch: ppu_store_note_pages (ppu_loader.cpp) takes on = 0 (clear both), 1 (NOTE: the 2082/2083 rule, unchanged), 2 (NOTE and NOTE_ST). cellGcmSys.c passes 2 under the switch for the local window (cellGcm_ppu_store_note_install) and for the 2083 arming (cellGcm_ppu_note_io_span). With the switch off no page has NOTE_ST, so the two new PPU notes below divert and note nothing (host test (e)).
+ - tools/ppu_lifter.py vm_mm_st_ok (lifted inline stores, template code: needs a relift): a store whose first byte's page has NOTE_ST takes the out-of-line vm_write*, which notes after the store (2082). Every inline store pays one byte load and a not-taken branch, also with the switch off (host test (d): between 0 and +0.5 ns/store on this host across runs, warm cache, non-NOTE_ST page; the cost of the diverted stores under the switch is not measured: ppu_notes counts them).
+ - runtime/ppu/ppu_loader.cpp: ppu_stwcx32 / ppu_stdcx64 note a successful store-conditional on a NOTE_ST page (ppu_cas_note), after the store and after the reservation lock. Not in the PPU_RESV_OFF=1 diagnostic path.
+ - Arming order (ppu_store_note_pages mode 2): a page set now ends with a process-wide store barrier (FlushProcessWriteBuffers on Windows; a seq_cst fence on POSIX host builds) before the walker hashes. A PPU store that tested the page before the bit was set has drained into memory by then, or tests after and notes (the out-of-line store-then-test path, a Dekker pair on x86). A lifted inline store whose test ran before the barrier and whose store runs after the hash (the check-then-store window) is caught by the arm mark: it carries into the next flip, so the next bind hashes again (host test (r)). NOT covered: a thread preempted inside that window for longer than the rest of the frame (ASSUMPTION: rare; verify mode counts it as vmiss1).
+ - runtime/spu: g_spu_line_write_hook (spu_coherency.c, null by default) is called after the PUTLLC success commit, after the PUTLLUC/PUTQLLUC store (spu_channels.c) and after the SDCRZ zeroing (spu_dma.h); g_spu_put_after_hook (null by default) is called in the DMA PUT path once every byte is copied (spu_dma.h), next to the 2033 hook that runs before the copy. cellGcmSys.c installs both only under KZ3_TEX_GEN_SKIP (gcm_spu_line_note_ea, gcm_spu_put_after_note_ea: the 2033 EA -> location rule, tagged spu-put for LD_TEX_WRITER).
+ - libs/video/cellGcmSys.c: under the switch, populate_offset_table and clear_offset_table mark the whole IO range (1 MB entries) of location 1 after the table change (and, for clear, after the 2083 NOTE clear) (gcm_tgs_note_io, through a pointer set at the hook install, so the upstream tests that include or extract these functions link without the renderer; tools/spu/test_gcm_put_fast.sh and tools/upstream/test_upstream_suite.sh stub gcm_tgs_note_io); cellGcm_ppu_note_io_span marks the part of the span whose EA pages it armed just now; counters ppu_notes, llc_notes (lock-line commits and SDCRZ), iomap_notes (cellGcm_tgs_counters). The switch turns itself off for the run, with a "[tex-gen] KZ3_TEX_GEN_SKIP forced off: ..." line (gcm_tgs_force_off -> rsx_live_draw_tgs_force_off), when a writer cannot be tracked: the SPU runtime lacks the hooks, or the PPU store notes are off (LD_PPU_STORE_NOTE=0, or no ppu_set_store_note_hook / ppu_store_note_pages; checked in cellGcmInit after cellGcm_ppu_store_note_install).
+ - libs/video/rsx_tex_gen.h (new, pure): rsx_tgs_parse, rsx_tgs_decide (written -> live bitmap -> dyn-2 pin for RSX_TGS_PIN_QUIET=30 unchanged hashes -> location-1 NOTE arming -> verify or skip), the page bitmap test/mark, the flip carry.
+ - libs/video/rsx_live_draw.c: KZ3_TEX_GEN_SKIP is read once (rsx_live_draw_tgs_mode; cellGcmInit for the hooks, rsx_live_draw_init caches it in g_ld_tgs_mode). With it set, ld_tex_hash_due_body hands the decision to ld_tgs_due (rsx_tgs_decide): both locations, no LD_TEX_CLEAN_PERIOD net, LD_TEX_CLEAN and LD_TEX_HASH_SPAN/BIG not used. Verify mode marks the decision (g_ld_tc_pending = 3) and ld_tex_hash_note counts "skip said clean, hash differs" into vmiss0/vmiss1, prints [tex-gen-miss] (first 64, then every 1024th) and calls ld_tex_writer_report (LD_TEX_WRITER=1 names the page's last tracked writer). One [tex-gen] line every 256 frames: mode, skip0, skip1, skip_bytes (bytes not hashed: the saving in mode 1), hash_clean_bytes (bytes hashed with a clean bitmap: verify + pin; in verify mode the bytes mode 1 would save), hash_written_bytes, changed, wr_unchanged (64 KB page false positives), verify, vmiss0, vmiss1, pin, iofresh, ppu_notes (all PPU store notes: out-of-line, diverted inline and CAS together), llc_notes, iomap_notes.
+
+Ordering: every new note comes after its store (the IO note after the table change; the PUT gets a second note after its copy). A write noted before a bind's test makes that bind hash (live bitmap); one noted after the test in the same frame is carried into the entry's `written` at ld_td_flip, so the next bind hashes. Guest-visible state does not change; only host hashing and decode.
+
+Expected effect: the hash of location-0 textures nothing wrote goes away (s1-r1c [perf-hash] 2.2 ms/frame total, 2.65 ms in-run; ASSUMPTION: about 1.0-1.6 ms of walker time, the byte share is not measured: skip_bytes / hash_clean_bytes give it). Decode (~1.5 ms) stays: s1-r1c's [tex-hash] shows ~98 real changes a frame, all seen by a tracked writer. The frame-time effect has to come from an A/B, not from these ms.
+
+NOT verified: nothing was built for Windows or run in the game. rsx_live_draw.c's Windows section and ppu_recomp.h (needs a relift) were not compiled here; the other changed files passed a native gcc -fsyntax-only. The HLE host-pointer writers (cellPngDec, cellSaveData, cellGame, cellSysutil, cellSync, cellSpurs, network modules, codecs: ASSUMPTION) still note nothing; until they do, only verify mode covers them. The gate for KZ3_TEX_GEN_SKIP=1 is KZ3_TEX_GEN_SKIP=verify with vmiss0 = vmiss1 = 0 over K4 and K2 at >= 6143 frames, then an A/B against the baseline. A clean verify run does not prove the absence of the timing windows above (the arming window, a walker flip between a writer's note and its store on a path this patch did not reorder); it measures how often they hit. Risk: the inline-store diversion costs PPU threads that store a lot into the local window under the switch (ppu_notes counts them; KZ3_VM_INLINE=0 is the all-out-of-line reference); FlushProcessWriteBuffers per arming call that set a page (first arming of an IO page, re-arming after an unmap). Host test: tools/smoke/test_tex_gen_skip.sh (compiles the extracted vm_mm_st_ok, VM_STORE_NOTE, ppu_cas_note, ppu_store_note_pages, gcm_tgs_note_io, populate/clear_offset_table and cellGcm_ppu_note_io_span; byte oracle over every tracked writer with the walker racing a PUT between its two notes and an IO map at its note; the arming race (r); switch-off behaviour (e); un-noted memcpy caught by verify; negative controls TGS_BROKEN_MM, nolive, nocarry, noioarm, noarmmark, st2note, casbit, noputafter; ordering source checks for the SPU hooks and the IO note: the model shows the 2083 arming of the new, always unarmed EA pages already re-hashes a remapped texture, so the IO note order is defence in depth and checked by source order only). The host test is single-threaded: the barrier itself is not exercised.
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -123,6 +123,8 @@
+ { (void)l; (void)o; (void)p; (void)n; (void)w; (void)h; return -1; }
+ void rsx_live_draw_set_a010_camera_matrix(const float* m) { (void)m; }
+ void rsx_live_draw_shutdown(void) {}
++int  rsx_live_draw_tgs_mode(void) { return 0; }   /* patch 2219 */
++void rsx_live_draw_tgs_force_off(void) {}
+ 
+ #else /* _WIN32 */
+ 
+@@ -4117,6 +4119,7 @@
+ #define LD_WS_PAGES 4096u
+ #include "rsx_tex_writer.h"   /* patch 2083: one packed stamp per page (frame, mark sequence, source) */
+ #include "rsx_tex_samef.h"   /* patch 2137 */
++#include "rsx_tex_gen.h"     /* patch 2219: KZ3_TEX_GEN_SKIP decision core */
+ static volatile u64 g_ld_ws[LD_WS_PAGES];
+ static volatile LONG g_ld_ws_seq;
+ /* Patch 2137: RSX_TEX_SAMEF=1 re-hashes a texture bound again in the frame of its hash when a tracked writer stamped
+@@ -4251,6 +4254,71 @@
+     if (due) *hash_seq = now;
+     return due;
+ }
++/* KZ3 patch 2219: KZ3_TEX_GEN_SKIP (default 0). 1 = trust the tracked writers at both locations: a cached texture whose
++ * span shows no tracked write since its last hash keeps its decode, with no periodic net (LD_TEX_CLEAN_PERIOD) and
++ * no location split (LD_TEX_CLEAN); the patch closes the writer gaps that kept location 0 out (lifted PPU inline
++ * stores into NOTE pages take the noted out-of-line store, ppu_lifter.py vm_mm_st_ok; successful stwcx/stdcx;
++ * SPU PUTLLC/PUTLLUC/PUTQLLUC commits; IO map/unmap of location 1). verify = decide as 1 but hash anyway and count
++ * "skip said clean, hash differs" ([tex-gen] vmiss0/vmiss1, [tex-gen-miss] lines): the gate for using 1.
++ * Read once (rsx_live_draw_tgs_mode: cellGcmInit installs the hooks, rsx_live_draw_init caches it for the walker). */
++static int g_ld_tgs_mode;
++static struct { u64 skip[2], skip_bytes, hash_clean_bytes, hash_written_bytes, changed, wr_unchanged, verify, vmiss[2],
++                pin, iofresh; } g_ld_tgs;
++extern void cellGcm_tgs_counters(u64 out[3]) __attribute__((weak));   /* cellGcmSys.c: ppu_notes, llc_notes, iomap_notes */
++static int s_ld_tgs_env = -1;
++int rsx_live_draw_tgs_mode(void)
++{
++    if (s_ld_tgs_env < 0) {
++        s_ld_tgs_env = rsx_tgs_parse(getenv("KZ3_TEX_GEN_SKIP"));
++        if (s_ld_tgs_env) fprintf(stderr, "[tex-gen] KZ3_TEX_GEN_SKIP=%s: tracked writers trusted at both locations, no periodic net (patch 2219)\n",
++                       s_ld_tgs_env == RSX_TGS_VERIFY ? "verify (hash anyway, count misses)" : "1");
++    }
++    return s_ld_tgs_env;
++}
++/* cellGcmSys.c (gcm_tgs_force_off): a writer path cannot be tracked, so the switch is off for the run. Before or after
++ * rsx_live_draw_init. */
++void rsx_live_draw_tgs_force_off(void)
++{
++    s_ld_tgs_env = 0;
++    __atomic_store_n(&g_ld_tgs_mode, 0, __ATOMIC_RELAXED);
++}
++static int ld_tgs_io_fresh(u32 offset, u32 span)   /* patch 2083's NOTE arming: nonzero = a page was noted just now */
++{
++    return cellGcm_ppu_note_io_span && !cellGcm_ppu_note_io_span(offset, span);
++}
++static int ld_tgs_due(u32 location, u32 offset, u32 span, u32 last_hash_frame, u32 quiet, u32* written, u32* skip_frame,
++                      u32* dyn)
++{
++    g_ld_tc_last_hash = last_hash_frame;   /* for ld_tex_writer_report */
++    const int d = rsx_tgs_decide(g_ld_tgs_mode, location, (const u32*)g_ld_td[location], offset, span, quiet,
++                                 RSX_TGS_PIN_QUIET, written, dyn, ld_tgs_io_fresh);
++    switch (d) {
++    case RSX_TGS_D_WRITTEN: case RSX_TGS_D_LIVE: g_ld_tgs.hash_written_bytes += span; return 1;
++    case RSX_TGS_D_PIN:     g_ld_tgs.pin++; g_ld_tc.pinned++; g_ld_tgs.hash_clean_bytes += span; return 1;
++    case RSX_TGS_D_IOFRESH: g_ld_tgs.iofresh++; return 1;
++    case RSX_TGS_D_VERIFY:  g_ld_tc_pending = 3; g_ld_tgs.verify++; g_ld_tgs.hash_clean_bytes += span; return 1;
++    default:
++        if (*skip_frame != g_ld_frames) {   /* once per entry per frame */
++            *skip_frame = g_ld_frames; g_ld_th.skipped++; g_ld_tgs.skip[location]++; g_ld_tgs.skip_bytes += span;
++        }
++        return 0;
++    }
++}
++static void ld_tgs_stat_print(void)
++{
++    u64 c[3] = {0, 0, 0};
++    if (cellGcm_tgs_counters) cellGcm_tgs_counters(c);
++    fprintf(stderr, "[tex-gen] mode=%d frame=%u skip0=%llu skip1=%llu skip_bytes=%.1fMB hash_clean_bytes=%.1fMB"
++                    " hash_written_bytes=%.1fMB changed=%llu wr_unchanged=%llu verify=%llu vmiss0=%llu vmiss1=%llu pin=%llu"
++                    " iofresh=%llu ppu_notes=%llu llc_notes=%llu iomap_notes=%llu\n",
++            g_ld_tgs_mode, g_ld_frames, (unsigned long long)g_ld_tgs.skip[0], (unsigned long long)g_ld_tgs.skip[1],
++            (double)g_ld_tgs.skip_bytes / 1048576.0, (double)g_ld_tgs.hash_clean_bytes / 1048576.0,
++            (double)g_ld_tgs.hash_written_bytes / 1048576.0, (unsigned long long)g_ld_tgs.changed,
++            (unsigned long long)g_ld_tgs.wr_unchanged, (unsigned long long)g_ld_tgs.verify,
++            (unsigned long long)g_ld_tgs.vmiss[0], (unsigned long long)g_ld_tgs.vmiss[1], (unsigned long long)g_ld_tgs.pin,
++            (unsigned long long)g_ld_tgs.iofresh, (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2]);
++    memset(&g_ld_tgs, 0, sizeof g_ld_tgs);
++}
+ static int ld_tex_hash_due_body(u32 location, u32 offset, u32 span, u32 last_hash_frame, u32 quiet, u32* written,
+                            u32* skip_frame, u32* dyn)
+ {
+@@ -4258,6 +4326,7 @@
+     const u32 big = ld_tex_hash_big();   /* patch 2046 */
+     g_ld_tc_pending = 0;
+     if (location > 1u || !span) return 1;   /* never rate-limited; `written` stays as it is for the stat */
++    if (g_ld_tgs_mode) return ld_tgs_due(location, offset, span, last_hash_frame, quiet, written, skip_frame, dyn);   /* 2219 */
+     if (*written) return 1;
+     if (ld_td_test((const u32*)g_ld_td[location], offset, span)) { *written = 1; return 1; }
+     g_ld_tc_last_hash = last_hash_frame;   /* patch 2081: for the writer diagnostic */
+@@ -4395,13 +4464,24 @@
+                              u32 offset, u32 w, u32 h, u32 fmt, u32 span)
+ {
+     g_ld_th.hashes++;
++    if (g_ld_tgs_mode && readable) {   /* patch 2219 */
++        if (changed) g_ld_tgs.changed++;
++        else if (*written) g_ld_tgs.wr_unchanged++;
++    }
+     if (readable && changed) {
+         g_ld_th.changes++;
+         if (ld_tex_hash_big()) *dyn |= 1u;   /* patch 2046: a change means a writer: every frame from now on */
+         if (*written) g_ld_th.tracked++;
+         else {
+             *dyn |= 2u;   /* patch 2079: an unseen writer: hashed every frame until quiet */
+-            if (g_ld_tc_pending && location < 2u) {   /* patch 2079: the bitmap said clean */
++            if (g_ld_tc_pending == 3u && location < 2u) {   /* patch 2219 verify: the skip would have kept a changed texture */
++                static u32 n_vmiss = 0;
++                g_ld_tgs.vmiss[location]++;
++                if (++n_vmiss <= 64 || (n_vmiss & 1023u) == 0)
++                    fprintf(stderr, "[tex-gen-miss] n=%u frame=%u src=%u:0x%08X %ux%u fmt=0x%02X span=%u last-hash=%u\n",
++                            n_vmiss, g_ld_frames, location, offset, w, h, fmt, span, g_ld_tc_last_hash);
++                if (n_vmiss <= 64) ld_tex_writer_report(location, offset, span);   /* patch 2083: the page's last writer */
++            } else if (g_ld_tc_pending && location < 2u) {   /* patch 2079: the bitmap said clean */
+                 static u32 n_miss = 0;
+                 if (g_ld_tc_pending == 2u) g_ld_tc.miss_check[location]++; else g_ld_tc.miss_net[location]++;
+                 if (++n_miss <= 64 || (n_miss & 1023u) == 0)
+@@ -4484,6 +4564,7 @@
+                 (unsigned long long)g_ld_tc.miss_net[1]);
+         memset(&g_ld_tc, 0, sizeof g_ld_tc);
+     }
++    if (g_ld_tgs_mode && (g_ld_frames % 256u) == 255u) ld_tgs_stat_print();   /* patch 2219 */
+     if (rsx_perf_enabled() && (g_ld_frames % 256u) == 255u) ld_tm_stat_print();   /* patch 2136 */
+     if (ld_tex_epoch_mode() && (rsx_perf_enabled() || ld_tex_epoch_mode() == 2) && (g_ld_frames % 256u) == 255u) ld_te_stat_print();   /* patch 2159 */
+     if (ld_sf_mode() && (g_ld_frames % 256u) == 255u) {   /* patch 2137 */
+@@ -18314,6 +18395,7 @@
+     if (g.ready) return 0;
+     ld_cfg_init();   /* patch 2217 (normally done at the gate already) */
+     ld_present_measure_init();
++    g_ld_tgs_mode = rsx_live_draw_tgs_mode();   /* patch 2219: read once, the walker tests the copy */
+ #if defined(YZ_PERF_PROFILE)
+     memset(&g_ld_profile, 0, sizeof(g_ld_profile));
+     {
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -60,6 +60,7 @@
+ void cellGcm_spu_guest_write_hook_install(void);   /* patch 2033 */
+ void cellGcm_ppu_store_note_install(void);         /* patch 2082 */
+ static void gcm_note_pages_ea(u32 ea, u32 size);           /* patch 2033 */
++static void gcm_tgs_check_ppu(void);                       /* patch 2219 */
+ #include "../../include/ps3emu/guest_call.h" /* g_ps3_guest_caller for direct handler dispatch */
+ #include "../../include/ps3emu/ps3_ftrace.h"  /* PS3_FTRACE timeline */
+ static unsigned long s_perf_rsx_tid, s_perf_gcm_tid;   /* RSX_PERF thread labels (patch 2007) */
+@@ -532,6 +533,29 @@
+         vm_write16(GCM_OFFSET_TABLE_EA_ADDR + io_page * 2, s_ea_address_table[io_page]);
+ }
+ 
++/* KZ3 patch 2219 (KZ3_TEX_GEN_SKIP != 0, set at cellGcm_spu_guest_write_hook_install): an IO map or unmap makes the same
++ * location-1 offsets name other bytes, which no store wrote: mark the whole IO range in the texture page bitmap, so a
++ * cached location-1 texture over it hashes at its next bind. Called after the table change (and after the 2083 NOTE
++ * clear): a note before it could be consumed by a hash through the old table, with nothing to mark the range again. Counters for the walker's [tex-gen] line:
++ * [0] PPU store notes (ppu_store_note hook), [1] SPU lock-line commit notes, [2] IO map/unmap notes. */
++static int s_tgs_mode;
++static volatile long long s_tgs_ctr[3];
++int rsx_live_draw_tgs_mode(void) __attribute__((weak));   /* rsx_live_draw.c, read once; weak: host tests link without it */
++void cellGcm_tgs_counters(u64 out[3])
++{
++    for (int i = 0; i < 3; i++) out[i] = (u64)__atomic_exchange_n(&s_tgs_ctr[i], 0, __ATOMIC_RELAXED);
++}
++/* rsx_live_draw_note_guest_write_pages, set by cellGcm_spu_guest_write_hook_install under the switch (a pointer: host
++ * tests compile the offset-table functions without the renderer) */
++static void (*s_tgs_io_note)(u32 location, u32 offset, u32 size);
++static void gcm_tgs_note_io(u32 io, u32 size)
++{
++    if (!s_tgs_io_note || !size) return;
++    const u32 pages = (size + 0xFFFFFu) >> 20;   /* whole 1 MB table entries, as populate_offset_table maps them */
++    s_tgs_io_note(1u, io & ~0xFFFFFu, pages << 20);
++    __atomic_add_fetch(&s_tgs_ctr[2], 1, __ATOMIC_RELAXED);
++}
++
+ /* Populate the offset table entries for an IO mapping */
+ static void populate_offset_table(u32 ea, u32 io, u32 size)
+ {
+@@ -554,6 +578,7 @@
+         s_ea_address_table[io_page + i] = (u16)(ea_page + i);
+         gcm_mirror_offset_entry(ea_page + i, io_page + i);
+     }
++    gcm_tgs_note_io(io, size);   /* patch 2219: after the table change */
+ }
+ 
+ static int s_ppu_note_on;   /* patch 2083, set by cellGcm_ppu_note_install */
+@@ -573,6 +598,7 @@
+     /* KZ3 patch 2083: an unmapped range is no longer location 1: its PPU store NOTE bits go (main memory only;
+      * the local window keeps its bits). */
+     if (s_ppu_note_on && pages && ppu_store_note_pages) ppu_store_note_pages(ea, pages << 20, 0);
++    gcm_tgs_note_io(io, size);   /* patch 2219: after the table change and the NOTE clear */
+ }
+ 
+ /* Find an IO mapping by EA */
+@@ -661,6 +687,7 @@
+     s_config.localAddress    = 0xC0000000;  /* typical RSX local mem base */
+     s_config.localSize       = 0x0F900000u;  /* 249 MB: retail PS3 value; 256 MB overflows 28-bit heap size field */
+     if (rsx_live_draw_enabled()) cellGcm_ppu_store_note_install();   /* patch 2082 */
++    gcm_tgs_check_ppu();   /* patch 2219 */
+     s_config.ioAddress       = ioAddress;
+     s_config.ioSize          = ioSize;
+     s_config.memoryFrequency = 650000000;   /* 650 MHz */
+@@ -6143,8 +6170,49 @@
+ static void gcm_spu_read_ea(uint32_t ea, uint32_t size) { gcm_spu_walk_ea(ea, size, 0, 0, 0); }
+ static void gcm_spu_read_ea2(uint32_t ea, uint32_t size, uint32_t img, uint32_t pc) { gcm_spu_walk_ea(ea, size, 1, img, pc); }
+ extern void spu_set_guest_read_hook2(void (*hook)(uint32_t ea, uint32_t size, uint32_t img, uint32_t pc)) __attribute__((weak));
++/* KZ3 patch 2219: SPU lock-line commits (PUTLLC success, PUTLLUC, PUTQLLUC: 128 bytes, spu_channels.c) wrote guest memory
++ * with no note (the patch-2033 hook sits in the DMA put path only). Installed only under KZ3_TEX_GEN_SKIP: SPURS runs
++ * many of these per frame and the default leaves the location-0 skip off. */
++extern void spu_set_line_write_hook(void (*hook)(uint32_t ea, uint32_t size)) __attribute__((weak));
++extern void spu_set_put_after_hook(void (*hook)(uint32_t ea, uint32_t size)) __attribute__((weak));
++void rsx_live_draw_tgs_force_off(void) __attribute__((weak));   /* rsx_live_draw.c */
++static void gcm_spu_line_note_ea(uint32_t ea, uint32_t size)   /* lock-line commits and SDCRZ */
++{
++    rsx_live_draw_set_write_source(1u); gcm_note_pages_ea(ea, size); rsx_live_draw_set_write_source(0u);
++    __atomic_add_fetch(&s_tgs_ctr[1], 1, __ATOMIC_RELAXED);
++}
++static void gcm_spu_put_after_note_ea(uint32_t ea, uint32_t size)   /* DMA PUT, after its copy (no counter: hot) */
++{
++    rsx_live_draw_set_write_source(1u); gcm_note_pages_ea(ea, size); rsx_live_draw_set_write_source(0u);
++}
++/* KZ3 patch 2219: the switch trusts the tracked writers with no periodic net, so a writer path that cannot be tracked
++ * turns it off for the run (one line), instead of skipping on a bitmap that misses that writer. Checked at the hook
++ * install (SPU hooks) and after cellGcm_ppu_store_note_install (the PPU store notes: LD_PPU_STORE_NOTE=0, or a
++ * runtime without ppu_set_store_note_hook / ppu_store_note_pages, leaves every PPU store unnoted). */
++static void gcm_tgs_force_off(const char* why)
++{
++    fprintf(stderr, "[tex-gen] KZ3_TEX_GEN_SKIP forced off: %s (patch 2219)\n", why);
++    s_tgs_mode = 0;
++    s_tgs_io_note = 0;
++    if (spu_set_line_write_hook) spu_set_line_write_hook(0);
++    if (spu_set_put_after_hook) spu_set_put_after_hook(0);
++    if (rsx_live_draw_tgs_force_off) rsx_live_draw_tgs_force_off();
++}
++static void gcm_tgs_check_ppu(void)   /* cellGcmInit, after cellGcm_ppu_store_note_install */
++{
++    if (s_tgs_mode && !s_ppu_note_on)
++        gcm_tgs_force_off("PPU store notes are off (LD_PPU_STORE_NOTE=0, live draw off, or no PPU runtime hook)");
++}
+ void cellGcm_spu_guest_write_hook_install(void)
+ {
++    s_tgs_mode = rsx_live_draw_tgs_mode ? rsx_live_draw_tgs_mode() : 0;   /* patch 2219 */
++    if (s_tgs_mode && (!spu_set_line_write_hook || !spu_set_put_after_hook || !spu_set_guest_write_hook))
++        gcm_tgs_force_off("the SPU runtime lacks the write hooks");
++    if (s_tgs_mode) {
++        spu_set_line_write_hook(gcm_spu_line_note_ea);
++        spu_set_put_after_hook(gcm_spu_put_after_note_ea);
++        s_tgs_io_note = rsx_live_draw_note_guest_write_pages;
++    }
+     {   const char* e = getenv("LD_POST_WB_DIAG");   /* patch 2084 */
+         if (e && atoi(e) > 0 && spu_set_guest_read_hook) spu_set_guest_read_hook(gcm_spu_read_ea); }
+     {   const char* e = getenv("LD_WB_READ");   /* patch 2184 */
+@@ -6164,6 +6232,7 @@
+ static int s_ppu_note_tag;   /* LD_TEX_WRITER on: tag the notes "ppu-store" */
+ static void gcm_ppu_note_pages_ea(uint32_t ea, uint32_t size)
+ {
++    if (s_tgs_mode) __atomic_add_fetch(&s_tgs_ctr[0], 1, __ATOMIC_RELAXED);   /* patch 2219: [tex-gen] ppu_notes */
+     if (s_ppu_note_tag) rsx_live_draw_set_write_source(8u);
+     const u32 off = ea - s_config.localAddress;
+     if (off < s_config.localSize) {
+@@ -6193,7 +6262,18 @@
+         const u64 next = (a | 0xFFFFFull) + 1u;
+         const u32 n = (u32)((next < end ? next : end) - a);
+         const u16 ea_page = (a >> 20) < 4096u ? s_ea_address_table[a >> 20] : 0xFFFF;
+-        if (ea_page != 0xFFFF) fresh += ppu_store_note_pages(((u32)ea_page << 20) | ((u32)a & 0xFFFFFu), n, 1);
++        if (ea_page != 0xFFFF) {
++            /* Patch 2219: under the switch the pages get NOTE_ST too (inline stores and store-conditionals note), and a
++             * page set now ends with a process-wide store barrier (ppu_store_note_pages mode 2), before the hash. */
++            const int f = ppu_store_note_pages(((u32)ea_page << 20) | ((u32)a & 0xFFFFFu), n, s_tgs_mode ? 2 : 1);
++            /* Patch 2219: the pages armed now may hold PPU stores no note saw, and another cached texture over the same
++             * 64 KB pages would otherwise find them armed and skip (test_tex_gen_skip.sh found it: the caller's "hash
++             * once" covered only its own texture). Mark them, so every texture over them hashes once. The mark also
++             * carries into the next flip, so a store whose page test ran before the arming and whose store lands
++             * after this hash, within the frame, is hashed at the next bind. */
++            if (f && s_tgs_mode) rsx_live_draw_note_guest_write_pages(1u, (u32)a, n);
++            fresh += f;
++        }
+         a = next;
+     }
+     return fresh == 0;
+@@ -6205,7 +6285,7 @@
+     const char* w = getenv("LD_TEX_WRITER");
+     s_ppu_note_tag = (w && w[0] && w[0] != '0') ? 1 : 0;
+     ppu_set_store_note_hook(gcm_ppu_note_pages_ea);
+-    ppu_store_note_pages(s_config.localAddress, s_config.localSize, 1);
++    ppu_store_note_pages(s_config.localAddress, s_config.localSize, s_tgs_mode ? 2 : 1);   /* 2219: NOTE_ST too */
+     s_ppu_note_on = 1;   /* patch 2083 */
+     printf("[cellGcmSys] PPU stores into local memory 0x%08X+0x%X mark texture pages (patch 2082)\n",
+            s_config.localAddress, s_config.localSize);
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -183,6 +183,7 @@
+ extern uint32_t             g_barrier_sync_watch;
+ extern uint32_t             g_null_sweep_hi;
+ extern const unsigned char* g_spu_coh_bits;   /* SPU-reserved lines, NULL until the first */
++extern unsigned char        g_ppu_vm_page[65536];   /* KZ3 patch 2219: the NOTE_ST bit (0x20) of vm_mm_st_ok */
+ #ifdef __cplusplus
+ }
+ #endif
+@@ -212,6 +213,7 @@
+     m.poll = ppu_hle_inject_base + 0x2008u;   /* the gcm ref-poll word: vm_read32 */
+     return m;
+ }
++/* ---- KZ3 patch 2219 begin: inline store gate (tools/smoke/test_tex_gen_skip.sh compiles this block) ---- */
+ /* [ea, ea + n) inside [0x10000, 0x10000 + span). Below 0x10000 the 32-bit
+  * subtraction wraps past any span. Signed, so span - n is computed once per
+  * function and a span of 0 still turns everything away. */
+@@ -230,8 +232,15 @@
+         return 0;
+     const unsigned char* bits = g_spu_coh_bits;
+     if (bits) { const uint32_t line = ea >> 7; if ((bits[line >> 3] >> (line & 7)) & 1u) return 0; }
++    /* KZ3 patch 2219: a page with the NOTE_ST bit (0x20, set next to NOTE only under KZ3_TEX_GEN_SKIP: the RSX
++     * local window, and IO-mapped pages the texture cache skips; cellGcmSys.c) takes the out-of-line vm_write*,
++     * which notes after the store (patch 2082). The inline fast path wrote there with no note, so the texture cache
++     * could not trust location 0. With the switch off no page has the bit: one byte load per store, no diversion.
++     * Only the first byte's page is tested, as VM_STORE_NOTE does. */
++    if (__builtin_expect(__atomic_load_n(&g_ppu_vm_page[ea >> 16], __ATOMIC_RELAXED) & 0x20u, 0)) return 0;
+     return 1;
+ }
++/* ---- KZ3 patch 2219 end ---- */
+ static inline uint8_t vm_read8_mm(const ppu_mm* m, uint64_t a)
+ {
+     const uint32_t ea = (uint32_t)a;
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -1066,6 +1066,19 @@
+ extern "C" void ppu_ww_note_atomic(uint32_t ea, uint32_t val, int width, void* ra);
+ extern "C" uint32_t g_ww_lo, g_ww_hi;
+ 
++/* KZ3 patch 2219: a successful stwcx./stdcx. is a store the patch-2082 note never saw (it hooks vm_write* and the
++ * lifted raw stores). Page bit NOTE_ST (0x20, set only under KZ3_TEX_GEN_SKIP, next to NOTE: ppu_store_note_pages
++ * mode 2), after the store and after the reservation lock is released: one byte load per successful
++ * store-conditional; no note with the switch off. */
++extern "C" unsigned char g_ppu_vm_page[65536];
++extern "C" void ppu_store_note(uint32_t ea, uint32_t size);
++/* ---- KZ3 patch 2219 begin: CAS note (tools/smoke/test_tex_gen_skip.sh compiles this block) ---- */
++static inline void ppu_cas_note(uint32_t ea, uint32_t n)
++{
++    if (__builtin_expect(__atomic_load_n(&g_ppu_vm_page[ea >> 16], __ATOMIC_RELAXED) & 0x20u /* PPU_VM_PAGE_NOTE_ST */, 0))
++        ppu_store_note(ea, n);
++}
++/* ---- KZ3 patch 2219 end: CAS note ---- */
+ extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
+ {
+     uint32_t exp_raw = __builtin_bswap32(expected);
+@@ -1108,6 +1121,7 @@
+     }
+     if (ok) ppu_resv_break(ea);
+     resv_unlock(L);
++    if (ok) ppu_cas_note((uint32_t)ea, 4);   /* KZ3 patch 2219 */
+     /* PPU_CASWATCH=<hex ea>: log successful stwcx. on that 128-byte line.
+      * PPU_WWATCH hooks plain stores only; an atomic counter (a semaphore an SPU
+      * spins on) is written exclusively through here and looked untouched. */
+@@ -1184,6 +1198,7 @@
+     }
+     if (ok) { ppu_resv_break(ea); ppu_resv_break(ea + 4); }  /* 8-byte store spans two words */
+     resv_unlock(L);
++    if (ok) ppu_cas_note((uint32_t)ea, 8);   /* KZ3 patch 2219 */
+     if (ok && g_ww_lo && (uint32_t)ea + 4u >= g_ww_lo && (uint32_t)ea < g_ww_hi) {
+         /* Report as two words: the watch window is word-granular, and a
+          * doubleword CAS on a counter pair is exactly the case worth seeing. */
+@@ -1797,20 +1812,38 @@
+ static void (*volatile s_ppu_store_note_hook)(uint32_t ea, uint32_t size);
+ extern "C" void ppu_set_store_note_hook(void (*hook)(uint32_t ea, uint32_t size)) { s_ppu_store_note_hook = hook; }
+ /* Patch 2083: returns the number of pages whose bit changed (the renderer's location-1 skip hashes once when a
+- * page was noted just now); a page that already has the wanted state is only read. */
++ * page was noted just now); a page that already has the wanted state is only read.
++ * KZ3 patch 2219: `on` 0 = clear NOTE and NOTE_ST, 1 = set NOTE (the 2082/2083 rule), 2 = set NOTE and NOTE_ST
++ * (KZ3_TEX_GEN_SKIP: the lifted inline stores, vm_mm_st_ok, and the store-conditionals, ppu_cas_note, test NOTE_ST
++ * and note too). Mode 2 ends a change with a process-wide store barrier (FlushProcessWriteBuffers on Windows): the
++ * caller hashes the bytes next, and a PPU store that tested the page before the bit was set has either drained
++ * into memory by then (the hash sees it) or tests the bit after (and notes). A store whose test ran before the
++ * barrier and whose store instruction runs after it (a thread preempted between the two) is not covered here; the
++ * caller marks the armed span, so that store is still hashed at the next flip when it lands within the frame. */
++#define PPU_VM_PAGE_NOTE_ST 0x20u
+ extern "C" int ppu_store_note_pages(uint32_t ea, uint32_t size, int on)
+ {
+     if (!size) return 0;
+     int changed = 0;
++    const unsigned char want = on == 2 ? (unsigned char)(PPU_VM_PAGE_NOTE | PPU_VM_PAGE_NOTE_ST)
++                             : on      ? (unsigned char)PPU_VM_PAGE_NOTE
++                                       : (unsigned char)(PPU_VM_PAGE_NOTE | PPU_VM_PAGE_NOTE_ST);
+     const uint64_t end = (uint64_t)ea + size - 1u;
+     for (uint64_t pg = ea >> 16; pg <= (end >> 16) && pg < 65536u; pg++) {
+-        const int has = (__atomic_load_n(&g_ppu_vm_page[pg], __ATOMIC_RELAXED) & PPU_VM_PAGE_NOTE) != 0;
+-        if (has == (on != 0)) continue;
+-        if (on) __atomic_or_fetch(&g_ppu_vm_page[pg], (unsigned char)PPU_VM_PAGE_NOTE, __ATOMIC_RELAXED);
+-        else    __atomic_and_fetch(&g_ppu_vm_page[pg], (unsigned char)~PPU_VM_PAGE_NOTE, __ATOMIC_RELAXED);
++        const unsigned char cur = __atomic_load_n(&g_ppu_vm_page[pg], __ATOMIC_RELAXED);
++        if (on ? (cur & want) == want : !(cur & want)) continue;
++        if (on) __atomic_or_fetch(&g_ppu_vm_page[pg], want, __ATOMIC_SEQ_CST);
++        else    __atomic_and_fetch(&g_ppu_vm_page[pg], (unsigned char)~want, __ATOMIC_RELAXED);
+         changed++;
+     }
+     if (changed) __atomic_thread_fence(__ATOMIC_RELEASE);
++    if (changed && on == 2) {
++#ifdef _WIN32
++        FlushProcessWriteBuffers();
++#else
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* POSIX host builds: no process-wide barrier here */
++#endif
++    }
+     return changed;
+ }
+ extern "C" __attribute__((noinline)) void ppu_store_note(uint32_t ea, uint32_t size)
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1000,6 +1000,8 @@
+             memcpy(mem, ls, MFC_ATOMIC_LINE);          /* commit local store */
+             { extern void (*g_kz3_putllc_hook)(uint32_t ea);   /* KZ3 patch 1051 */
+               if (g_kz3_putllc_hook) g_kz3_putllc_hook((uint32_t)ea); }
++            { extern void (*g_spu_line_write_hook)(uint32_t ea, uint32_t size);   /* KZ3 patch 2219: after the store */
++              if (g_spu_line_write_hook) g_spu_line_write_hook((uint32_t)ea & ~127u, MFC_ATOMIC_LINE); }
+             /* A committing PUTLLC is a line write like any other, so every
+              * PEER reservation on it is lost and its SPU takes SPU_EVENT_LR.
+              * Silent, this is the same lost update the PPU half was added to
+@@ -1111,6 +1113,8 @@
+           spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC"); }
+         kz3_curcont_check(ctx, ea, mem, ls, "PUTLLUC");  /* KZ3 patch 1013 */
+         memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
++        { extern void (*g_spu_line_write_hook)(uint32_t ea, uint32_t size);   /* KZ3 patch 2219: after the store */
++          if (g_spu_line_write_hook) g_spu_line_write_hook((uint32_t)ea & ~127u, MFC_ATOMIC_LINE); }
+         /* Unconditional, so it invalidates EVERY reservation on the line --
+          * this SPU's included, which is why the notify runs before the
+          * bookkeeping below rather than after it. A peer left holding a
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -714,3 +714,10 @@
+ void (*g_spu_guest_read_hook2)(uint32_t ea, uint32_t size, uint32_t img, uint32_t pc) = 0;
+ void spu_set_guest_read_hook2(void (*hook)(uint32_t ea, uint32_t size, uint32_t img, uint32_t pc)) { g_spu_guest_read_hook2 = hook; }
+ void spu_set_guest_write_hook(void (*hook)(uint32_t ea, uint32_t size)) { g_spu_guest_write_hook = hook; }
++/* KZ3 patch 2219: lock-line commits (PUTLLC success, PUTLLUC, PUTQLLUC; spu_channels.c) and SDCRZ zeroing
++ * (spu_dma.h), after the store; and g_spu_put_after_hook, the DMA PUT path after its copy (spu_dma.h).
++ * Null unless the renderer installs them (KZ3_TEX_GEN_SKIP): one load and a not-taken branch each otherwise. */
++void (*g_spu_line_write_hook)(uint32_t ea, uint32_t size) = 0;
++void (*g_spu_put_after_hook)(uint32_t ea, uint32_t size) = 0;
++void spu_set_line_write_hook(void (*hook)(uint32_t ea, uint32_t size)) { g_spu_line_write_hook = hook; }
++void spu_set_put_after_hook(void (*hook)(uint32_t ea, uint32_t size)) { g_spu_put_after_hook = hook; }
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -216,6 +216,9 @@
+         for (uint32_t offset = 0; offset < size; offset += 128u)
+             spu_coh_notify_write_except((uint32_t)ea + offset, spu);
+         spu_lockline_unlock();
++        /* KZ3 patch 2219: the zeroing is a guest write too (it never reaches the 2033 put hook); null by default. */
++        { extern void (*g_spu_line_write_hook)(uint32_t ea, uint32_t size);   /* spu_coherency.c */
++          if (g_spu_line_write_hook) g_spu_line_write_hook((uint32_t)ea, size); }
+         return 0;
+     }
+     /* SPU_DMAW=lo-hi[,lo-hi...] (hex EAs, up to 8): the same windows from the environment. */
+@@ -804,6 +807,11 @@
+                     if (a == a1) break;
+                 }
+             }
++            /* KZ3 patch 2219: the 2033 hook above runs before the copy, so a walker flip and bind between the two
++             * hash the old bytes and clear the entry's `written`. Under KZ3_TEX_GEN_SKIP (no periodic re-hash) the
++             * same range is noted again once every byte is in memory. Null by default. */
++            { extern void (*g_spu_put_after_hook)(uint32_t ea, uint32_t size);   /* spu_coherency.c */
++              if (g_spu_put_after_hook) g_spu_put_after_hook((uint32_t)ea, size); }
+         }
+         /* Tell whoever is listening where this PUT landed.
+          *
+diff --git a/libs/video/rsx_tex_gen.h b/libs/video/rsx_tex_gen.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_tex_gen.h
+@@ -0,0 +1,88 @@
++/* KZ3 patch 2219: KZ3_TEX_GEN_SKIP, the texture cache trusts its tracked writers at both locations.
++ *
++ * Pure core (no D3D, no Windows): the walker's hash decision under the switch and the page-bitmap helpers it uses,
++ * so tools/smoke/test_tex_gen_skip.c drives the same code as rsx_live_draw.c (ld_tex_hash_due_body).
++ *
++ * The decision for a cached texture at a bind (one per entry per frame):
++ *  - `written` (a tracked write flagged at an earlier flip, or earlier this frame) -> hash;
++ *  - a page of the span set in the live bitmap (a tracked write this frame, before this bind) -> hash, set written;
++ *  - dyn bit 2 (the hash once changed with no tracked write: an unseen writer) -> hash until `pin_quiet` unchanged
++ *    hashes in a row, then the bit drops;
++ *  - location 1 only: the span's EA pages had no PPU store NOTE bit until now (io_fresh, patch 2083) -> hash once;
++ *  - verify mode -> hash anyway (the caller counts "skip said clean, hash differs");
++ *  - else keep the cached decode. No time-based net (LD_TEX_CLEAN_PERIOD is not used): what the bitmap misses is a
++ *    tracking gap, found by verify mode, not papered over by a periodic re-hash.
++ * Writes noted after this bind's test but in the same frame are carried into `written` at the flip
++ * (rsx_tgs_flip_carry, the same rule as ld_td_flip), so the next bind hashes. */
++#ifndef RSX_TEX_GEN_H
++#define RSX_TEX_GEN_H
++#include <stdint.h>
++
++enum { RSX_TGS_OFF = 0, RSX_TGS_ON = 1, RSX_TGS_VERIFY = 2 };
++
++/* KZ3_TEX_GEN_SKIP: unset/0 = off, 1 = on, "verify" (or 2) = hash anyway and count misses. Read once at init. */
++static inline int rsx_tgs_parse(const char* e)
++{
++    if (!e || !e[0] || e[0] == '0') return RSX_TGS_OFF;
++    if (e[0] == 'v' || e[0] == 'V' || e[0] == '2') return RSX_TGS_VERIFY;
++    return RSX_TGS_ON;
++}
++
++/* Decision results: SKIP keeps the decode; every other value hashes, and names why (the [tex-gen] counters). */
++enum { RSX_TGS_D_SKIP = 0, RSX_TGS_D_WRITTEN, RSX_TGS_D_LIVE, RSX_TGS_D_PIN, RSX_TGS_D_IOFRESH, RSX_TGS_D_VERIFY };
++
++#define RSX_TGS_PIN_QUIET 30u   /* unchanged hashes in a row before an unseen-writer pin drops (the 2079 value) */
++
++/* Is any 64 KiB page of [offset, offset + span) set in `td` (one bit per page, 4 GiB)? Span 0 = unknown = written.
++ * The same rule as rsx_live_draw.c's ld_td_test. */
++static inline int rsx_tgs_td_test(const uint32_t* td, uint32_t offset, uint32_t span)
++{
++    if (!span) return 1;
++    const uint64_t end = (uint64_t)offset + span - 1u;
++    const uint32_t p0 = offset >> 16, p1 = (uint32_t)(end > 0xFFFFFFFFull ? 0xFFFFFFFFull : end) >> 16;
++    for (uint32_t p = p0; ; p++) {
++        if (td[p >> 5] & (1u << (p & 31u))) return 1;
++        if (p == p1) break;
++    }
++    return 0;
++}
++
++/* The writer side, any thread: set the pages of [offset, offset + size) (ld_td_mark's bitmap part). */
++static inline void rsx_tgs_td_mark(volatile uint32_t* td, uint32_t offset, uint32_t size)
++{
++    if (!size) return;
++    const uint64_t end = (uint64_t)offset + size - 1u;
++    const uint32_t p0 = offset >> 16, p1 = (uint32_t)(end > 0xFFFFFFFFull ? 0xFFFFFFFFull : end) >> 16;
++    for (uint32_t p = p0; ; p++) {
++        const uint32_t bit = 1u << (p & 31u);
++        if (!(td[p >> 5] & bit)) __atomic_or_fetch(&td[p >> 5], bit, __ATOMIC_RELAXED);
++        if (p == p1) break;
++    }
++}
++
++/* The flip: an entry whose span saw a write this frame (prev = the bits moved aside) is flagged for its next bind. */
++static inline int rsx_tgs_flip_carry(const uint32_t* prev, uint32_t offset, uint32_t span, uint32_t* written)
++{
++    if (*written || !rsx_tgs_td_test(prev, offset, span)) return 0;
++    *written = 1;
++    return 1;
++}
++
++/* The walker's decision under KZ3_TEX_GEN_SKIP (mode != OFF). `live` is the location's live bitmap; io_fresh is
++ * called for location 1 only, when the decision would otherwise not hash (it sets the span's NOTE bits and returns
++ * nonzero when it set one now: a PPU store before that was not noted). */
++static inline int rsx_tgs_decide(int mode, uint32_t location, const uint32_t* live, uint32_t offset, uint32_t span,
++                                 uint32_t quiet, uint32_t pin_quiet, uint32_t* written, uint32_t* dyn,
++                                 int (*io_fresh)(uint32_t offset, uint32_t span))
++{
++    if (*written) return RSX_TGS_D_WRITTEN;
++    if (rsx_tgs_td_test(live, offset, span)) { *written = 1; return RSX_TGS_D_LIVE; }
++    if (*dyn & 2u) {
++        if (quiet < (pin_quiet ? pin_quiet : 1u)) return RSX_TGS_D_PIN;
++        *dyn &= ~2u;   /* the unseen writer went quiet */
++    }
++    if (location == 1u && io_fresh && io_fresh(offset, span)) return RSX_TGS_D_IOFRESH;
++    return mode == RSX_TGS_VERIFY ? RSX_TGS_D_VERIFY : RSX_TGS_D_SKIP;
++}
++
++#endif /* RSX_TEX_GEN_H */

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run a command inside a bubblewrap sandbox.
 #
-#   tools/sandbox.sh [--gpu] [--net] [--ro PATH]... -- <command> [args...]
+#   tools/sandbox.sh [--gpu] [--net] [--readonly] [--ro PATH]... -- <command> [args...]
 #
 # Inside the sandbox:
 #   - /nix (store) is read-only, the game disc ($KZ3_ROOT/Game) is read-only,
@@ -24,6 +24,7 @@ EXTRA_RO=()
 LANE_RO=()
 X11=0
 DISCORD=0
+READONLY=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --gpu) GPU=1; shift ;;
@@ -31,6 +32,7 @@ while [[ $# -gt 0 ]]; do
     --ro) EXTRA_RO+=("$2"); shift 2 ;;
     --x11) X11=1; shift ;;
     --discord) DISCORD=1; shift ;;
+    --readonly) READONLY=1; shift ;;   # review of code from a separate checkout: nothing of the checkout writable, only /tmp
     --) shift; break ;;
     *) break ;;
   esac
@@ -65,7 +67,7 @@ if [[ -f "$ROOT/.kz3-lane" ]]; then
 for d in json.load(open(sys.argv[1]))["lanes"][sys.argv[2]].get("read_dirs", []): print(d)' "$POLICY_MAIN/tools/agents/lanes.json" "$LANE" 2>/dev/null)
 fi
 
-mkdir -p "$ROOT/work" "$ROOT/build"
+(( READONLY )) || mkdir -p "$ROOT/work" "$ROOT/build"   # --readonly binds neither (and may run on a read-only tree)
 
 args=(
   --die-with-parent --new-session
@@ -80,8 +82,6 @@ args=(
   --proc /proc --dev /dev --tmpfs /tmp
   --tmpfs "$HOME"
   --ro-bind "$ROOT" "$ROOT"
-  --bind "$ROOT/work" "$ROOT/work"
-  --bind "$ROOT/build" "$ROOT/build"
   --chdir "$ROOT"
   --setenv HOME "$HOME"
   --setenv KZ3_ROOT "$ROOT"
@@ -92,6 +92,13 @@ args=(
   --setenv PATH "$ROOT/tools/agents/shims:$PATH"   # ninja shim: every build takes a build slot (tools/agents/shims/ninja)
   --setenv TMPDIR /tmp --setenv TMP /tmp --setenv TEMP /tmp --setenv TEMPDIR /tmp
 )
+# --readonly (security review): tests from a separate checkout must not reach this checkout's work/ or
+# build/ (logs, boot-check baselines, run evidence): those stay read-only too; scratch is the tmpfs /tmp only.
+if (( READONLY )); then
+  (( GPU || NET || X11 || DISCORD )) && { echo "sandbox: --readonly takes no --gpu/--net/--x11/--discord" >&2; exit 2; }
+else
+  args+=(--bind "$ROOT/work" "$ROOT/work" --bind "$ROOT/build" "$ROOT/build")
+fi
 # Game is read-only. In lane worktrees (and when it lives on another disk) Game is a symlink: bwrap cannot
 # mount over a symlink, so bind the real target read-only at its own path and let the link resolve.
 if [[ -L "$ROOT/Game" ]]; then

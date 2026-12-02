@@ -6,7 +6,22 @@ project is a pre-release (partly playable): see [RELEASE-CRITERIA.md](docs/RELEA
 ## [Unreleased]
 
 ### Changed
+**Performance**
 - SPU tasks run on a pool of reused host threads by default instead of a new thread per task. On a 6-core PC in Frozen Shores the in-level frame rate rose by about 5 % (10.9 to 11.5 fps) in three of three alternated pairs, and a 20-minute run stayed stable. `KZ3_SPU_TASK_POOL=0` turns it off (issue #69, reported by UncleAggro).
+- The game's archives are decompressed on several threads (up to four, leaving two cores free) instead of one. The decompression time of a Frozen Shores load fell from about 12 s to about 4 s, with byte-identical output. `KZ3_PSARC_PAR=0` restores the single-threaded path.
+- A set of renderer changes (occlusion queries split per segment, cheaper texture change tracking and others) runs by default. In Frozen Shores the frame rate window rose from 23.7 to 24.8 fps on average, higher in three of three alternated pairs; this measured the whole set against the previous build, while the figures in the individual patch notes come from earlier per-patch runs.
+
+**Launcher and install**
+- `recomplauncher.json` names the two inputs (your own disc dump and the optional 1.14 update), the game's save folder and the logs folder, so RecompLauncher can install the port, back up its saves and show its logs.
+- Started from RecompLauncher, the launcher keeps its data, caches and `online.ini` in RecompLauncher's data folder and leaves the update check to RecompLauncher.
+- The release zip is named for its system and CPU: `Project-Helghast-<version>-Windows-x64.zip`.
+
+### Fixed
+**Audio**
+- Clicks at regular intervals in the audio: the native audio mixer stage added in 0.1.11 (K7a) started each 256-sample block from a wrong gain. It now passes the gain on as the original job code does. Its output matched the original job on 146 recorded mixer jobs; it has not been listened to in the game yet (issue #66, reported by UncleAggro).
+
+**Launcher and install**
+- The 0.1.11 package was missing `re/spu/native_gates.tsv`, which the first-run build needs for the native job table. It is packaged now, and the build stops with an error naming the file if it is missing (issue #65, reported by UncleAggro).
 
 ## [0.1.11] - 2026-11-23 (pre-release)
 

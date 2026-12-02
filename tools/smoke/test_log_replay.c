@@ -6,8 +6,10 @@
  *                      reads of a fake guest memory. DIR/fifo-capture.kz3fc (DIR needs a 'work' segment).
  *   replay CAP OUT [adv]  feeds CAP through the CURRENT walker path (cellGcm_rsx_process_fifo) with the stub recorder and
  *                      re-captures what the path did into OUT/fifo-capture.kz3fc. With "adv" the adversarial mode runs.
+ *   drawdig CAP        patch 2225: the per-draw register-file digests of a capture's event stream, one line per draw and a chain (tools/smoke/test_l2a.sh)
  *   cmp A B            compares the event streams of two capture files (ev_compare, the API step 1 plugs its path into).
  *   check CAP          reader-side check: RANGE records whose digest does not match their bytes (gap 6).
+ *                      The FNV digest detects corruption, not forgery.
  *   mutate IN OUT KIND copies a capture with one damage: drop-word, flip-range, swap-words, swap-cmds (valid checksums).
  *   (no mode, LD_FIFO_REPLAY=dir set)   replays a REAL capture dir/fifo-capture.kz3fc into dir/replay-out; LD_FIFO_REPLAY_ADV=1
  *                      adds the adversarial mode. Exit 0 = the path reproduced the capture, 1 = divergence, 4 = adversarial
@@ -93,9 +95,9 @@ static void ev_from_rec(uint32_t type, const uint8_t* p, uint32_t len, evctx* cx
     ev_t e; memset(&e, 0, sizeof e);
     switch (type) {
     case RSX_FC_CMD: {
-        const uint32_t hdr = rsx_fc_get32(p + 4), n = rsx_fc_get32(p + 8);
         if (len < 12) break;
-        if (hdr == 0) { e.kind = EV_NOP; e.a = rsx_fc_get32(p + 12); evs_add(out, e); break; }
+        const uint32_t hdr = rsx_fc_get32(p + 4), n = rsx_fc_get32(p + 8);
+        if (hdr == 0) { if (len >= 16) { e.kind = EV_NOP; e.a = rsx_fc_get32(p + 12); evs_add(out, e); } break; }
         if (n == 0) { e.kind = EV_CTL; e.a = hdr; evs_add(out, e); break; }
         const uint32_t method = hdr & 0x1FFCu, subch = (hdr >> 13) & 7u, noninc = (hdr >> 29) == 2u;
         for (uint32_t i = 0; i < n && 12 + i * 4 + 4 <= len; i++) {
@@ -139,22 +141,116 @@ static uint64_t ev_key(uint32_t type, const uint8_t* p, uint32_t len)
 /* ======================= capture in memory ======================= */
 typedef struct { uint32_t type, len; uint8_t* p; } crec;
 typedef struct { crec* r; size_t n, cap; int bad_range; uint32_t frame_start, frame_count; } cap_t;
+static void cap_free(cap_t* c) { for (size_t i = 0; i < c->n; i++) free(c->r[i].p); free(c->r); memset(c, 0, sizeof *c); }
+
+static int capture_record_error(size_t i, uint32_t type, const char* reason)
+{
+    static const char* const names[] = {
+        [RSX_FC_CONFIG] = "CONFIG", [RSX_FC_IMAGE] = "IMAGE", [RSX_FC_PASS] = "PASS",
+        [RSX_FC_CMD] = "CMD", [RSX_FC_PASS_END] = "PASS_END", [RSX_FC_RANGE] = "RANGE",
+        [RSX_FC_WORD] = "WORD", [RSX_FC_COPY] = "COPY", [RSX_FC_FLIP] = "FLIP",
+        [RSX_FC_SPU_NOTE] = "SPU_NOTE", [RSX_FC_DRAIN] = "DRAIN", [RSX_FC_FRAME] = "FRAME",
+        [RSX_FC_END] = "END",
+    };
+    const char* name = type < sizeof names / sizeof names[0] && names[type] ? names[type] : "unknown";
+    fprintf(stderr, "[replay] record %zu (%s, type %u): %s\n", i, name, type, reason);
+    return 1;
+}
+
+static const char* capture_payload_error(const rsx_fc_rec* r)
+{
+    const uint8_t* p = r->p;
+    const uint32_t len = r->len;
+    switch (r->type) {
+    case RSX_FC_CONFIG: {
+        if (len < 36) return "CONFIG header needs 36 bytes";
+        const uint32_t n_io = rsx_fc_get32(p + 32);
+        if (n_io > 65536) return "CONFIG IO mapping count exceeds 65536";
+        const uint32_t map_end = 36 + 4 * n_io;
+        /* Patch 2164 appends five words per display buffer. A map-only
+         * record supplies everything the stub replay needs. */
+        if (len != map_end && len != map_end + 20 * CELL_GCM_MAX_DISPLAY_BUFFER_NUM)
+            return "CONFIG length disagrees with IO mapping count and display table";
+        return NULL;
+    }
+    case RSX_FC_IMAGE:
+        if (len < 12) return "IMAGE header needs 12 bytes";
+        return rsx_fc_get32(p + 8) == len - 12 ? NULL : "IMAGE byte count disagrees with payload length";
+    case RSX_FC_PASS:
+        return len >= 16 ? NULL : "PASS needs 16 bytes";
+    case RSX_FC_CMD: {
+        if (len < 12) return "CMD header needs 12 bytes";
+        const uint32_t count = rsx_fc_get32(p + 8);
+        if (count > (len - 12) / 4) return "CMD word count exceeds payload length";
+        const int nop = rsx_fc_get32(p + 4) == 0;
+        if (nop && count != 1) return "CMD NOP run needs one length word";
+        const uint64_t words = nop ? rsx_fc_get32(p + 12) : (uint64_t)count + 1;
+        if ((uint64_t)rsx_fc_get32(p) + 4 * words > 0x100000000ull)
+            return "CMD span exceeds the FIFO address space";
+        return NULL;
+    }
+    case RSX_FC_PASS_END:
+        return len >= 24 ? NULL : "PASS_END needs 24 bytes";
+    case RSX_FC_RANGE: {
+        if (len < RSX_FC_RANGE_HEAD) return "RANGE header needs 32 bytes";
+        const uint32_t bytes = rsx_fc_get32(p + 12);
+        if ((rsx_fc_get32(p + 16) & RSX_FC_F_BYTES) && bytes > len - RSX_FC_RANGE_HEAD)
+            return "RANGE byte count exceeds payload length";
+        if ((uint64_t)rsx_fc_get32(p + 8) + bytes > 0x100000000ull)
+            return "RANGE span exceeds its address space";
+        return NULL;
+    }
+    case RSX_FC_WORD:
+        return len >= 16 ? NULL : "WORD needs 16 bytes";
+    case RSX_FC_COPY:
+        if (len < 48) return "COPY needs 48 bytes";
+        return rsx_fc_get32(p) == 1 && len < 108 ? "COPY NV3089 needs 108 bytes" : NULL;
+    case RSX_FC_FLIP:
+        return len == 12 ? NULL : "FLIP needs exactly 12 bytes";
+    case RSX_FC_SPU_NOTE:
+        return len >= 20 ? NULL : "SPU_NOTE needs 20 bytes";
+    case RSX_FC_DRAIN:
+        return len >= 12 ? NULL : "DRAIN needs 12 bytes";
+    case RSX_FC_FRAME:
+        return len >= 8 ? NULL : "FRAME needs 8 bytes";
+    default:
+        return "unknown capture record type";
+    }
+}
+
 static int cap_load(cap_t* c, const char* path)
 {
-    rsx_fc_reader rd; rsx_fc_rec rec; int rc;
+    rsx_fc_reader rd; rsx_fc_rec rec; int rc, saw_config = 0;
     memset(c, 0, sizeof *c);
     if ((rc = rsx_fc_r_open(&rd, path)) != 0) return rc;
     c->frame_start = rd.frame_start; c->frame_count = rd.frame_count;
     while ((rc = rsx_fc_r_next(&rd, &rec)) == 1) {
-        if (c->n == c->cap) { c->cap = c->cap ? c->cap * 2 : 4096; c->r = (crec*)realloc(c->r, c->cap * sizeof(crec)); }
+        const char* error = capture_payload_error(&rec);
+        if (!error && rec.type == RSX_FC_CONFIG) {
+            if (saw_config) error = "duplicate CONFIG";
+            saw_config = 1;
+        }
+        if (error) { capture_record_error(c->n, rec.type, error); rc = -6; break; }
+        if (c->n == INT32_MAX) { capture_record_error(c->n, rec.type, "too many capture records"); rc = -6; break; }
+        if (c->n == c->cap) {
+            const size_t capacity = c->cap ? c->cap * 2 : 4096;
+            crec* records = capacity <= SIZE_MAX / sizeof *records ? realloc(c->r, capacity * sizeof *records) : NULL;
+            if (!records) { capture_record_error(c->n, rec.type, "cannot allocate capture record table"); rc = -5; break; }
+            c->r = records;
+            c->cap = capacity;
+        }
+        uint8_t* payload = malloc(rec.len);
+        if (!payload) { capture_record_error(c->n, rec.type, "cannot allocate capture payload"); rc = -5; break; }
+        memcpy(payload, rec.p, rec.len);
         crec* x = &c->r[c->n++];
-        x->type = rec.type; x->len = rec.len; x->p = (uint8_t*)malloc(rec.len + 1); memcpy(x->p, rec.p, rec.len);
+        *x = (crec){rec.type, rec.len, payload};
         if (rec.type == RSX_FC_RANGE && rsx_fc_range_check(&rec) != 0) c->bad_range++;
     }
+    if (rc == -4) capture_record_error(c->n, RSX_FC_END, "END length or capture totals disagree");
     rsx_fc_r_close(&rd);
+    if (rc != 0) cap_free(c);
     return rc == 0 ? 0 : -100 + rc;
 }
-static void cap_free(cap_t* c) { for (size_t i = 0; i < c->n; i++) free(c->r[i].p); free(c->r); memset(c, 0, sizeof *c); }
 static void cap_events(const cap_t* c, evs_t* out)
 {
     evctx* cx = (evctx*)calloc(1, sizeof *cx);
@@ -249,6 +345,8 @@ static void sm_reset(void)
 #define IO_ADDR   0x00100000u
 #define IO_SIZE   0x00300000u
 #define CMD_SIZE  0x00300000u
+#define HOST_HEAP_BASE 0x00500000u
+static uint64_t g_vm_len;
 static u32 host_alloc(u32 size, u32 align);
 static void host_w32(u32 ea, u32 v);
 /* ======================= the replay driver ======================= */
@@ -462,20 +560,25 @@ static void replay_hook(uint32_t type, const void* head, uint32_t hlen, uint32_t
     flush_inputs();
 }
 
-static void apply_cmd(const crec* r)
+static int apply_cmd(size_t index)
 {
+    const crec* r = &C.r[index];
     const uint32_t off = rsx_fc_get32(r->p), hdr = rsx_fc_get32(r->p + 4), n = rsx_fc_get32(r->p + 8);
-    if (hdr == 0) { const uint32_t w = rsx_fc_get32(r->p + 12); for (uint32_t i = 0; i < w; i++) { const u32 ea = gcm_io2ea(off + i * 4); if (ea) vm_write32(ea, 0); } return; }
-    u32 ea = gcm_io2ea(off);
-    if (ea) vm_write32(ea, hdr);
-    for (uint32_t i = 0; i < n; i++) { ea = gcm_io2ea(off + 4 + i * 4); if (ea) vm_write32(ea, rsx_fc_get32(r->p + 12 + i * 4)); }
+    const uint32_t words = hdr ? n + 1 : rsx_fc_get32(r->p + 12);
+    for (uint32_t i = 0; i < words; i++) {
+        const uint32_t ea = gcm_io2ea(off + i * 4);
+        if (!ea) continue;
+        if ((uint64_t)ea + 4 > g_vm_len)
+            return capture_record_error(index, r->type, "CMD write outside guest memory");
+        vm_write32(ea, i == 0 || hdr == 0 ? hdr : rsx_fc_get32(r->p + 12 + (i - 1) * 4));
+    }
+    return 0;
 }
 
 /* Pass 156: the guest address layout comes from the CONFIG record. ppu_hle_inject_base (the label page at +0, the control page
  * at +0x2000) is assigned by the game's boot code, 0x7F000000 in a real capture and 0x20000000 in the test default; the walker
  * addresses labels and the control register through it, so it must be set BEFORE cellGcmSetupContext and the guest memory
  * must reach it (word 2 = the capture's vm size). Rounds 155's harness took the default and wrote labels outside its memory. */
-static uint64_t g_vm_len;
 static int vm_map(uint64_t len)
 {
     void* m = mmap(NULL, (size_t)len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);   /* lazily committed */
@@ -483,22 +586,56 @@ static int vm_map(uint64_t len)
     vm_base = (uint8_t*)m; g_vm_len = len;
     return 0;
 }
+
+/* The payloads and their source lengths passed cap_load. Check all direct
+ * capture-supplied VM destinations before opening the re-capture or invoking
+ * the walker, including writes consumed from an observer callback. */
+static int replay_check_guest_spans(void)
+{
+    for (size_t i = 0; i < C.n; i++) {
+        const crec* r = &C.r[i];
+        const uint8_t* p = r->p;
+        if (r->type == RSX_FC_IMAGE && (uint64_t)rsx_fc_get32(p + 4) + rsx_fc_get32(p + 8) > g_vm_len)
+            return capture_record_error(i, r->type, "IMAGE copy outside guest memory");
+        if (r->type == RSX_FC_RANGE && rsx_fc_get32(p) == RSX_FC_RD_WALKER &&
+            (rsx_fc_get32(p + 16) & RSX_FC_F_BYTES) && (uint64_t)rsx_fc_get32(p + 8) + rsx_fc_get32(p + 12) > g_vm_len)
+            return capture_record_error(i, r->type, "walker RANGE copy outside guest memory");
+        if (r->type == RSX_FC_WORD) {
+            const uint32_t dir = rsx_fc_get32(p), tag = rsx_fc_get32(p + 4);
+            if ((dir == 0 || (dir == 1 && tag >= 12 && tag <= 14)) && (uint64_t)rsx_fc_get32(p + 8) + 4 > g_vm_len)
+                return capture_record_error(i, r->type, "WORD write outside guest memory");
+        }
+    }
+    return 0;
+}
 /* Negative controls (pass 156): LD_REPLAY_OLD_VM / _PREFIX / _REF / _REPORT put back what the pass 155 harness did, so the test
  * can show each real-capture failure comes back without its fix. They are test switches, never set outside test_log_replay.sh. */
 static int replay_vm_from_config(void)
 {
     const crec* cfg = NULL;
-    for (size_t i = 0; i < C.n; i++) if (C.r[i].type == RSX_FC_CONFIG) { cfg = &C.r[i]; break; }
-    if (!cfg || cfg->len < 36) { fprintf(stderr, "[replay] no usable CONFIG record\n"); return 1; }
+    size_t i;
+    for (i = 0; i < C.n; i++) if (C.r[i].type == RSX_FC_CONFIG) { cfg = &C.r[i]; break; }
+    if (!cfg) { fprintf(stderr, "[replay] no CONFIG record\n"); return 1; }
     const uint32_t vmsz = rsx_fc_get32(cfg->p + 8), lab = rsx_fc_get32(cfg->p + 24), ctl = rsx_fc_get32(cfg->p + 28);
     /* word 2 is (u32)(ppu_vm_size ? ppu_vm_size : VM_TOTAL_SIZE): 0 = the full 4 GiB reservation (the game never sets ppu_vm_size) */
     g_vm_len = vmsz ? vmsz : 0x100000000ull;
     if (is1(getenv("LD_REPLAY_OLD_VM"))) {     /* pass 155: the toolkit's default base and a memory of base + 64 KiB, whatever the capture says */
         const uint32_t def = ppu_hle_inject_base;
-        vm_base = (uint8_t*)calloc(1, def + 0x10000u); ppu_vm_size = def + 0x10000u; g_vm_len = def + 0x10000u;
-        return 0;
+        g_vm_len = (uint64_t)def + 0x10000u;
+        if (replay_check_guest_spans()) return 1;
+        ppu_vm_size = def + 0x10000u;
+        vm_base = (uint8_t*)calloc(1, (size_t)g_vm_len);
+        return vm_base ? 0 : 1;
     }
-    if (ctl != lab + 0x2000u || g_vm_len < (uint64_t)lab + 0x10000u) { fprintf(stderr, "[replay] CONFIG layout unexpected: vm size 0x%X labels 0x%X control 0x%X\n", vmsz, lab, ctl); return 1; }
+    if (ctl != (uint64_t)lab + 0x2000u || g_vm_len < (uint64_t)lab + 0x10000u || g_vm_len < HOST_HEAP_BASE + 0x1000u)
+        return capture_record_error(i, cfg->type, "CONFIG guest memory does not fit control and replay setup data");
+    const uint32_t n_io = rsx_fc_get32(cfg->p + 32);
+    for (uint32_t n = 0; n < n_io; n++) {
+        const uint32_t ea_page = rsx_fc_get32(cfg->p + 36 + 4 * n) & 0xFFFFu;
+        if (((uint64_t)ea_page + 1) * 0x100000u > g_vm_len)
+            return capture_record_error(i, cfg->type, "CONFIG maps a page outside guest memory");
+    }
+    if (replay_check_guest_spans()) return 1;
     ppu_hle_inject_base = lab;
     if (vm_map(g_vm_len)) return 1;
     ppu_vm_size = vmsz;
@@ -560,6 +697,12 @@ static void pubtrace_cb(uint64_t seq, unsigned kind, uint32_t ea, uint32_t val, 
 }
 static void pub_trace_open(void)
 {
+#ifdef RSX_PUB_JITTER_MAX
+    {   /* patch 2225: RSX_SPINE_JITTER=seed (host only, default off) jitters the inline retire; the product never reads it */
+        const char* j = getenv("RSX_SPINE_JITTER");
+        if (j && *j) rsx_pub_set_jitter((uint64_t)strtoull(j, NULL, 0));
+    }
+#endif
     const char* p = getenv("LD_REPLAY_PUBTRACE");
     if (!p || !*p) return;
     g_pubtrace = fopen(p, "w");
@@ -568,8 +711,13 @@ static void pub_trace_open(void)
 static void pub_report(void)
 {
     rsx_pub_stats s; rsx_pub_stats_snapshot(&s);
-    printf("[replay-pub] mode=%d lag=%u rec=%llu retired=%llu stores=%llu barriers=%llu held_max=%llu bad=%llu empty_bad=%llu owner_bad=%llu rep=%llu repcalc=%llu pending=%u passes=%llu\n",
-           rsx_pub_mode(), rsx_pub_lag(), s.rec, s.retired, s.stores, s.barriers, s.held_max, s.bad, s.empty_bad, s.owner_bad, s.rep, s.repcalc, rsx_pub_pending(), s.passes);
+    printf("[replay-pub] mode=%d lag=%u rec=%llu retired=%llu stores=%llu barriers=%llu held_max=%llu bad=%llu empty_bad=%llu owner_bad=%llu rep=%llu repcalc=%llu pending=%u passes=%llu jit=%llx\n",
+           rsx_pub_mode(), rsx_pub_lag(), s.rec, s.retired, s.stores, s.barriers, s.held_max, s.bad, s.empty_bad, s.owner_bad, s.rep, s.repcalc, rsx_pub_pending(), s.passes,
+#ifdef RSX_PUB_JITTER_MAX
+           (unsigned long long)rsx_pub_jitter_sig());
+#else
+           0ull);
+#endif
     g_rsx_pub_trace = NULL;
     if (g_pubtrace) { fclose(g_pubtrace); g_pubtrace = NULL; }
 }
@@ -614,7 +762,7 @@ static int replay_run(const char* out_dir, int adv)
     const uint32_t n_io = rsx_fc_get32(cfg->p + 32);
     for (uint32_t i = 0; i < n_io; i++) { const uint32_t v = rsx_fc_get32(cfg->p + 36 + i * 4); s_ea_address_table[v >> 16] = (u16)(v & 0xFFFF); s_io_address_table[v & 0xFFFF] = (u16)(v >> 16); }
     for (size_t i = 0; i < n; i++)
-        if (C.r[i].type == RSX_FC_IMAGE) { const uint32_t a = rsx_fc_get32(C.r[i].p + 4), l = rsx_fc_get32(C.r[i].p + 8); if ((uint64_t)a + l > g_vm_len) { fprintf(stderr, "[replay] IMAGE 0x%X+0x%X outside the guest memory 0x%llX\n", a, l, (unsigned long long)g_vm_len); return 1; } memcpy(vm_base + a, C.r[i].p + 12, l); }
+        if (C.r[i].type == RSX_FC_IMAGE) { const uint32_t a = rsx_fc_get32(C.r[i].p + 4), l = rsx_fc_get32(C.r[i].p + 8); memcpy(vm_base + a, C.r[i].p + 12, l); }
     /* the walker's frame counter starts where the capture's window did, so the re-capture window opens at once */
     char dir[700]; snprintf(dir, sizeof dir, "%s", out_dir);
     setenv("LD_FIFO_CAPTURE", dir, 1);
@@ -653,10 +801,9 @@ static int replay_run(const char* out_dir, int adv)
         if (terminated) end_get = rsx_fc_get32(C.r[j].p);
         for (size_t q = i + 1; q < j; q++) {            /* what the walker finds in guest memory in this pass */
             const crec* r = &C.r[q];
-            if (r->type == RSX_FC_CMD) apply_cmd(r);
+            if (r->type == RSX_FC_CMD) { if (apply_cmd(q)) return 1; }
             else if (r->type == RSX_FC_RANGE && rsx_fc_get32(r->p) == RSX_FC_RD_WALKER && (rsx_fc_get32(r->p + 16) & RSX_FC_F_BYTES)) {
                 const uint32_t a = rsx_fc_get32(r->p + 8), l = rsx_fc_get32(r->p + 12);
-                if ((uint64_t)a + l > g_vm_len) { fprintf(stderr, "[replay] walker RANGE 0x%X+0x%X outside the guest memory 0x%llX\n", a, l, (unsigned long long)g_vm_len); return 1; }
                 memcpy(vm_base + a, r->p + RSX_FC_RANGE_HEAD, l);
             } else if (r->type == RSX_FC_WORD && rsx_fc_get32(r->p) == 0) vm_write32(rsx_fc_get32(r->p + 8), rsx_fc_get32(r->p + 12));
         }
@@ -700,7 +847,7 @@ static int replay_run(const char* out_dir, int adv)
 /* ======================= synthetic capture ("gen") ======================= */
 #define SRC_OFF 0x100000u
 #define DST_OFF 0x180000u
-static uint32_t g_heap = 0x00500000u;
+static uint32_t g_heap = HOST_HEAP_BASE;
 static u32 host_alloc(u32 size, u32 align) { if (!align) align = 4; g_heap = (g_heap + align - 1u) & ~(align - 1u); u32 r = g_heap; g_heap += size; return r; }
 static void gw32(uint32_t ea, uint32_t v) { uint8_t* p = vm_base + ea; p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
 static void host_w32(u32 ea, u32 v) { gw32(ea, v); }
@@ -857,7 +1004,7 @@ static int cmp_files(const char* fa, const char* fb, int quiet, int drop_prefix)
     cap_t a, b; evs_t ea = {0}, eb = {0}; cmp_t r;
     int rc;
     if ((rc = cap_load(&a, fa))) { printf("FAIL: cannot load %s (%d)\n", fa, rc); return -1; }
-    if ((rc = cap_load(&b, fb))) { printf("FAIL: cannot load %s (%d)\n", fb, rc); return -1; }
+    if ((rc = cap_load(&b, fb))) { printf("FAIL: cannot load %s (%d)\n", fb, rc); cap_free(&a); return -1; }
     if (drop_prefix) {      /* the unreplayable walker records before the first PASS (see replay_run); C is the same capture */
         size_t first_pass = a.n, w = 0;
         for (size_t i = 0; i < a.n; i++) if (a.r[i].type == RSX_FC_PASS) { first_pass = i; break; }
@@ -973,6 +1120,18 @@ int main(int argc, char** argv)
         rc = replay_run(argv[3], argc > 4 && !strcmp(argv[4], "adv"));
         return rc ? 1 : (g_hazards ? 4 : 0);
     }
+    if (!strcmp(mode, "drawdig") && argc > 2) {   /* patch 2225: one line per draw "draw N <register-file digest>" and a chain over all of them */
+        cap_t c; evs_t e = {0}; const int rc = cap_load(&c, argv[2]);
+        if (rc) { printf("FAIL: cannot read %s (%d)\n", argv[2], rc); return 2; }
+        cap_events(&c, &e);
+        uint64_t chain = RSX_FC_FNV_SEED; size_t nd = 0;
+        for (size_t i = 0; i < e.n; i++) if (e.e[i].kind == EV_DRAW) {
+            printf("draw %u %016llx\n", e.e[i].a, (unsigned long long)e.e[i].dig);
+            chain = (chain ^ e.e[i].dig) * 0x100000001B3ull; nd++;
+        }
+        printf("[drawdig] draws=%zu chain=%016llx\n", nd, (unsigned long long)chain);
+        cap_free(&c); evs_free(&e); return 0;
+    }
     if (!strcmp(mode, "cmp") && argc > 3) { const int r = cmp_files(argv[2], argv[3], 0, 0); return r ? 1 : 0; }
     if (!strcmp(mode, "check") && argc > 2) {
         cap_t c; const int rc = cap_load(&c, argv[2]);
@@ -982,5 +1141,6 @@ int main(int argc, char** argv)
     }
     if (!strcmp(mode, "mutate") && argc > 4) return mutate_run(argv[2], argv[3], argv[4]);
     puts("usage: gen DIR | replay CAP OUTDIR [adv] | cmp A B | check CAP | mutate IN OUT KIND | LD_FIFO_REPLAY=dir (no mode)");
+    puts("The FNV digest detects corruption, not forgery.");
     return 2;
 }

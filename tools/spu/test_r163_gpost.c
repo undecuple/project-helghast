@@ -364,11 +364,21 @@ static int shim_check(const char* path)
 {
     FILE* f = fopen(path, "r");
     if (!f) return -1;
-    char buf[1 << 16];
+    /* the override file is well past 64 KiB: read all of it (a 64 KiB buffer lost the shim text near line 950) */
+    static char buf[1 << 22];
     size_t k = fread(buf, 1, sizeof buf - 1, f);
+    int whole = feof(f);
     buf[k] = 0;
     fclose(f);
-    return strstr(buf, "if (!s_want && !s_logn) { orig(ctx); return; }") ? 0 : 1;
+    if (!whole) return -1;
+    /* the unset fast path: "if (!s_want && !s_logn<more '&& !flag' terms, e.g. patch 2237's && !s_e31>) { orig(ctx); return; }"
+     * on one line; every term must be a negated flag, so the path stays "nothing set -> call the original" */
+    for (const char* p = strstr(buf, "if (!s_want && !s_logn"); p; p = strstr(p + 1, "if (!s_want && !s_logn")) {
+        const char* q = p + strlen("if (!s_want && !s_logn");
+        while (strncmp(q, " && !s_", 7) == 0) { q += 7; while ((*q >= 'a' && *q <= 'z') || (*q >= '0' && *q <= '9') || *q == '_') q++; }
+        if (strncmp(q, ") { orig(ctx); return; }", 24) == 0) return 0;
+    }
+    return 1;
 }
 
 int main(int argc, char** argv)

@@ -14,11 +14,15 @@ Rules for every KZ3_/LD_/RSX_ variable whose value is a drive path (X:\\... or X
   host-side names such as KZ3_STAGE_EXE stay relative) is refused: the game resolves it against its own app folder in the run
   dir, so every write fails (SPU pass 159 record run, 2026-11-11). Give it as Z:\\...
 
+A known mismatch between the loaded NVIDIA kernel module and the runner's NVIDIA Vulkan ICD also refuses the run.
+
 usage: runenv_check.py ROOT      exit 0 = fine, 1 = refused (reasons on stderr)
 """
 import os
 import re
 import sys
+
+from runprov import nvidia_kernel, nvidia_userspace, val
 
 DRIVE = re.compile(r"^([A-Za-z]):[\\/]")
 PREFIXES = ("KZ3_", "LD_", "RSX_")
@@ -81,11 +85,21 @@ def check(env, root, make_dirs=True):
     return problems
 
 
-def main():
-    if len(sys.argv) != 2:
+def driver_problem():
+    kernel = val(nvidia_kernel())
+    userspace = val(nvidia_userspace())
+    if kernel and userspace and kernel != userspace:
+        return f"NVIDIA driver mismatch: kernel module {kernel}, Vulkan user-space {userspace}"
+    return None
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) != 1:
         print(__doc__.strip().splitlines()[-1], file=sys.stderr)
         return 2
-    problems = check(os.environ, sys.argv[1])
+    mismatch = driver_problem()
+    problems = [mismatch] if mismatch else check(os.environ, args[0])
     for p in problems:
         print("runenv-check: " + p, file=sys.stderr)
     return 1 if problems else 0

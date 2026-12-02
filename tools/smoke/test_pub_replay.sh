@@ -24,7 +24,10 @@ if [[ ! -f "$V/rsx_pub.c" ]]; then
   if [[ "${KZ3_ALLOW_SKIP:-0}" == 1 ]]; then echo "[test_pub_replay] SKIP: no patched toolkit with patch 2197 ($V) (KZ3_ALLOW_SKIP=1)"; exit 77; fi
   echo "[test_pub_replay] FAIL: no patched toolkit with patch 2197 ($V); run tools/ps3recomp-patched.sh, or KZ3_ALLOW_SKIP=1 to skip"; exit 1
 fi
-REL="build/smoke-host/pub-replay"; O="$ROOT/$REL"; rm -rf "$O"; mkdir -p "$O/work"
+tmp_root="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)" || exit 1
+O="$(mktemp -d "$tmp_root/kz3-pub-replay.XXXXXX")" || exit 1
+trap 'rm -rf -- "${O:?}"' EXIT
+mkdir -p "$O/work" || exit 1
 rc=0; fail() { echo "[test_pub_replay] FAIL: $*"; rc=1; }
 CF=(-std=gnu17 -O1 -g -w -ffunction-sections -fdata-sections "-Wl,--gc-sections" -pthread)
 build() { # treeroot out [extra gcc args]: the replay harness over the tree's walker (and P when the tree has it)
@@ -41,12 +44,28 @@ HAVE_BASE=0; SKIPS=0
 skip() { echo "[test_pub_replay] SKIP: $*"; SKIPS=$((SKIPS+1)); }
 SUB="$ROOT/third_party/ps3recomp"
 if [[ -d "$SUB/libs/video" ]]; then
+  # A read-only worktree can expose the checked-out files without its gitdir.
+  # Report the commit when readable. The identity check still runs on the files.
+  baseline_commit="$(python3 -IB - "$ROOT" "$SUB" <<'PY'
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(sys.argv[1]) / "tools/remote"))
+try:  # the remote-build kit is private; the public tree reports no commit
+    from kz3remote import git_head
+except ImportError:
+    git_head = lambda _repo: None
+
+print(git_head(Path(sys.argv[2])) or "metadata unavailable")
+PY
+)" || exit 1
+  echo "[test_pub_replay] baseline ps3recomp: $baseline_commit"
   mkdir -p "$O/base/libs/video"; cp -a "$SUB/libs/video/." "$O/base/libs/video/"; ln -s "$PT/runtime" "$O/base/runtime"; ln -s "$PT/include" "$O/base/include"
   okb=1
   for pp in "$ROOT"/port/patches/*.patch; do
     n="$(basename "$pp" | cut -d- -f1)"; [[ "$n" =~ ^[0-9]+$ && "$n" -lt 2197 ]] || continue
     grep -q '^+++ b/libs/video/' "$pp" || continue
-    (cd "$ROOT" && git apply --include="$REL/base/libs/video/*" --whitespace=nowarn --directory="$REL/base" "$pp") >>"$O/base.log" 2>&1 || { okb=0; break; }
+    GIT_CEILING_DIRECTORIES="$O" git -C "$O/base" apply --include='libs/video/*' --whitespace=nowarn "$pp" >>"$O/base.log" 2>&1 || { okb=0; break; }
   done
   if [[ $okb == 1 && ! -f "$O/base/libs/video/rsx_pub.h" ]]; then build "$O/base" "$O/tb" && HAVE_BASE=1 || fail "build baseline"
   else skip "identity-to-baseline: the pre-2197 baseline tree could not be built ($(head -1 "$O/base.log" 2>/dev/null | cut -c1-120))"; fi

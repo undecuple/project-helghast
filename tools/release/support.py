@@ -58,20 +58,23 @@ def newest(patterns, n):
     return sorted(files, key=lambda p: (os.path.getmtime(p), p), reverse=True)[:n]
 
 
-def candidates(root, data):
+def candidates(root, data, state=None, config=None):
     """-> [(archive name, path)] in priority order; only files inside the install folder or the data folder."""
     out = []
-    games = newest([os.path.join(d, "logs", "Killzone3-PC-*.log") for d in {data, root}] +
-                   [os.path.join(root, "build", "**", "logs", "Killzone3-PC-*.log")], KEEP_RUNS)
+    setup_logs = os.path.join(state, "logs") if state is not None else root
+    install_settings = config or root
+    state, config = state or root, config or data
+    games = newest([os.path.join(d, "logs", "Killzone3-PC-*.log") for d in {data, root, state}] +
+                   [os.path.join(state, "build", "**", "logs", "Killzone3-PC-*.log")], KEEP_RUNS)
     for p in games:
         out.append(("logs/" + os.path.basename(p), p))
-    for p in newest([os.path.join(root, names.FIRSTRUN_LOG), os.path.join(root, names.FILE_BASE + "-firstrun-*.log")], 2):
+    for p in newest([os.path.join(setup_logs, names.FIRSTRUN_LOG), os.path.join(setup_logs, names.FILE_BASE + "-firstrun-*.log")], 2):
         out.append((os.path.basename(p), p))
-    out.append((names.SETUP_LOG, os.path.join(root, names.SETUP_LOG)))
-    out.append(("launcher.log", os.path.join(root, "logs", "launcher.log")))
-    out.append(("kz3-install.ini", os.path.join(root, "kz3-install.ini")))
+    out.append((names.SETUP_LOG, os.path.join(setup_logs, names.SETUP_LOG)))
+    out.append(("launcher.log", os.path.join(state, "logs", "launcher.log")))
+    out.append(("kz3-install.ini", os.path.join(install_settings, "kz3-install.ini")))
     for n in ("display.ini", "keybinds.ini"):
-        out.append((n, os.path.join(data, n)))
+        out.append((n, os.path.join(config, n)))
     return out
 
 
@@ -88,14 +91,14 @@ def jget(path):
         return {}
 
 
-def facts(root, texts, trimmed, red, cap=CAP):
+def facts(root, texts, trimmed, red, cap=CAP, state=None):
     ver = "unknown"
     try:
         ver = read_text(os.path.join(root, "VERSION.txt")).strip() or ver
     except OSError:
         pass
     man = jget(os.path.join(root, "manifest.json"))
-    f = (jget(os.path.join(root, "build", "paths.json")).get("facts") or {})
+    f = (jget(os.path.join(state or root, "build", "paths.json")).get("facts") or {})
     eboot = (f.get("eboot_elf") or {}).get("version") or "unknown"
     gpu = "not in the logs"
     for n, t in texts.items():
@@ -129,13 +132,13 @@ def trim(texts, cap):
     return trimmed
 
 
-def build(root, data, out_dir, red, stamp, cap=CAP):
+def build(root, data, out_dir, red, stamp, cap=CAP, state=None, config=None):
     """-> (zip path, [skipped reasons]); zip path "" when there was nothing to collect."""
     texts, skipped = {}, []
-    for arc, path in candidates(root, data):
+    for arc, path in candidates(root, data, state, config):
         if not os.path.isfile(path):
             continue
-        if refused(arc) or refused(path) or not inside(path, root, data):
+        if refused(arc) or refused(path) or not inside(path, *[p for p in (root, data, state, config) if p]):
             skipped.append(f"refused {arc}")
             continue
         try:
@@ -147,7 +150,7 @@ def build(root, data, out_dir, red, stamp, cap=CAP):
     if not texts:
         return "", skipped
     trimmed = trim(texts, cap - 4096)     # room for facts.txt
-    texts["facts.txt"] = facts(root, texts, trimmed, red, cap)
+    texts["facts.txt"] = facts(root, texts, trimmed, red, cap, state)
     os.makedirs(out_dir, exist_ok=True)
     dest = os.path.join(out_dir, zip_name(stamp))
     with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
