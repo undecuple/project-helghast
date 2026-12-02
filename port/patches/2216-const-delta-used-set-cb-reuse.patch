@@ -1,0 +1,690 @@
+KZ3 patch 2216 (walker plan W4, const-delta part): KZ3_CONST_DELTA (default 0 = off; 1 = on; 2 = on + verify) fills each draw's vertex constant-buffer slot with only the constants its vertex program reads, reuses the last filled slot when none of those constants changed, and reuses the last pixel-constant block when its source bytes are equal.
+
+Cause (read from the code and the probe logs, NOT run in the game): every live draw copies all 512 transform constants + the 32-byte viewport tail (8224 bytes) into a fresh slot of the vertex constant ring, and uploads the pixel block again, whether or not anything changed. [s7-fill] in the probe run (K4, t=183-194, LD_CB_REUSE off) puts vcb_ms at 0.36-0.57 and pcb_ms at 0.11-0.18 per flip at 780-1380 draws per flip.
+
+Why not "copy the changed range": each draw's root CBV points at a fresh ring slot that still holds an earlier lap's bytes, so bytes not copied are stale, not unchanged (pass 137 reached the same verdict for "copy [0, highest written]", the RE notes). Building a slot as "previous slot + delta" needs a read of the write-combined upload heap or a per-draw GPU copy; both cost more than they save. The change information therefore only decides (a) which constants a slot must hold and (b) whether an older slot can be pointed at again.
+
+Change:
+(1) rsx_dispatch: u64 const_dirty[8], one bit per constant slot whose stored value changed since the live draw last filled a slot; set next to const_gen++ in the upload window, all 512 on seed and init. rsx_dsp_const_store() is the store helper for writers outside the FIFO; the a010 camera repair in rsx_live_draw.c (slots 108-111) now goes through it.
+(2) rsx_vp_const_use() (rsx_vp_decompiler.c): the constant slots a program can read, decoded exactly as emit_src (const_src & 511, any source of register type 3, whatever the opcode: over-marking is safe); an indexed source (vp_c[(N + aX.c) & 511]) or a missing end bit gives all 512. Scanned once per distinct VP in the pso memo (rsx_pm_vp.cmask/cidx, patch 2163; verify mode compares it) and handed to the draw through g_ld_current_pso (the copy sits inside patch 2163's if (pm) body and is gated on the switch, so with KZ3_CONST_DELTA=0 get_pso runs exactly 2163's code). With LD_PSO_MEMO_N=0 the set is unknown and every slot is a full copy.
+(3) rsx_const_delta.h (pure): ld_cd_can_reuse = same ring, slot below the cursor, used is a subset of the slot's written set, no used slot dirty, equal tail; ld_cd_fill copies the runs of the used set (runs closer than 4 clear slots merge; the extra slots are current shadow bytes) plus the tail. The vertex ring cursor still moves one CB_BLOCK_ALIGNED block per filled draw and not at all on reuse, the same rule as LD_CB_REUSE (patch 2148); the record is invalidated at every place 2148 invalidates its own (frame slot, movie, vertex-ring overflow, constant-ring recycle, present).
+(4) Pixel: ld_upload_pixel_constants points at the previous allocation when it is in the same ring and ring generation (bumped at every ps_cb cursor restart) and data_bytes, the inline constant rows (CPU copy, never a read of the ring) and alpha_ref are equal. ld_rm_ensure is skipped on reuse: the range lies below ps_cb_used, which patch 2155's live-prefix marks keep fenced.
+(5) KZ3_CONST_DELTA is read once in rsx_live_draw_init (no lazy getenv on the walker). It replaces LD_CB_REUSE when both are set (a line says so). Value 2 adds two checks. (a) mism: a CPU mirror of each constant ring, compared at every draw over the slots in the used set at its CBV offset with the current constants (and the pixel block with a full upload). This checks the dirty set, the reuse record and the run fill, NOT the used set (it compares over that very set). (b) hchk/hmism: every vertex HLSL the walker's get_pso or the prewarm workers translate is scanned for vp_c[N] (ld_cd_hlsl_covered, the decompiler's own output, the string the pipeline is compiled from), and each N must be in the used set the draw fills; this checks rsx_vp_const_use against the real K4 programs. Pipelines that come from the disk preload (patch 2031) are not translated in the run and are not checked; hchk says how many were.
+
+Invariant (deliberately narrower than "ring bytes equal"): at every draw the bytes at the CBV offset over the program's read set and the 32-byte tail equal a full copy; slots outside the read set differ from a full copy BY DESIGN (the shader never reads them). Host test tools/smoke/test_const_delta.sh: rsx_vp_const_use against the decompiler's HLSL (every vp_c[N] in the mask, every vp_c[( sets indexed; synthetic small-set, indexed, no-end-bit and flow programs, 4000 random programs), 40000 simulated draws through the real rsx_dispatch.c, rsx_pso_memo.h and this header with the read set taken from the HLSL (not from the mask under test), gcc and clang at -O0/-O2, ASan/UBSan; ld_cd_hlsl_covered accepts each scanned mask and rejects a mask with one read slot dropped and an indexed program's non-full mask; negative controls (a010 store without its dirty bit, reuse without the written-superset check, index_const ignored, pixel reuse ignoring alpha_ref, ld_cd_hlsl_covered ignoring the mask) each FAIL; a source check of the live-draw wiring, including that get_pso's size-scan else still pairs with if (pm).
+
+Counters: one line per second at a flip: [const-delta] t= flips= draws= vreuse= vpart= vfull_idx= vB= vB_full= used_slots_avg= pcb_reuse= pcb_copy= mism= hchk= hmism= (verify). vB_full = draws x 8224 (the bytes a full copy writes), so vB/vB_full is the byte saving; vfull_idx counts full copies (indexed or unknown set); mism, hchk and hmism are cumulative; the " (verify)" suffix shows verify is still on (it goes off if a mirror cannot be allocated). [perf-walk] "cbv copy N reuse M" keeps counting. Timing: the existing [s7-fill] vcb_ms/pcb_ms with RSX_O0=1 RSX_O0_S7=1; no new timers.
+
+Expected effect: the whole constant cost is about 0.5-0.75 ms per flip of walker time (vcb 0.36-0.57 + pcb 0.11-0.18, probe run), so the ceiling is about -0.2 to -0.5 ms walker per flip, about 0.05-0.15 ms per frame: below A/B noise. LD_CB_REUSE (same reuse idea, global generation) was A/B'd 2026-11-04: ~54% of copies reused, no consistent fps change. Judge this on walker counters, not fps.
+
+NOT verified: nothing here has run in the game, under Proton or on a GPU, and rsx_live_draw.c was not compiled by the author (Windows-only file; the maintainer's .#win build is the first compile). Unknowns: the in-game used-set size (ASSUMPTION: most KZ3 VPs read tens of slots; skinning VPs are indexed and take the full copy: used_slots_avg and vfull_idx answer it on the first run); ASSUMPTION: K4 never wraps the vertex constant ring (4096 slots vs 780-1380 draws per flip; the cursor resets at present), check g_ld_vertex_constant_ring_recycles stays 0; ASSUMPTION: no VP code outside the linear scan to the end bit is reachable (the decompiler compiles the same bytes); ASSUMPTION: the pipeline a draw binds was built from the VP get_pso scanned (the PSO key includes the VP hash). Required before any default-on: a full K4 run with KZ3_CONST_DELTA=2 whose last line still ends in " (verify)" and gives mism=0, hmism=0 and hchk > 0 (ideally with LD_PSO_PRELOAD=0, so every pipeline is translated in the run and checked), plus vcb_ms + pcb_ms falling over 3 pairs.
+
+diff --git a/libs/video/rsx_dispatch.h b/libs/video/rsx_dispatch.h
+--- a/libs/video/rsx_dispatch.h
++++ b/libs/video/rsx_dispatch.h
+@@ -127,6 +127,9 @@
+     u32 vp[RSX_DSP_VP_WORDS];         /* transform (vertex) program words   */
+     u32 constants[RSX_DSP_NUM_CONSTANTS][4]; /* vec4 f32 bit patterns       */
+     u32 const_gen;                    /* bumped whenever a stored constant changes (patch 2148) */
++    u64 const_dirty[8];               /* patch 2216: one bit per constant slot whose stored value changed since the
++                                       * live draw last filled a constant-buffer slot (it clears the set); seeds and
++                                       * init set all 512 bits */
+     u32 tex_ep[16];                   /* patch 2159: per-unit texture-state epoch, a fresh value from a never-reset counter
+                                        * whenever a store CHANGES one of the unit's 9 registers (0x1A00+u*32..+0x1C, SIZE1
+                                        * 0x1840+u*4); identical rewrites leave it alone */
+@@ -331,6 +334,28 @@
+     return rsx->constants[slot < RSX_DSP_NUM_CONSTANTS ? slot : 0];
+ }
+ 
++/* Patch 2216: mark a transform-constant slot as written (KZ3_CONST_DELTA's dirty set). */
++static inline void rsx_dsp_const_dirty(rsx_dispatch* rsx, u32 slot)
++{
++    if (slot < RSX_DSP_NUM_CONSTANTS) rsx->const_dirty[slot >> 6] |= 1ull << (slot & 63u);
++}
++static inline void rsx_dsp_const_dirty_all(rsx_dispatch* rsx)
++{
++    for (u32 i = 0; i < 8; i++) rsx->const_dirty[i] = ~0ull;
++}
++/* Patch 2216: a transform-constant store from outside the FIFO (the live draw's a010 camera repair). Every such writer
++ * must come through here so the dirty set and the generation see it; a store the set misses would leave stale bytes
++ * in a reused constant-buffer slot. */
++static inline void rsx_dsp_const_store(rsx_dispatch* rsx, u32 slot, u32 lane, u32 bits)
++{
++    if (slot >= RSX_DSP_NUM_CONSTANTS) return;
++    if (rsx->constants[slot][lane & 3u] != bits) {
++        rsx->constants[slot][lane & 3u] = bits;
++        rsx->const_gen++;
++        /*A010*/ rsx_dsp_const_dirty(rsx, slot);
++    }
++}
++
+ /* Fragment program: SHADER_PROGRAM register (offset | dma-context in [1:0],
+  * 1 = local, 2 = main). Returns the byte offset, *location gets RSX_LOCATION_*. */
+ u32 rsx_dsp_fragment_program(const rsx_dispatch* rsx, u32* location);
+diff --git a/libs/video/rsx_dispatch.c b/libs/video/rsx_dispatch.c
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -181,6 +181,7 @@
+     memset(rsx, 0, sizeof(*rsx));
+     tex_ep_all(rsx);   /* patch 2159 */
+     pkm_bump(rsx, 0);   /* patch 2215: a re-initialised file never matches an older memo */
++    rsx_dsp_const_dirty_all(rsx);   /* patch 2216 */
+     if (sink)
+         rsx->sink = *sink;
+ 
+@@ -295,6 +296,7 @@
+         count = max_words;
+     memcpy(rsx->constants, words, count * sizeof(u32));
+     rsx->const_gen++;   /* patch 2148 */
++    rsx_dsp_const_dirty_all(rsx);   /* patch 2216 */
+ }
+ 
+ /* Every NV4097_SET_VERTEX_DATA* variant writes the same constant ("current")
+@@ -431,6 +433,7 @@
+         if (slot < RSX_DSP_NUM_CONSTANTS && rsx->constants[slot][word & 3] != arg) {
+             rsx->constants[slot][word & 3] = arg;
+             rsx->const_gen++;   /* patch 2148 */
++            rsx_dsp_const_dirty(rsx, slot);   /* patch 2216 */
+         }
+         /* RSX_CONST_LOG=<lo>,<hi>: every transform-constant upload into that
+          * slot range (first 400) -- what a shader's constants really were. */
+diff --git a/libs/video/rsx_vp_decompiler.h b/libs/video/rsx_vp_decompiler.h
+--- a/libs/video/rsx_vp_decompiler.h
++++ b/libs/video/rsx_vp_decompiler.h
+@@ -37,6 +37,14 @@
+ int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
+                           rsx_vp_input_analysis* analysis);
+ 
++/* KZ3 patch 2216: the transform-constant slots the decompiled program can read. mask (8 x 64 bits, one per vp_c[N])
++ * gets every constant index any source field names when its register type is 3 (constant), whatever the opcode
++ * (over-marking is safe), decoded exactly as the decompiler's emit_src: const_src = (D1 >> 12) & 0x3FF masked to 511.
++ * A source with index_const (D3 bit 1) reads vp_c[(N + aX.c) & 511]: *indexed = 1 and mask = all 512. Scans the same
++ * instructions the decompiler compiles (from the start to the first end bit, flow-control programs included).
++ * Returns the instruction count, or -1 (mask = all 512, *indexed = 1) for null input or no end bit within max_bytes. */
++int rsx_vp_const_use(const u8* ucode, u32 max_bytes, u64 mask[8], int* indexed);
++
+ /* Decompile an NV40 vertex program into an HLSL vertex shader.
+  *   ucode    : VP bytecode (little-endian words, as in RPCS3's shader cache).
+  *   max_bytes: safety bound.
+diff --git a/libs/video/rsx_vp_decompiler.c b/libs/video/rsx_vp_decompiler.c
+--- a/libs/video/rsx_vp_decompiler.c
++++ b/libs/video/rsx_vp_decompiler.c
+@@ -352,6 +352,41 @@
+         ucode, max_bytes, vtex_mask, 2, input_mask, out, out_size);
+ }
+ 
++/* KZ3 patch 2216: see rsx_vp_decompiler.h. */
++int rsx_vp_const_use(const u8* ucode, u32 max_bytes, u64 mask[8], int* indexed)
++{
++    int idx = 0;
++    for (u32 i = 0; i < 8; i++) mask[i] = 0;
++    if (!ucode) goto all;
++    u32 off = 0;
++    int instrs = 0;
++    while (off + 16 <= max_bytes) {
++        const u32 d1 = rd_le(ucode + off + 4);
++        const u32 d2 = rd_le(ucode + off + 8);
++        const u32 d3 = rd_le(ucode + off + 12);
++        off += 16;
++        instrs++;
++        const u32 const_src = ((d1 >> 12) & 0x3FF) & 511u;
++        const int index_const = (d3 >> 1) & 1;
++        const u32 src0 = ((d2 >> 23) & 0x1FF) | ((d1 & 0xFF) << 9);
++        const u32 src1 = (d2 >> 6) & 0x1FFFF;
++        const u32 src2 = ((d3 >> 21) & 0x7FF) | ((d2 & 0x3F) << 11);
++        if ((src0 & 3u) == 3u || (src1 & 3u) == 3u || (src2 & 3u) == 3u) {
++            if (/*INDEX*/ index_const) idx = 1;
++            else mask[const_src >> 6] |= 1ull << (const_src & 63u);
++        }
++        if (d3 & 1u) {
++            if (idx) for (u32 i = 0; i < 8; i++) mask[i] = ~0ull;
++            if (indexed) *indexed = idx;
++            return instrs;
++        }
++    }
++all:
++    for (u32 i = 0; i < 8; i++) mask[i] = ~0ull;
++    if (indexed) *indexed = 1;
++    return -1;
++}
++
+ static int rsx_vp_decompile_impl(
+     const u8* ucode, u32 max_bytes, u32 vtex_mask, int compact_inputs,
+     u32 input_mask, char* out, u32 out_size)
+diff --git a/libs/video/rsx_pso_memo.h b/libs/video/rsx_pso_memo.h
+--- a/libs/video/rsx_pso_memo.h
++++ b/libs/video/rsx_pso_memo.h
+@@ -34,6 +34,7 @@
+     uint32_t valid, start, n, instrs;
+     uint32_t txl; int flow, bbits;
+     uint64_t h;
++    uint64_t cmask[8]; int cidx;   /* patch 2216: rsx_vp_const_use (constant slots read; cidx = indexed or unknown = all) */
+     uint8_t bytes[RSX_PM_VP_CAP];
+ } rsx_pm_vp;
+ 
+@@ -121,6 +122,7 @@
+     e->flow = rsx_vp_has_flow(vp_uc, n);
+     e->bbits = e->flow && rsx_vp_uses_branch_bits(vp_uc, n);
+     e->h = fnv(vp_uc, n, RSX_PM_VP_SEED);
++    if (rsx_vp_const_use(vp_uc, n, e->cmask, &e->cidx) < 0) e->cidx = 1;   /* patch 2216 */
+ }
+ 
+ /* The vertex program at vp_uc (avail_bytes readable from slot `start`). Returns an entry (valid for use until the next
+@@ -135,7 +137,8 @@
+             rsx_pm_vp r; const uint32_t ri = rsx_vp_program_size_instrs(vp_uc, avail_bytes);
+             int bad = ri != e->instrs;
+             if (!bad) { rsx_pm_vp_fill(&r, vp_uc, start, ri, fnv);
+-                bad = r.txl != e->txl || r.flow != e->flow || r.bbits != e->bbits || r.h != e->h; }
++                bad = r.txl != e->txl || r.flow != e->flow || r.bbits != e->bbits || r.h != e->h ||
++                      r.cidx != e->cidx || memcmp(r.cmask, e->cmask, sizeof r.cmask) != 0; }   /* patch 2216 */
+             if (bad) { pm->mismatch++; e->valid = 0; goto miss; }
+         }
+         return e;
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -34,6 +34,7 @@
+ #include "rsx_present_geometry.h"
+ #include "rsx_ui_provenance.h"
+ #include "rsx_cb_reuse.h"
++#include "rsx_const_delta.h"   /* patch 2216 */
+ #include "ps3emu/yz_runtime_config.h"
+ #include "ps3emu/yz_frontier_trace.h"
+ #include "ps3emu/log_first.h"
+@@ -569,11 +570,32 @@
+ /* Patch 2148: LD_CB_REUSE=1 points a draw at the previous draw's constant-buffer slot when no transform constant was
+  * written since and the xf tail is equal (rsx_cb_reuse.h). Default off. */
+ static ld_cbr g_ld_cbr;
++/* Patch 2216: KZ3_CONST_DELTA (rsx_const_delta.h), read once in rsx_live_draw_init: 0 = off (default), 1 = on, 2 = on +
++ * verify (a CPU mirror of each constant ring, compared at every draw over the bytes the shader reads). It replaces
++ * LD_CB_REUSE when both are set. */
++static int g_ld_cd_mode;
++static ld_cd g_ld_cd;                 /* the vertex slot filled last */
++static ld_cd_pcb g_ld_cd_pcb;         /* the pixel allocation filled last */
++static u32 g_ld_cd_pcb_gen;           /* bumped wherever the pixel ring cursor restarts */
++static struct { u64 flips, draws, vreuse, vpart, vfull_idx, vB, used_slots, pcb_reuse, pcb_copy, mism; } g_ld_cd_n;
++static unsigned long long g_ld_cd_t0, g_ld_cd_last;
++static struct { const u8* base; u8* mir; } g_ld_cd_mir[4];
++/* Verify mode: vertex HLSL texts checked against their used set (ld_cd_hlsl_covered) and the ones that named a constant
++ * outside it. Cumulative; the walker's get_pso and the prewarm workers both count, hence Interlocked. */
++static volatile LONG g_ld_cd_hchk, g_ld_cd_hmism;
++static void ld_cd_hlsl_note(const char* vs_hlsl, const u64 mask[8], u64 key, const char* who)
++{
++    InterlockedIncrement(&g_ld_cd_hchk);
++    if (ld_cd_hlsl_covered(vs_hlsl, mask)) return;
++    if (InterlockedIncrement(&g_ld_cd_hmism) <= 8)
++        fprintf(stderr, "[const-delta] MISMATCH used set (%s) key=%016llx: the vertex HLSL reads a constant outside the"
++                        " scanned set (stale constants would reach the shader)\n", who, (unsigned long long)key);
++}
+ static int ld_cb_reuse(void)
+ {
+     static int on = -1;
+     if (on < 0) { const char* e = getenv("LD_CB_REUSE"); on = e && *e ? atoi(e) != 0 : 0; }
+-    return on;
++    return on && !g_ld_cd_mode;   /* patch 2216: KZ3_CONST_DELTA wins */
+ }
+ 
+ #define LD_VERTEX_HOIST_FETCH       (1u << 0)
+@@ -643,9 +665,91 @@
+     u32 cube_mask, vtex_mask, txl_mask;
+     u32 input_mask, input_stride;
+     u32 packed_offsets;
++    int cmask_ok; u64 cmask[8];   /* patch 2216: constant slots the VP reads (cmask_ok 0 = unknown: indexed, no memo) */
+ } ld_pso_metadata;
+ 
+ static ld_pso_metadata g_ld_current_pso;
++
++/* Patch 2216 (KZ3_CONST_DELTA=2): the CPU mirror of a constant ring (keyed by its mapped base), written alongside every
++ * fill; NULL when it cannot be allocated (verify goes off). */
++static u8* ld_cd_mirror(const u8* base, u32 bytes)
++{
++    for (u32 i = 0; i < 4; i++) if (g_ld_cd_mir[i].base == base) return g_ld_cd_mir[i].mir;
++    for (u32 i = 0; i < 4; i++) if (!g_ld_cd_mir[i].base) {
++        u8* m = (u8*)calloc(1, bytes);
++        if (!m) { fprintf(stderr, "[const-delta] verify mirror allocation failed: verify off\n"); g_ld_cd_mode = 1; return NULL; }
++        g_ld_cd_mir[i].base = base; g_ld_cd_mir[i].mir = m;
++        return m;
++    }
++    fprintf(stderr, "[const-delta] more than 4 constant rings seen: verify off\n"); g_ld_cd_mode = 1;
++    return NULL;
++}
++/* Verify: the slot at off of the mirror holds the current constants over used and the current tail. */
++static void ld_cd_verify(const u8* mir, u32 off, const u64 used[8], const float* xf)
++{
++    int bad = memcmp(mir + off + 512u * 16u, xf, LD_CD_TAIL) != 0;
++    for (u32 s = 0; s < 512u && !bad; s++)
++        if ((used[s >> 6] >> (s & 63u) & 1u) && memcmp(mir + off + s * 16u, g.rsx.constants[s], 16) != 0) bad = 1;
++    if (bad && ++g_ld_cd_n.mism <= 8)
++        fprintf(stderr, "[const-delta] MISMATCH vertex slot off=%u frame=%u (stale constants would reach the shader)\n", off, g_ld_frames);
++}
++/* The vertex constant-buffer slot of this draw. 1 = an older slot is reused (*cb_slot points at it, the cursor does
++ * not move), 0 = the slot at g.cb_used was filled (the caller advances the cursor by one block, as before). */
++static int ld_cd_vertex(u32* cb_slot, const float* xf)
++{
++    static const u64 all[8] = { ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull };
++    const uintptr_t ring = (uintptr_t)g.cb_mapped;
++    const int known = g_ld_current_pso.cmask_ok;
++    const u64* used = known ? g_ld_current_pso.cmask : all;
++    g_ld_cd_n.draws++;
++    g_ld_cd_n.used_slots += ld_cd_popcount(used);
++    u8* mir = g_ld_cd_mode == 2 ? ld_cd_mirror(g.cb_mapped, CB_RING_BYTES) : NULL;
++    if (known && ld_cd_can_reuse(&g_ld_cd, ring, g.cb_used, CB_BLOCK_ALIGNED, used, g.rsx.const_dirty, xf)) {
++        *cb_slot = g_ld_cd.off; g_ld_cd_n.vreuse++;
++        if (mir) ld_cd_verify(mir, *cb_slot, used, xf);
++        return 1;
++    }
++    u8* dst = g.cb_mapped + g.cb_used;
++    u64 written[8];
++    if (known) {
++        const u32 n = ld_cd_fill(dst, g.rsx.constants, used, LD_CD_GAP, xf, written);
++        if (mir) { u64 w2[8]; ld_cd_fill(mir + g.cb_used, g.rsx.constants, used, LD_CD_GAP, xf, w2); }
++        g_ld_cd_n.vpart++; g_ld_cd_n.vB += (u64)n * 16u + LD_CD_TAIL;
++    } else {
++        memcpy(dst, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16);
++        memcpy(dst + 512 * 16, xf, LD_CD_TAIL);
++        if (mir) { memcpy(mir + g.cb_used, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16); memcpy(mir + g.cb_used + 512 * 16, xf, LD_CD_TAIL); }
++        ld_cd_set_all(written);
++        g_ld_cd_n.vfull_idx++; g_ld_cd_n.vB += 512u * 16u + LD_CD_TAIL;
++    }
++    ld_cd_filled(&g_ld_cd, ring, g.cb_used, written, xf);
++    ld_cd_clear(g.rsx.const_dirty);
++    *cb_slot = g.cb_used;
++    if (mir) ld_cd_verify(mir, *cb_slot, used, xf);
++    return 0;
++}
++/* One [const-delta] line per second, at a flip (walker thread; the counters are walker-only, so no atomics). */
++static void ld_cd_flip(void)
++{
++    if (!g_ld_cd_mode) return;
++    g_ld_cd_n.flips++;
++    const unsigned long long now = GetTickCount64();
++    if (!g_ld_cd_t0) { g_ld_cd_t0 = g_ld_cd_last = now; return; }
++    if (now - g_ld_cd_last < 1000) return;
++    g_ld_cd_last = now;
++    const u64 d = g_ld_cd_n.draws;
++    fprintf(stderr, "[const-delta] t=%.0f flips=%llu draws=%llu vreuse=%llu vpart=%llu vfull_idx=%llu vB=%llu vB_full=%llu"
++            " used_slots_avg=%.1f pcb_reuse=%llu pcb_copy=%llu mism=%llu hchk=%ld hmism=%ld%s\n",
++            (double)(now - g_ld_cd_t0) / 1000.0, (unsigned long long)g_ld_cd_n.flips, (unsigned long long)d,
++            (unsigned long long)g_ld_cd_n.vreuse, (unsigned long long)g_ld_cd_n.vpart, (unsigned long long)g_ld_cd_n.vfull_idx,
++            (unsigned long long)g_ld_cd_n.vB, (unsigned long long)(d * (512u * 16u + LD_CD_TAIL)),
++            d ? (double)g_ld_cd_n.used_slots / (double)d : 0.0,
++            (unsigned long long)g_ld_cd_n.pcb_reuse, (unsigned long long)g_ld_cd_n.pcb_copy,
++            (unsigned long long)g_ld_cd_n.mism, (long)g_ld_cd_hchk, (long)g_ld_cd_hmism, g_ld_cd_mode == 2 ? " (verify)" : "");
++    const u64 mism = g_ld_cd_n.mism;
++    memset(&g_ld_cd_n, 0, sizeof g_ld_cd_n);
++    g_ld_cd_n.mism = mism;   /* cumulative: the gate is mism=0 over the whole run */
++}
+ static u64 g_ld_flip_requested = 0;
+ static u64 g_ld_flip_consumed = 0;
+ static u32 g_ld_last_requested_buffer = UINT32_MAX;
+@@ -3579,7 +3683,7 @@
+         ld_fx_frame_end();
+         g.upload_used = 0;
+         if (g_rsx_s7p.on) rsx_s7p_ring_reset(&g_rsx_s7p);   /* patch 2204: ring cursor reset (frame slot) */
+-        g.vb_used = 0; g.ib_used = 0; g.cb_used = 0; g.ps_cb_used = 0; ld_cbr_invalidate(&g_ld_cbr);
++        g.vb_used = 0; g.ib_used = 0; g.cb_used = 0; g.ps_cb_used = 0; g_ld_cd_pcb_gen++; ld_cbr_invalidate(&g_ld_cbr); ld_cd_invalidate(&g_ld_cd);
+         g.srv_ring_used = 0; g_srv_desc_gen++;   /* patch 2045: the memo's bases are reused */ g.smp_ring_used = 0;
+         ld_smpk_reset();   /* patch 2214 */
+         ld_rb_drain();   /* patch 2027: frame N-1 is done */
+@@ -9674,6 +9778,11 @@
+     int vi = 0, fi = 0;
+     ld_xlate(&xi, vs_hlsl, 256u * 1024u, ps_hlsl, 256u * 1024u, &vi, &fi);
+     if (vi <= 0 || fi <= 0) { InterlockedIncrement(&g_pt.failed_xlate); return; }
++    if (g_ld_cd_mode == 2) {   /* patch 2216 verify: the walker would take this program's used set from the memo, which
++                                * holds rsx_vp_const_use of the same bytes; check that set against this HLSL */
++        u64 m[8]; int idx = 0;
++        if (rsx_vp_const_use(xi.vp_uc, xi.vp_instrs * 16u, m, &idx) >= 0 && !idx) ld_cd_hlsl_note(vs_hlsl, m, key, "prewarm");
++    }
+     ID3DBlob* vs = ld_pt_blob('V', vs_hlsl, (u32)strlen(vs_hlsl));
+     ID3DBlob* ps = vs ? ld_pt_blob('P', ps_hlsl, (u32)strlen(ps_hlsl)) : NULL;
+     if (!vs || !ps) { if (vs) vs->lpVtbl->Release(vs); InterlockedIncrement(&g_pt.failed_blob); return; }
+@@ -10847,7 +10956,13 @@
+     rsx_pm* const pm = ld_pm();   /* patch 2163 */
+     const rsx_pm_vp* pv = NULL;
+     u32 vp_instrs;
+-    if (pm) { pv = rsx_pm_vp_get(pm, vp_uc, start, (RSX_DSP_VP_INSTR - start) * 16, fnv1a); vp_instrs = pv->instrs; ld_pm_note(pm); }
++    if (pm) {
++        pv = rsx_pm_vp_get(pm, vp_uc, start, (RSX_DSP_VP_INSTR - start) * 16, fnv1a); vp_instrs = pv->instrs; ld_pm_note(pm);
++        /* patch 2216: the used set rides on the memo entry; without the memo (LD_PSO_MEMO_N=0) it stays unknown = full
++         * copy. Inside the if (pm) body so the else below stays patch 2163's (switch off = unchanged path). */
++        if (g_ld_cd_mode && pv->instrs && !pv->cidx) {
++            memcpy(g_ld_current_pso.cmask, pv->cmask, sizeof g_ld_current_pso.cmask); g_ld_current_pso.cmask_ok = 1; }
++    }
+     else vp_instrs = rsx_vp_program_size_instrs(vp_uc, (RSX_DSP_VP_INSTR - start) * 16);
+     if (!vp_instrs) { LD_PSO_BAIL("vertex program has zero instructions"); return NULL; }
+ 
+@@ -11300,6 +11415,8 @@
+ #endif
+     int vi, fi;
+     ld_xlate(&xi, vs_hlsl, sizeof(vs_hlsl), ps_hlsl, sizeof(ps_hlsl), &vi, &fi);   /* patch 2071: shared with the prewarm */
++    if (g_ld_cd_mode == 2 && vi > 0 && g_ld_current_pso.cmask_ok)   /* patch 2216 verify: the used set this draw fills */
++        ld_cd_hlsl_note(vs_hlsl, g_ld_current_pso.cmask, key, "get_pso");
+     /* patch 2100: [vp-feat] makes the VP flow cases PR #485 fixes measurable. A failed translation stores a NULL
+      * pipeline under its key, so every draw of that program is dropped without another word; one line per class
+      * (the first 8 of each, then every 256th) with running counts: flow = any BRA..CLB, bool = BRB/CLB (branch-bit
+@@ -11435,6 +11552,23 @@
+     const u32 value_slots =
+         g.fp_constants.count ? g.fp_constants.count : 1u;
+     const u32 data_bytes = (value_slots + 1u) * 16u;
++    /* Patch 2216: same source bytes as the allocation filled last in this ring generation: point at it again. Its range
++     * lies below ps_cb_used, which patch 2155's live-prefix marks keep fenced, so no ld_rm_ensure is needed. */
++    if (g_ld_cd_mode && ld_cd_pcb_can_reuse(&g_ld_cd_pcb, (uintptr_t)g.ps_cb_mapped, g_ld_cd_pcb_gen, data_bytes,
++                                            g.fp_constants.count, g.fp_constants.values, g.fp_alpha_ref)) {
++        g_ld_cd_n.pcb_reuse++;
++        if (g_ld_cd_mode == 2) {
++            const u8* mir = ld_cd_mirror(g.ps_cb_mapped, PS_CB_RING_BYTES);
++            static u8 want[(LD_CD_PCB_MAX + 1u) * 16u];
++            memset(want, 0, data_bytes);
++            if (g.fp_constants.count) memcpy(want, g.fp_constants.values, (size_t)g.fp_constants.count * 16u);
++            memcpy(want + value_slots * 16u, &g.fp_alpha_ref, sizeof(g.fp_alpha_ref));
++            if (mir && memcmp(mir + g_ld_cd_pcb.off, want, data_bytes) != 0 && ++g_ld_cd_n.mism <= 8)
++                fprintf(stderr, "[const-delta] MISMATCH pixel off=%u frame=%u\n", g_ld_cd_pcb.off, g_ld_frames);
++        }
++        if (out_offset) *out_offset = g_ld_cd_pcb.off;
++        return 1;
++    }
+     u32 offset = 0;
+     u32 allocation_bytes = 0;
+     int plan = rsx_fp_constant_ring_plan(
+@@ -11453,7 +11587,7 @@
+             if (!g.ready)
+                 return 0;
+         }
+-        g.ps_cb_used = 0;
++        g.ps_cb_used = 0; g_ld_cd_pcb_gen++;
+         plan = rsx_fp_constant_ring_plan(
+             g.ps_cb_used, PS_CB_RING_BYTES, data_bytes,
+             &offset, &allocation_bytes);
+@@ -11479,6 +11613,19 @@
+     memcpy(
+         destination + value_slots * 16u,
+         &g.fp_alpha_ref, sizeof(g.fp_alpha_ref));
++    if (g_ld_cd_mode) {   /* patch 2216 */
++        ld_cd_pcb_filled(&g_ld_cd_pcb, (uintptr_t)g.ps_cb_mapped, g_ld_cd_pcb_gen, offset, data_bytes,
++                         g.fp_constants.count, g.fp_constants.values, g.fp_alpha_ref);
++        g_ld_cd_n.pcb_copy++;
++        if (g_ld_cd_mode == 2) {   /* the mirror gets the same bytes, built from the CPU source (never a read of the ring) */
++            u8* mir = ld_cd_mirror(g.ps_cb_mapped, PS_CB_RING_BYTES);
++            if (mir) {
++                memset(mir + offset, 0, data_bytes);
++                if (g.fp_constants.count) memcpy(mir + offset, g.fp_constants.values, (size_t)g.fp_constants.count * 16u);
++                memcpy(mir + offset + value_slots * 16u, &g.fp_alpha_ref, sizeof(g.fp_alpha_ref));
++            }
++        }
++    }
+     g.ps_cb_used += allocation_bytes;
+ #if defined(YZ_PERF_PROFILE)
+     g_ld_profile.total.ps_constant_allocations++;
+@@ -13242,8 +13389,8 @@
+     if (g_rsx_s7p.on) rsx_s7p_ring_reset(&g_rsx_s7p);   /* patch 2204: ring cursor reset (movie) */
+     g.vb_used = 0;
+     g.ib_used = 0;
+-    g.cb_used = 0; ld_cbr_invalidate(&g_ld_cbr);
+-    g.ps_cb_used = 0;
++    g.cb_used = 0; ld_cbr_invalidate(&g_ld_cbr); ld_cd_invalidate(&g_ld_cd);
++    g.ps_cb_used = 0; g_ld_cd_pcb_gen++;
+     g.srv_ring_used = 0; g_srv_desc_gen++;   /* patch 2045: the memo's bases are reused */
+     g.smp_ring_used = 0;
+     ld_smpk_reset();   /* patch 2214 */
+@@ -13482,6 +13629,7 @@
+       if (__builtin_expect(g_rsx_sh_on | g_rsx_fp_on, 0)) rsx_sync_hist_event(4 /* RSX_SH_FLIP */, sh_dirty != 0); }   /* patch 2164, 2172 */
+     ld_pwd_flip();   /* patch 2084 diagnostic */
+     ld_wbd_flip();   /* patch 2185: safety-net drain, summary */
++    ld_cd_flip();   /* patch 2216 */
+     ld_wbp_flip();   /* patch 2184 diagnostic */
+     ld_gv_flip();
+     ld_td_flip();   /* patch 2033 */
+@@ -15453,9 +15601,9 @@
+         if (camera_has_nan || g_yz_runtime_config.a010_start_reference ||
+             InterlockedCompareExchange(
+                 &g_yz_a010_reference_camera_active, 0, 0) != 0) {
+-            for (u32 i = 0; i < 16; i++)
+-                g.rsx.constants[108 + i / 4][i % 4] =
+-                    g_ld_a010_camera_bits[i];
++            for (u32 i = 0; i < 16; i++)   /* patch 2216: through the store helper so the dirty set sees slots 108-111 */
++                rsx_dsp_const_store(&g.rsx, 108 + i / 4, i % 4,
++                                    g_ld_a010_camera_bits[i]);
+             g.rsx.const_gen++;   /* patch 2148 */
+             static u64 repairs = 0;
+             repairs++;
+@@ -15579,8 +15727,8 @@
+         if (g_rsx_s7p.on) rsx_s7p_ring_reset(&g_rsx_s7p);   /* patch 2204: ring cursor reset (vertex ring overflow) */
+         g.vb_used = 0;
+         g.ib_used = 0;
+-        g.cb_used = 0; ld_cbr_invalidate(&g_ld_cbr);
+-        g.ps_cb_used = 0;
++        g.cb_used = 0; ld_cbr_invalidate(&g_ld_cbr); ld_cd_invalidate(&g_ld_cd);
++        g.ps_cb_used = 0; g_ld_cd_pcb_gen++;
+         g.srv_ring_used = 0; g_srv_desc_gen++;   /* patch 2045: the memo's bases are reused */
+         g.smp_ring_used = 0;
+         ld_smpk_reset();   /* patch 2214 */
+@@ -15685,7 +15833,7 @@
+         ld_flush(LD_FLUSH_VERTEX_CONSTANT_RING);
+         if (!g.ready)
+             return;
+-        g.cb_used = 0; ld_cbr_invalidate(&g_ld_cbr);
++        g.cb_used = 0; ld_cbr_invalidate(&g_ld_cbr); ld_cd_invalidate(&g_ld_cd);
+         vertex_cb_plan = rsx_vertex_constant_ring_plan(
+             g.cb_used, CB_RING_BYTES, CB_BLOCK_ALIGNED,
+             &vertex_cb_offset);
+@@ -16597,7 +16745,9 @@
+     LDW_T0(vcb_t0);
+     LDS_PUSH(s_vcb, RSX_SB_FILL);   /* patch 2188 */
+     long long s7_v0 = 0; if (s7on) s7_v0 = rsx_s7p_tm_begin(&g_rsx_s7p);   /* patch 2204 */
+-    if (ld_cb_reuse() && ld_cbr_can_reuse(&g_ld_cbr, g.cb_used, CB_BLOCK_ALIGNED, g.rsx.const_gen, xf, sizeof(xf))) {
++    if (g_ld_cd_mode) {   /* patch 2216: used-set fill, or reuse of the last slot */
++        cb_reused = ld_cd_vertex(&cb_slot, xf);
++    } else if (ld_cb_reuse() && ld_cbr_can_reuse(&g_ld_cbr, g.cb_used, CB_BLOCK_ALIGNED, g.rsx.const_gen, xf, sizeof(xf))) {
+         cb_slot = g_ld_cbr.off; cb_reused = 1;   /* patch 2148: the slot already holds these bytes */
+     } else {
+         u8* cbdst = g.cb_mapped + g.cb_used;
+@@ -18336,6 +18486,19 @@
+         sink.inline_array = wt_inline_array; sink.draw_index_array = wt_draw_index; sink.flip = wt_flip;
+     }
+     rsx_dispatch_init(&g.rsx, &sink);
++    {   /* patch 2216: KZ3_CONST_DELTA, read once here (not a lazy getenv on the walker) */
++        const char* e = getenv("KZ3_CONST_DELTA");
++        const int v = e && *e ? atoi(e) : 0;
++        g_ld_cd_mode = v <= 0 ? 0 : v == 1 ? 1 : 2;
++        ld_cd_invalidate(&g_ld_cd); g_ld_cd_pcb.valid = 0;
++        if (g_ld_cd_mode) {
++            const char* r = getenv("LD_CB_REUSE"); const char* pmn = getenv("LD_PSO_MEMO_N");
++            fprintf(stderr, "[const-delta] ON%s (KZ3_CONST_DELTA=%d, patch 2216): vertex slots hold the program's used constants, unchanged slots are reused; equal pixel blocks are reused%s%s\n",
++                    g_ld_cd_mode == 2 ? " + VERIFY" : "", g_ld_cd_mode,
++                    r && *r && atoi(r) ? "; LD_CB_REUSE ignored (KZ3_CONST_DELTA wins)" : "",
++                    pmn && *pmn && atoi(pmn) <= 0 ? "; LD_PSO_MEMO_N=0: no used sets, every vertex slot is a full copy" : "");
++        }
++    }
+ 
+     g.ready = 1;
+     g.enabled = 1;
+@@ -20652,6 +20815,7 @@
+       if (__builtin_expect(g_rsx_sh_on | g_rsx_fp_on, 0)) rsx_sync_hist_event(4 /* RSX_SH_FLIP */, sh_dirty != 0); }   /* patch 2164, 2172 */
+     ld_pwd_flip();   /* patch 2084 diagnostic */
+     ld_wbd_flip();   /* patch 2185: safety-net drain, summary */
++    ld_cd_flip();   /* patch 2216 */
+     ld_wbp_flip();   /* patch 2184 diagnostic */
+     ld_gv_flip();
+     ld_td_flip();   /* patch 2033 */
+@@ -21459,7 +21623,7 @@
+ 
+     /* new frame: reset per-frame ring cursors */
+     if (g_rsx_s7p.on) rsx_s7p_ring_reset(&g_rsx_s7p);   /* patch 2204: ring cursor reset (new frame) */
+-    g.vb_used = 0; g.ib_used = 0; g.cb_used = 0; g.ps_cb_used = 0; ld_cbr_invalidate(&g_ld_cbr);
++    g.vb_used = 0; g.ib_used = 0; g.cb_used = 0; g.ps_cb_used = 0; g_ld_cd_pcb_gen++; ld_cbr_invalidate(&g_ld_cbr); ld_cd_invalidate(&g_ld_cd);
+     g.srv_ring_used = 0; g_srv_desc_gen++;   /* patch 2045: the memo's bases are reused */ g.smp_ring_used = 0;
+     ld_smpk_flip(); ld_smpk_reset();   /* patch 2214: one flip ends here */
+     ld_rm_clear_slot(g.fr_cur);   /* patch 2153 */
+diff --git a/libs/video/rsx_const_delta.h b/libs/video/rsx_const_delta.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_const_delta.h
+@@ -0,0 +1,168 @@
++/* rsx_const_delta.h - KZ3 patch 2216 (KZ3_CONST_DELTA): vertex constant-buffer slots that hold only what the vertex
++ * program can read, and reuse of an older slot when none of those constants changed.
++ *
++ * Every live draw points its root CBV at a fresh 8448-byte slot of the constant ring (512 vec4 transform constants +
++ * a 32-byte viewport tail). Bytes not copied into that slot are stale ring bytes from an earlier lap, never "unchanged"
++ * ones, so a slot cannot be built as "previous slot + delta". What this file does instead:
++ *   - the used set of the bound vertex program (rsx_vp_const_use: one bit per vp_c[N] the decompiled HLSL can read;
++ *     an indexed read vp_c[(N + aX.c) & 511] or a program without an end bit means all 512),
++ *   - a dirty set kept by every transform-constant writer (rsx_dispatch.c, the live draw's a010 camera repair through
++ *     rsx_dsp_const_store), cleared whenever a slot is filled,
++ *   - reuse: the last filled slot may be pointed at again when it is in the same ring, lies fully below the cursor,
++ *     holds every slot this program reads (used & ~written == 0), none of them was written since (used & dirty == 0)
++ *     and the tail bytes are equal,
++ *   - otherwise a partial fill: the runs of the used set (runs closer than `gap` clear slots merge; the extra slots copied
++ *     are current shadow bytes, so harmless) plus the tail.
++ * Invariant (host test tools/smoke/test_const_delta.sh): at every draw the slot bytes over used(VP) and the tail equal a
++ * full copy of the current constants. Slots outside the used set differ from a full copy BY DESIGN; the shader never
++ * reads them.
++ *
++ * Pure functions, no D3D12. */
++#ifndef RSX_CONST_DELTA_H
++#define RSX_CONST_DELTA_H
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define LD_CD_SLOTS   512u
++#define LD_CD_WORDS   8u                 /* 512 bits */
++#define LD_CD_TAIL    32u                /* xf: posscale + posoffset */
++#define LD_CD_GAP     4u                 /* runs separated by fewer clear slots than this are copied as one */
++
++typedef struct ld_cd {
++    int       valid;
++    uintptr_t ring;                      /* identity of the ring buffer the slot lives in (mapped base) */
++    uint32_t  off;                       /* ring offset of the slot filled last */
++    uint64_t  written[LD_CD_WORDS];      /* constant slots that slot holds at their values as of the fill */
++    uint8_t   tail[LD_CD_TAIL];
++} ld_cd;
++
++typedef struct ld_cd_run { uint16_t lo, hi; } ld_cd_run;   /* constant slots [lo, hi) */
++
++static inline void ld_cd_invalidate(ld_cd* r) { r->valid = 0; }
++
++static inline void ld_cd_set_all(uint64_t m[LD_CD_WORDS]) { for (unsigned i = 0; i < LD_CD_WORDS; i++) m[i] = ~0ull; }
++static inline void ld_cd_clear(uint64_t m[LD_CD_WORDS]) { for (unsigned i = 0; i < LD_CD_WORDS; i++) m[i] = 0; }
++
++static inline uint32_t ld_cd_popcount(const uint64_t m[LD_CD_WORDS])
++{
++    uint32_t n = 0;
++    for (unsigned i = 0; i < LD_CD_WORDS; i++) n += (uint32_t)__builtin_popcountll(m[i]);
++    return n;
++}
++
++/* 1 = (a & ~b) is empty: every slot in a is also in b. */
++static inline int ld_cd_subset(const uint64_t a[LD_CD_WORDS], const uint64_t b[LD_CD_WORDS])
++{
++    for (unsigned i = 0; i < LD_CD_WORDS; i++) if (a[i] & ~b[i]) return 0;
++    return 1;
++}
++/* 1 = (a & b) is empty. */
++static inline int ld_cd_disjoint(const uint64_t a[LD_CD_WORDS], const uint64_t b[LD_CD_WORDS])
++{
++    for (unsigned i = 0; i < LD_CD_WORDS; i++) if (a[i] & b[i]) return 0;
++    return 1;
++}
++
++/* 1 = the slot r->off still holds, for every constant the program reads, the current value, and the same tail. */
++static inline int ld_cd_can_reuse(const ld_cd* r, uintptr_t ring, uint32_t cb_used, uint32_t block,
++                                  const uint64_t used[LD_CD_WORDS], const uint64_t dirty[LD_CD_WORDS], const void* tail)
++{
++    return r->valid && r->ring == ring && r->off + block <= cb_used &&
++           /*WRITTEN*/ ld_cd_subset(used, r->written) &&
++           /*DIRTY*/ ld_cd_disjoint(used, dirty) &&
++           memcmp(r->tail, tail, LD_CD_TAIL) == 0;
++}
++
++static inline void ld_cd_filled(ld_cd* r, uintptr_t ring, uint32_t off, const uint64_t written[LD_CD_WORDS], const void* tail)
++{
++    r->valid = 1; r->ring = ring; r->off = off;
++    memcpy(r->written, written, sizeof r->written);
++    memcpy(r->tail, tail, LD_CD_TAIL);
++}
++
++/* The set bits of used as runs [lo, hi); runs separated by fewer than `gap` clear slots merge. out holds at most 256
++ * runs (512 slots alternate at worst). Returns the number of runs. */
++static inline uint32_t ld_cd_runs(const uint64_t used[LD_CD_WORDS], uint32_t gap, ld_cd_run* out)
++{
++    uint32_t n = 0, s = 0;
++    while (s < LD_CD_SLOTS) {
++        const uint64_t w = used[s >> 6] >> (s & 63);
++        if (!w) { s = (s | 63) + 1; continue; }
++        s += (uint32_t)__builtin_ctzll(w);
++        uint32_t e = s;
++        while (e < LD_CD_SLOTS && (used[e >> 6] >> (e & 63) & 1)) e++;
++        if (n && s - out[n - 1].hi < gap) out[n - 1].hi = (uint16_t)e;
++        else { out[n].lo = (uint16_t)s; out[n].hi = (uint16_t)e; n++; }
++        s = e;
++    }
++    return n;
++}
++
++/* Partial fill of one slot: the runs of used from constants (512 x 16 bytes) into dst, and the tail at 512*16.
++ * written = the slots copied (a superset of used). Returns the constant slots copied. */
++static inline uint32_t ld_cd_fill(uint8_t* dst, const void* constants, const uint64_t used[LD_CD_WORDS], uint32_t gap,
++                                  const void* tail, uint64_t written[LD_CD_WORDS])
++{
++    ld_cd_run runs[LD_CD_SLOTS / 2];
++    const uint32_t n = ld_cd_runs(used, gap, runs);
++    uint32_t slots = 0;
++    ld_cd_clear(written);
++    for (uint32_t i = 0; i < n; i++) {
++        const uint32_t lo = runs[i].lo, hi = runs[i].hi;
++        memcpy(dst + lo * 16u, (const uint8_t*)constants + lo * 16u, (hi - lo) * 16u);
++        for (uint32_t k = lo; k < hi; k++) written[k >> 6] |= 1ull << (k & 63);
++        slots += hi - lo;
++    }
++    memcpy(dst + LD_CD_SLOTS * 16u, tail, LD_CD_TAIL);
++    return slots;
++}
++
++/* Pixel constants (ld_upload_pixel_constants): the previous allocation may be pointed at again when it is in the same
++ * ring generation and its source (the inline constant rows, their count and alpha_ref) is byte-equal. prev holds a CPU
++ * copy of what was written; the write-combined ring is never read. */
++#define LD_CD_PCB_MAX 2048u               /* rows (RSX_FP_MAX_INLINE_CONSTANTS); larger blocks are never reused */
++typedef struct ld_cd_pcb {
++    int       valid;
++    uintptr_t ring;
++    uint32_t  gen, off, data_bytes, count;
++    float     alpha_ref;
++    uint32_t  values[LD_CD_PCB_MAX][4];
++} ld_cd_pcb;
++
++static inline int ld_cd_pcb_can_reuse(const ld_cd_pcb* p, uintptr_t ring, uint32_t gen, uint32_t data_bytes,
++                                      uint32_t count, const void* values, float alpha_ref)
++{
++    return p->valid && p->ring == ring && p->gen == gen && p->data_bytes == data_bytes && p->count == count &&
++           /*ALPHA*/ memcmp(&p->alpha_ref, &alpha_ref, sizeof alpha_ref) == 0 &&
++           (count == 0 || memcmp(p->values, values, (size_t)count * 16u) == 0);
++}
++static inline void ld_cd_pcb_filled(ld_cd_pcb* p, uintptr_t ring, uint32_t gen, uint32_t off, uint32_t data_bytes,
++                                    uint32_t count, const void* values, float alpha_ref)
++{
++    if (count > LD_CD_PCB_MAX) { p->valid = 0; return; }
++    p->valid = 1; p->ring = ring; p->gen = gen; p->off = off; p->data_bytes = data_bytes; p->count = count;
++    p->alpha_ref = alpha_ref;
++    if (count) memcpy(p->values, values, (size_t)count * 16u);
++}
++
++/* Verify mode (KZ3_CONST_DELTA=2), once per vertex HLSL the live draw translates: 1 = every transform constant the
++ * generated shader names is in mask. This is the check of the used set itself, independent of rsx_vp_const_use: it
++ * reads the decompiler's output text, the same string the pipeline is compiled from. Each `vp_c[N]` must have bit N
++ * set; an indexed read `vp_c[(` (or an out-of-range N) needs all 512. The cbuffer declaration `float4 vp_c[512];` is
++ * not a read. A 0 means the slot fill would leave a constant the shader reads stale. */
++static inline int ld_cd_hlsl_covered(const char* hlsl, const uint64_t mask[LD_CD_WORDS])
++{
++    const int all = ld_cd_popcount(mask) == LD_CD_SLOTS;
++    for (const char* p = hlsl; (p = strstr(p, "vp_c[")) != NULL; p += 5) {
++        if (p >= hlsl + 7 && !strncmp(p - 7, "float4 ", 7)) continue;
++        if (p[5] < '0' || p[5] > '9') { if (!all) return 0; continue; }
++        const unsigned long n = strtoul(p + 5, NULL, 10);
++        if (n >= LD_CD_SLOTS) { if (!all) return 0; continue; }
++        if (/*HCOV*/ !(mask[n >> 6] >> (n & 63u) & 1u)) return 0;
++    }
++    return 1;
++}
++
++#endif

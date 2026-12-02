@@ -11,10 +11,18 @@ NAMES = ('ld_wait_fence', 'ld_rm_ensure', 'ld_srv_take', 'ld_smp_take', 'ld_rm_t
 def extract(source):
     out = []
     for n in NAMES:
-        m = re.search(r'^static (?:int|void|u32) ' + n + r'\([^;{]*?\)\n\{.*?\n\}\n', source, re.S | re.M)
-        if not m:
-            raise SystemExit(f'FAIL: cannot extract {n}')
-        out.append(m.group())
+        if n == 'ld_wait_fence' and 'static int ld_wait_fence_ex(' in source:
+            # patch 2217: ld_wait_fence is a one-line strict wrapper of ld_wait_fence_ex (the one fence wait); test both
+            m = re.search(r'^static int ld_wait_fence_ex\([^;{]*?\)\n\{.*?\n\}\n', source, re.S | re.M)
+            w = re.search(r'^static int ld_wait_fence\(u64 v\) \{[^\n]*\}\n', source, re.M)
+            if not m or not w:
+                raise SystemExit('FAIL: cannot extract ld_wait_fence_ex / ld_wait_fence (2217)')
+            out.append(m.group() + w.group())
+        else:
+            m = re.search(r'^static (?:int|void|u32) ' + n + r'\([^;{]*?\)\n\{.*?\n\}\n', source, re.S | re.M)
+            if not m:
+                raise SystemExit(f'FAIL: cannot extract {n}')
+            out.append(m.group())
         if n == 'ld_wait_fence':   # patch 2211: the per-site wrapper (a perf counter around ld_wait_fence); the unit sees a forwarding stub
             out.append('static int ld_wait_fence_s(int site, u64 v) { (void)site; return ld_wait_fence(v); }\n')
     return '\n'.join(out)
@@ -56,6 +64,7 @@ def main():
                 if r0.returncode: raise SystemExit('test_ld_ring_failclosed: cannot reverse ' + later.name)
         subprocess.run(['patch', '-R', '-s', '-p1', '-d', str(base), '-i', str(patch)], check=True)
         (tmp / 'rsx_ring_marks.h').write_text(header)
+        (tmp / 'rsx_p0_probe.h').write_text((video / 'rsx_p0_probe.h').read_text())   # patch 2241: the shipped bodies carry P0 hooks
 
         def run(body, name):
             (tmp / 'shipped.h').write_text(body)

@@ -3,8 +3,8 @@
 a scrub and a manifest. Standard library only, Python 3.8+.
 
     assemble_payload.py --out DIR [--repo DIR] [--replace] [--version X.Y.Z] [--launcher EXE] [--toolchain CACHE]
-                        [--fonts DIR]
-    assemble_payload.py --dry-run [--repo DIR] [--toolchain CACHE] [--fonts DIR]
+                        [--fonts DIR] [--target windows|linux]
+    assemble_payload.py --dry-run [--repo DIR] [--toolchain CACHE] [--fonts DIR] [--target windows|linux]
 
 What goes in (the allowlist, RULES below; nothing else is ever copied):
   kz3-setup/      tools/release/{firstrun,firstrun_check,iso9660,version_check,launch,lift_fixups,names}.py, eboot_ids.json, psarc_sha256.json and the lift tools
@@ -26,6 +26,13 @@ What goes in (the allowlist, RULES below; nothing else is ever copied):
                   loads them privately from <exe dir>/fonts (RSX pass 38). Missing or changed fonts refuse the payload.
                   Also NotoSans-Regular.ttf (SIL OFL 1.1, the Cyrillic/Greek fallback of the game's font chain, issue #60),
                   pinned in installer/art/fonts-extra.json, with licenses/NotoSans-OFL.txt; copied to build/fonts/ too.
+Linux (--target linux) replaces run.cmd with an executable project-helghast shell entry
+and runtime/SDL3.dll with runtime/libSDL3.so.0 (ELF64 x86-64 shared object, same licence).
+Use --sdl3 DIR for the staged Linux library and licence. All other first-run inputs are
+shared. Linux --toolchain requires --toolchain-manifest with target=linux; the pinned
+Linux toolchain is supplied separately, never inferred from the Windows pins. Linux
+manifests mark executable files; pack_tar.py normalizes their permissions.
+
   Project Helghast.exe  with --launcher EXE: the launcher built by tools/release/build_launcher.sh (pass 4)
   recomplauncher.json (installer/recomplauncher.json: RecompLauncher's profile; no game data)
   README.md, NOTICE.md (from public/), run.cmd (installer/run.cmd, the portable zip's entry; the Inno script
@@ -125,6 +132,21 @@ RULES = [
     ("installer/run.cmd", "run.cmd", "file", {}),
     ("installer/recomplauncher.json", "recomplauncher.json", "file", {}),   # RecompLauncher format 1, zip top level (test_recomplauncher.py)
 ]
+# Target differences; all other first-run files are shared. The Linux entry is generated,
+# so it cannot accidentally acquire host paths from a build folder.
+TARGET_FILES = {
+    "windows": {"entry": "run.cmd", "sdl3": "SDL3.dll"},
+    "linux": {"entry": "project-helghast", "sdl3": "libSDL3.so.0"},
+}
+LINUX_ENTRY = b'''#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+python="$root/toolchain/python/bin/python3"
+if [ ! -x "$python" ]; then python=python3; fi
+exec "$python" "$root/kz3-setup/release/launch.py" --root "$root" "$@"
+'''
+
+
 FONTS = ("Rajdhani-Medium.ttf", "Rajdhani-Bold.ttf")   # the runtime's notice fonts (port/kz3/main.cpp, RSX pass 38)
 FONT_LICENSE = ("OFL-rajdhani.txt", "licenses/Rajdhani-OFL.txt")   # installer_art.py's name -> payload name
 # Noto Sans Regular (SIL OFL 1.1): the Cyrillic/Greek fallback the runtime's cellFont chain loads from <exe dir>/fonts
@@ -152,7 +174,7 @@ def is_template(rel):
 
 
 def is_sdl3(rel):
-    return rel == SDL3_DEST[0]
+    return rel in (SDL3_DEST[0], "runtime/libSDL3.so.0")
 
 
 def pe_x64_problem(path):
@@ -171,11 +193,22 @@ def pe_x64_problem(path):
     return ""
 
 
+def elf_x64_problem(path, shared=True):
+    """Require native ELF64 x86-64; SDL must be shared, tools may also be ET_EXEC."""
+    with open(path, "rb") as f:
+        head = f.read(64)
+    if len(head) < 64 or head[:7] != b"\x7fELF\x02\x01\x01":
+        return "not a little-endian ELF64 binary"
+    if int.from_bytes(head[16:18], "little") not in ((3,) if shared else (2, 3)) or int.from_bytes(head[18:20], "little") != 62:
+        return "not an x86-64 ELF shared object" if shared else "not an x86-64 ELF executable/shared object"
+    return ""
+
+
 def scrub_ship(path, rel):
     """-> problems for one payload file: the template and SDL3.dll get their own gates, everything else scrub_file."""
     if is_sdl3(rel):
         size = os.path.getsize(path)
-        bad = pe_x64_problem(path)
+        bad = elf_x64_problem(path) if rel == "runtime/libSDL3.so.0" else pe_x64_problem(path)
         return ([bad] if bad else []) + ([f"{size} bytes exceeds the SDL3 cap {SDL3_MAX_BYTES}"] if size > SDL3_MAX_BYTES else [])
     if is_template(rel):
         size = os.path.getsize(path)
@@ -254,10 +287,12 @@ def skipped(name, opts, is_dir):
     return bool(inc) and not any(fnmatch.fnmatch(name, p) for p in inc)
 
 
-def collect(repo):
+def collect(repo, target="windows"):
     """-> (files: list of (dest, src), missing: list of source paths). Destinations are '/'-separated."""
     files, missing = {}, []
     for src, dest, kind, opts in RULES:
+        if target == "linux" and dest == "run.cmd":
+            continue
         sp = os.path.join(repo, *src.split("/"))
         if kind == "file":
             # the exported public repo has public/'s files at its root (LICENSE, README.md, NOTICE.md): try both
@@ -348,16 +383,19 @@ def collect_fonts(repo, fonts_dir):
     return files, bad
 
 
-def collect_sdl3(sdl3_dir):
+def collect_sdl3(sdl3_dir, target="windows"):
     """-> (files [(dest, src)], problems [str]): SDL3.dll (pads, patch 4010) and SDL's licence from stage_sdl3.py's folder.
     Both are required: a payload without the DLL would silently fall back to XInput on every player's machine."""
     files, bad = [], []
-    for want, dest in zip(SDL3_SRC, SDL3_DEST):
+    binary = TARGET_FILES[target]["sdl3"]
+    for want, dest in ((binary, "runtime/" + binary), ("LICENSE.txt", SDL3_DEST[1])):
         p = os.path.join(sdl3_dir, want)
         if os.path.isfile(p) and not os.path.islink(p):
             files.append((dest, p))
         else:
-            bad.append(f"{p} (SDL3 for the pads; run tools/release/stage_sdl3.py in `nix develop .#win`)")
+            hint = ("stage Linux SDL3 and its LICENSE.txt with --sdl3 DIR" if target == "linux"
+                    else "SDL3 for the pads; run tools/release/stage_sdl3.py in `nix develop .#win`")
+            bad.append(f"{p} ({hint})")
     return files, bad
 
 
@@ -409,7 +447,7 @@ def toolkit_stale(repo):
     return ""
 
 
-def scrub_toolchain_file(path, rel):
+def scrub_toolchain_file(path, rel, target="windows"):
     """Game-data names and magics only: never a PS3 file inside the bundled toolchain."""
     bad = []
     low = os.path.basename(rel).lower()
@@ -419,11 +457,13 @@ def scrub_toolchain_file(path, rel):
         head = f.read(8)
     for magic, what in DENY_MAGIC.items():
         if head.startswith(magic):
+            if target == "linux" and magic == b"\x7fELF" and not elf_x64_problem(path, shared=False):
+                continue
             bad.append(f"file starts like a {what}")
     return bad
 
 
-def collect_toolchain(cache, manifest_path=None):
+def collect_toolchain(cache, manifest_path=None, target="windows"):
     """-> (files [(dest, src)], problems [str], components [dict]) for the payload's toolchain/ and licenses/."""
     sys.path.insert(0, HERE)
     import fetch_toolchain as ft
@@ -432,6 +472,8 @@ def collect_toolchain(cache, manifest_path=None):
         m = ft.load(manifest_path)
     except (OSError, ValueError) as ex:
         return [], [f"toolchain manifest {manifest_path}: {ex}"], []
+    if target == "linux" and m.get("target") != "linux":
+        return [], ["Linux toolchain requires an explicit manifest with target=linux"], []
     problems = [f"toolchain manifest: {p}" for p in ft.validate(m, TOOLCHAIN_SCHEMES)]
     problems += [f"toolchain: {c.get('name')} sha256 is TO-FILL (fetch_toolchain.py --fill first)"
                  for c in m.get("components", []) if c.get("sha256") == ft.TO_FILL]
@@ -486,9 +528,18 @@ def check_template(repo, path):
 PORTABLE_ONLY = ("run.cmd",)   # in the zip, not in the installed copy (installer/kz3.iss Excludes it): entries marked "portable_only"
 
 
-def build_manifest(repo, files, version, toolchain=None):
+def build_manifest(repo, files, version, toolchain=None, generated=None, target="windows"):
     entries = [{"path": dest, "size": os.path.getsize(src), "sha256": sha256(src),
                 **({"portable_only": True} if dest in PORTABLE_ONLY else {})} for dest, src in files]
+    if generated:
+        entries += [{"path": dest, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                    for dest, data in generated.items()]
+        entries.sort(key=lambda e: e["path"])
+    if target == "linux":
+        executable = {dest for dest, src in files if os.stat(src).st_mode & 0o111} | set(generated or {})
+        for e in entries:
+            if e["path"] in executable:
+                e["executable"] = True
     m = {"format": 1, "version": version, "repo_commit": git_commit(repo), "ps3recomp_patchset": patchset(repo),
          "count": len(entries), "total_bytes": sum(e["size"] for e in entries), "files": entries}
     if toolchain:
@@ -496,7 +547,7 @@ def build_manifest(repo, files, version, toolchain=None):
     return m
 
 
-def write_payload(out, files, manifest, replace, version):
+def write_payload(out, files, manifest, replace, version, generated=None):
     if os.path.lexists(out):
         if not os.path.isdir(out) or os.path.islink(out):
             raise SystemExit(f"--out {out} exists and is not a folder")
@@ -512,6 +563,13 @@ def write_payload(out, files, manifest, replace, version):
         d = os.path.join(part, *dest.split("/"))
         os.makedirs(os.path.dirname(d), exist_ok=True)
         shutil.copyfile(src, d)
+    for e in manifest["files"]:
+        if e.get("executable") and e["path"] not in (generated or {}):
+            os.chmod(os.path.join(part, *e["path"].split("/")), 0o755)
+    for dest, data in (generated or {}).items():
+        with open(os.path.join(part, dest), "wb") as f:
+            f.write(data)
+        os.chmod(os.path.join(part, dest), 0o755)
     with open(os.path.join(part, "VERSION.txt"), "w", encoding="utf-8", newline="\n") as f:
         f.write(version + "\n")
     with open(os.path.join(part, "manifest.json"), "w", encoding="utf-8", newline="\n") as f:
@@ -528,6 +586,7 @@ def main(argv=None, out=sys.stdout):
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--out")
     g.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--target", choices=tuple(TARGET_FILES), default="windows")
     ap.add_argument("--replace", action="store_true")
     ap.add_argument("--version", default="0.0.0-dev")
     ap.add_argument("--launcher", default="", help="the built launcher, names.LAUNCHER_EXE (tools/release/build_launcher.sh)")
@@ -538,9 +597,13 @@ def main(argv=None, out=sys.stdout):
     ap.add_argument("--fonts", default="", help="installer_art.py --fetch-fonts' folder (default work/release/fonts)")
     a = ap.parse_args(argv)
     repo = os.path.abspath(a.repo)
-    files, missing = collect(repo)
+    if a.target == "linux" and a.launcher:
+        print("--launcher is a Windows executable; Linux uses project-helghast", file=out)
+        return 2
+    generated = {"project-helghast": LINUX_ENTRY} if a.target == "linux" else {}
+    files, missing = collect(repo, a.target)
     ffiles, fmissing = collect_fonts(repo, os.path.abspath(a.fonts or os.path.join(repo, "work", "release", "fonts")))
-    sfiles, smissing = collect_sdl3(os.path.abspath(a.sdl3 or os.path.join(repo, "work", "release", "sdl3")))
+    sfiles, smissing = collect_sdl3(os.path.abspath(a.sdl3 or os.path.join(repo, "work", "release", "sdl3")), a.target)
     files, missing = sorted(files + ffiles + sfiles), missing + fmissing + smissing
     if a.launcher:
         if os.path.isfile(a.launcher):
@@ -562,12 +625,14 @@ def main(argv=None, out=sys.stdout):
     problems += [(TEMPLATE_DEST, why) for why in tpl_bad]
     components = None
     if a.toolchain:
-        tfiles, tprob, components = collect_toolchain(os.path.abspath(a.toolchain), a.toolchain_manifest or None)
+        tfiles, tprob, components = collect_toolchain(os.path.abspath(a.toolchain), a.toolchain_manifest or None, a.target)
         missing += tprob
-        problems += [(dest, why) for dest, src in tfiles for why in scrub_toolchain_file(src, dest)]
+        problems += [(dest, why) for dest, src in tfiles for why in scrub_toolchain_file(src, dest, a.target)]
         files = sorted(dict(files + tfiles).items())
-    total = sum(os.path.getsize(src) for _, src in files)
+    total = sum(os.path.getsize(src) for _, src in files) + sum(map(len, generated.values()))
     if a.dry_run:
+        for dest, data in generated.items():
+            print(f"{len(data):>10,}  {dest}", file=out)
         for dest, src in files:
             print(f"{os.path.getsize(src):>10,}  {dest}", file=out)
     for m in missing:
@@ -576,7 +641,7 @@ def main(argv=None, out=sys.stdout):
     for dest, why in problems:
         print(f"SCRUB FAIL {dest}: {why}", file=out)
     ok = not missing and not problems
-    print(f"payload: {len(files)} files, {total:,} bytes ({total / (1 << 20):.1f} MiB); "
+    print(f"payload: {len(files) + len(generated)} files, {total:,} bytes ({total / (1 << 20):.1f} MiB); "
           f"{'scrub clean' if not problems else f'{len(problems)} scrub problem(s)'}"
           f"{'' if not missing else f', {len(missing)} missing source(s)'}", file=out)
     if not ok:
@@ -587,8 +652,8 @@ def main(argv=None, out=sys.stdout):
     if not re.fullmatch(r"\d+(\.\d+){1,3}(-[0-9A-Za-z.]+)?", a.version):
         print(f"--version {a.version!r}: expected X.Y.Z[-suffix]", file=out)
         return 2
-    manifest = build_manifest(repo, files, a.version, components)
-    write_payload(os.path.abspath(a.out), files, manifest, a.replace, a.version)
+    manifest = build_manifest(repo, files, a.version, components, generated, a.target)
+    write_payload(os.path.abspath(a.out), files, manifest, a.replace, a.version, generated)
     print(f"wrote {a.out} (manifest.json: {manifest['count']} files, {manifest['total_bytes']:,} bytes)", file=out)
     return 0
 

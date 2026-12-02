@@ -6,7 +6,7 @@
 #
 #   1. make-zip   build the candidate zip (host, no GPU): patched toolkit, launcher, payload, zip. ~minutes.
 #        nix develop .#win --command tools/sandbox.sh -- tools/release/zip_move_test.sh make-zip [VERSION]
-#      -> R/out/Project-Helghast-<VERSION>-portable.zip (VERSION defaults to names.VERSION)
+#      -> R/out/Project-Helghast-<VERSION>-Windows-x64.zip (VERSION defaults to names.VERSION)
 #   2. run        the Proton test (takes the gpu lock and the build lock, hours: the first build is ~1 h or more)
 #        nix develop --command tools/release/zip_move_test.sh run [ZIP]
 #      steps (wall time of each in R/evidence/times.txt):
@@ -130,7 +130,7 @@ PY
 run)
   PROTON_DIR="${KZ3_WT_PROTON:-$HOME/.local/share/Steam/compatibilitytools.d/Proton-GE Latest}"
   if (( ! INNER )); then
-    ZIP="${1:-$(ls "$R"/out/*-portable.zip 2>/dev/null | head -1)}"
+    ZIP="${1:-$(ls "$R"/out/*-Windows-x64.zip 2>/dev/null | head -1)}"
     [[ -f "$ZIP" ]] || { echo "no zip: run make-zip first (or pass ZIP)"; exit 2; }
     mkdir -p "$R/compat" "$R/steam" "$EV"
     export LOCK_EST_MIN="${LOCK_EST_MIN:-150}"

@@ -1,0 +1,890 @@
+KZ3 patch 2218 (walker plan item W0): RSX_W0_PROBES=1 (default off; 2 = also draw-key repeat and a synthetic packet build, timing-perturbing; needs RSX_PERF=1): the W0 probes, one [w0] line per second. Probes only, no behaviour change.
+
+Cause (why probes and not a fix; read from the code and the series-1123 probe and baseline logs, NOT run in the game): the walker (~40 ms per flip) binds the K4 frame, and the plan's per-item savings rest on premises that the existing counters already contradict or cannot test. W1 (key sampler tables on the used-unit mask) exists since patch 2045 (ld_unit_mask_bind_on, default on); sampler wraps are 0.24-0.29 per flip with no SRV wraps, and 2213 (no drain at the wrap) moved no fps in series 1124, so W1's ceiling is about 1 ms per flip. W3 (index for the PSO scan): [perf-walk] 'pso find' is 0.09 ms per flip. W4 (constant delta): the whole const bucket is 0.44-0.85 ms per flip at ~1,530 cbv copies and 0 reuse. [perf-flush] already gives flushes by reason (present 1, readback 1, descring 0.24-0.29 per flip) but not by call site (READBACK has 8), not the non-draining chunk seals (~8 per flip) and not the share of draw groups that hit a seal or a serial step, which plan item A's lookahead kill rule needs; nothing measures draw-state repeat across flips (item D) or what a replay packet would cost to build (seam map s.3 item 13). The 7.75 ms 'rest' needs Tracy (D109); these counters do not cover it.
+
+Change: rsx_w0.h is new and pure (C11, no platform headers): a flat counter struct (single writer, relaxed atomic stores, no RMW; guest_ptr and the 2185 owner-skip count, which other threads reach, use atomic adds), 8192-entry epoch-tagged key sets (a roll is O(1)), a 32-entry call-site table, the group-time histogram (<10/20/40/80 us) and the formatter. rsx_live_draw.c: H1 the draw group (span, the seals and serial steps it hit) opens inside sink_end_impl after groups_seen++ and after the patch-2029 chunk submit that runs before the draw records anything, and sink_end closes it, so an empty or movie-skipped group is no group (no count, no mode-2 packet) and that chunk cut counts as between groups; H2 every ld_flush call after its definition goes through ld_flush_w0 (#define ld_flush(r) ld_flush_w0(...)), the drain by call site and by inside / outside a group, then ld_flush unchanged; H3 ld_submit_nowait is renamed ld_submit_nowait_body and every call goes through ld_submit_nowait_at (#define ld_submit_nowait() ...): submitted or not (g_ld_chunk_submits delta) by call site; H4 sampler_table hit (scan length) and take (contents hash: distinct this flip, or a re-take charged to the reset that lost it: smp wrap, srv wrap, vertex ring, present slot, movie, new frame), the wrap (tables in the segment, singletons, the group ordinal) and the four other cursor resets, plus the sampler_table_needs_flush scan; H5 get_pso (drain time around ld_pl_drain + ld_apso_drain, probes per lookup, misses, awaits, cache size); H6 guest_ptr calls and ld_wbd_touch (time, drains, entries drained; the off-owner path only counts, it never drains); H7 the vertex-constant upload: bytes uploaded vs bytes changed since the last upload and the contiguous dirty span, from a 512-bit dirty bitmap that rsx_dispatch.c sets inside its existing 'value changed' branch (and on a seed) only when armed, never read by the dispatcher (the a010 camera repair, which writes rows 108-111 directly, sets their bits too); H8 the pixel-constant upload against a shadow of the previous one (read from the source values, not from the mapped ring); H9 ld_upload_take inside a group (a serial texture upload); mode 2: H10 two draw keys per group that recorded its draw (full = PSO + primitive + vertex attribute formats and offsets + enabled texture units incl. offsets + index array + surface offsets + batches incl. first; shape = the same without every offset and without first) counted against the previous flip's keys, H11 a synthetic packet build (constants, the transform program from its start, ~2 KB of registers, batches, inline bytes) into a private 32 KB buffer, timed. cellGcmSys.c: RSX_W0_PROBES read once (gcm_w0_init from rsx_perf_enabled's first call, behind an atomic once-guard because that lazy init is reached from several threads; without the RSX_PERF reporter it prints '[w0] off: needs RSX_PERF=1' and stays off) and the [w0] printer in rsx_perf_thread after the 2204 block (every 5th line with the top-4 seal sites). Every walker hook is `if (__builtin_expect(g_rsx_w0.on, 0)) ...` or `if (g_rsx_w0_cdirty_on) ...`, and every rsx_w0.h entry point also returns at once when off.
+
+Expected effect: 0 ms (probes). Mode-1 overhead estimate < 0.15 ms per flip (ESTIMATE: ~15-20k cheap events, ~140 64-byte hashes, a pixel-constant compare per draw), to be measured by a mode-1 vs off pair; mode 2 ~1.5-3 ms per flip (ESTIMATE): never time fps on mode 2. What the line decides: sealed% / serial% for item A's kill rule (predicted low: the chunk cut falls between groups; ASSUMPTION until measured), rep full/shape for item D, pkt us per group against the draw-packet split's +0.3 ms per flip budget, re-takes vs capacity (seg@wrap, single) for W1, probes/lk for W3, vc/pc chg vs up for W4.
+
+NOT verified: nothing here ran in the game or on the GPU, and the Windows-only hooks were not compiled by this round (the maintainer's build does). The host test (tools/smoke/test_w0_probe.sh) verifies the pure core over a synthetic stream, the off-equality of the core and of the dispatcher (the real rsx_dispatch.c, armed vs disarmed), eight negative controls (seven fault builds of the core, one mutated rsx_dispatch.c) and static checks of the hook gates and the two macro redirections; the arithmetic of the hooks inside rsx_live_draw.c is verified only by the K4 run. ASSUMPTIONS: TEXTURE_CONTROL0 bit 31 marks an enabled unit (key only); the packet's register ranges; g_ld_stats.groups_executed moves only for a group that recorded its draw; the dirty bitmap is global, so it assumes the live-draw g.rsx is the only dispatcher fed while the walker draws (an instance of the legacy draw engine would add bits); g_ld_frames (presents, sink_flip never fires) is the flip denominator: flips adds its change since the last epoch roll, so a present without a draw group still counts, and should match [perf] presents; the [w0] line may be skewed by one event between fields (relaxed loads).
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -11,6 +11,7 @@
+ #include "rsx_live_draw.h"
+ #include "rsx_o0.h"   /* patch 2188: RSX_PERF_SPLIT / RSX_O0 */
+ #include "rsx_s7p.h"   /* patch 2204: S7.0 probes (RSX_O0_S7) */
++#include "rsx_w0.h"   /* patch 2218: W0 probes (RSX_W0_PROBES) */
+ #include "rsx_views.h"   /* patch 2202 */
+ #include "rsx_lpb.h"   /* patch 2208 */
+ #include "rsx_walk_trivial.h"   /* patch 2209 */
+@@ -2674,6 +2675,27 @@ static void gcm_s7_ww_probe(double changed_per_flip)
+ #else
+ static void gcm_s7_ww_probe(double changed_per_flip) { (void)changed_per_flip; fprintf(stderr, "[s7-ww] not supported on this host (needs Win32 MEM_WRITE_WATCH)\n"); }
+ #endif
++/* ---------------------------------------------------------------------------
++ * Patch 2218 (W0 probes, walker plan item W0). RSX_W0_PROBES=1: one [w0] line per second (rsx_w0.h): draw-group span and
++ * histogram, drains and chunk seals by call site and the share of groups that hit one, sampler-table takes / re-takes (by the
++ * reset that lost the table) / wraps, PSO probes, guest_ptr and 2185 drains, vertex/pixel constant bytes uploaded vs changed.
++ * 2 = also draw-key repeat across flips and a synthetic packet build per group (timing-perturbing: never time fps on 2).
++ * Needs RSX_PERF=1 (the printer is rsx_perf_thread). Measurement only: every walker hook is `if (g_rsx_w0.on)`.
++ * -------------------------------------------------------------------------*/
++rsx_w0 g_rsx_w0;
++static void gcm_w0_init(int perf_on)
++{
++    static int once;   /* rsx_perf_enabled's lazy init is unsynchronised and reached from several threads: a second rsx_w0_init would wipe live state */
++    if (__atomic_exchange_n(&once, 1, __ATOMIC_ACQ_REL)) return;
++    const char* e = getenv("RSX_W0_PROBES");   /* patch 2218: diagnostic [w0] probe line, default off, 1 = counters, 2 = also draw keys and packet build, needs RSX_PERF=1 */
++    if (!e || !*e || *e == '0') return;
++    if (!perf_on) { fprintf(stderr, "[w0] off: needs RSX_PERF=1\n"); return; }
++    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
++    const int mode = *e == '2' ? 2 : 1;
++    rsx_w0_init(&g_rsx_w0, mode, (double)f.QuadPart / 1e6);
++    fprintf(stderr, "[w0] RSX_W0_PROBES=%d: one [w0] line per second (patch 2218)%s\n", mode,
++            mode == 2 ? "; mode 2 adds draw keys and the packet build and perturbs timing: do not time fps on it" : "");
++}
+ int rsx_perf_o0_on(void)
+ {
+     static int on = -1;
+@@ -2762,7 +2784,8 @@ int rsx_perf_enabled(void)
+ {
+     static int on = -1;
+     if (on < 0) { const char* e = getenv("RSX_PERF"); on = (e && *e && *e != '0') ? 1 : 0;
+-                  if (rsx_perf_split_on() | rsx_perf_o0_on()) on = 1; }   /* patch 2188: both ride on the RSX_PERF reporter */
++                  if (rsx_perf_split_on() | rsx_perf_o0_on()) on = 1;   /* patch 2188: both ride on the RSX_PERF reporter */
++                  gcm_w0_init(on); }   /* patch 2218: RSX_W0_PROBES, read once */
+     return on;
+ }
+ long long rsx_perf_now(void)
+@@ -3603,6 +3626,16 @@ static DWORD WINAPI rsx_perf_thread(LPVOID unused)
+                 }
+                 if (s_s7_ww && !sww_done && tnow >= (double)s_s7_ww_at) { sww_done = 1; gcm_s7_ww_probe(s_changed_flip); }   /* once, before the 141-174 s window by default */
+             }
++            if (g_rsx_w0.on) {   /* patch 2218: the [w0] line of this second, every 5th with the top-4 seal sites; a second without a flip prints nothing (the counters roll into the next) */
++                static rsx_w0_ctr wprev; static uint64_t wsite_prev[RSX_W0_SITES], wsite_fl; static unsigned w0_n;
++                rsx_w0_ctr wcur; char ln[3072];
++                rsx_w0_snap(&g_rsx_w0, &wcur);
++                int wl = rsx_w0_fmt(ln, sizeof ln, tnow, tk, &g_rsx_w0, &wcur, &wprev);
++                if (wl > 0) {
++                    if (++w0_n % 5u == 0u) { wl = rsx_w0_fmt_sites(ln, sizeof ln, wl, &g_rsx_w0, wsite_prev, (double)(wcur.flips - wsite_fl), 4); wsite_fl = wcur.flips; }
++                    fprintf(stderr, "%s\n", ln); wprev = wcur;
++                }
++            }
+             { const int was = s_perf_walk_on;
+               s_perf_walk_on = s_perf_prof_a >= 0 && tnow >= s_perf_prof_a && tnow < s_perf_prof_b;
+               if (was && !s_perf_walk_on) rsx_live_draw_perf_dump(); }   /* patch 2045 */
+diff --git a/libs/video/rsx_dispatch.c b/libs/video/rsx_dispatch.c
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -46,6 +46,13 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include "ps3emu/log_first.h"
++#include "rsx_w0.h"   /* patch 2218 */
++
++/* KZ3 patch 2218 (RSX_W0_PROBES, W0 probes): one bit per transform constant whose stored value changed since the live-draw
++ * walker last uploaded the vertex-constant block (rsx_w0.h rsx_w0_vc reads and clears it). Armed by rsx_live_draw.c on the
++ * first draw group with the probes on; off, nothing here writes it. Measurement only: never read by the dispatcher. */
++uint64_t g_rsx_w0_cdirty[8];
++int g_rsx_w0_cdirty_on;
+ 
+ #define M_DMA_COLOR1            0x018C
+ #define M_DMA_COLOR0            0x0194
+@@ -297,6 +304,7 @@ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words,
+     memcpy(rsx->constants, words, count * sizeof(u32));
+     rsx->const_gen++;   /* patch 2148 */
+     rsx_dsp_const_dirty_all(rsx);   /* patch 2216 */
++    if (g_rsx_w0_cdirty_on) memset(g_rsx_w0_cdirty, 0xFF, sizeof g_rsx_w0_cdirty);   /* patch 2218: a seed counts every constant as changed */
+ }
+ 
+ /* Every NV4097_SET_VERTEX_DATA* variant writes the same constant ("current")
+@@ -434,6 +442,7 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
+             rsx->constants[slot][word & 3] = arg;
+             rsx->const_gen++;   /* patch 2148 */
+             rsx_dsp_const_dirty(rsx, slot);   /* patch 2216 */
++            if (g_rsx_w0_cdirty_on) g_rsx_w0_cdirty[slot >> 6] |= 1ull << (slot & 63u);   /* patch 2218: W0 changed-constant bit */
+         }
+         /* RSX_CONST_LOG=<lo>,<hi>: every transform-constant upload into that
+          * slot range (first 400) -- what a shader's constants really were. */
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -24,6 +24,7 @@
+ #include "rsx_walk_trivial.h"   /* patch 2209 */
+ #include "rsx_diag_delay.h"   /* patch 2210 */
+ #include "rsx_s7p.h"   /* patch 2204: S7.0 probes */
++#include "rsx_w0.h"   /* patch 2218: W0 probes (RSX_W0_PROBES) */
+ #include "rsx_views.h"   /* patch 2202 */
+ #include "rsx_lpb.h"   /* patch 2208 */
+ #include "rsx_guest_signal.h"   /* patch 2190: the guest-signal funnel, defined in rsx_commands.c */
+@@ -1815,6 +1816,7 @@ static void ld_wbd_flip(void);
+ static const u8* guest_ptr(u32 location, u32 offset, u32 min_bytes)
+ {
+     if (!g.guest_ptr) return NULL;
++    if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_gp(&g_rsx_w0);   /* patch 2218 */
+     if (__builtin_expect(g_wbd.n != 0, 0)) ld_wbd_touch(location, offset, min_bytes, RSX_WBD_R_TOUCH);
+     return g.guest_ptr(g.guest_user, location, offset, min_bytes);
+ }
+@@ -2669,7 +2671,11 @@ static unsigned long long g_ld_rm_wait_n[LD_RM_N], g_ld_rm_avoid_n[LD_RM_N], g_l
+ static int ld_wait_fence(u64 v);
+ static int ld_wait_fence_s(int site, u64 v);   /* patch 2211: ld_wait_fence + the per-site time counter */
+ static void ld_oq_close(void);
+-static void ld_submit_nowait(void);
++/* Patch 2218 (RSX_W0_PROBES): every ld_submit_nowait() call goes through ld_submit_nowait_at, the chunk-seal probe by call site
++ * (submitted or not); off it is a plain call of the body. */
++static void ld_submit_nowait_body(void);
++static void ld_submit_nowait_at(const char* fn, int line);
++#define ld_submit_nowait() ld_submit_nowait_at(__func__, __LINE__)
+ static u32 g_ld_unsubmitted;
+ static int ld_ring_fence_wait_on(void)
+ {
+@@ -2996,6 +3002,7 @@ static D3D12_GPU_DESCRIPTOR_HANDLE sampler_table(const u32 slots[SMP_TABLE_SIZE]
+                 g.smp_heap, &cached);
+             cached.ptr += (u64)(i * SMP_TABLE_SIZE) * g.smp_step;
+             ld_smp_bind(i);   /* patch 2213: this draw reads the table again */
++            if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_smp_hit(&g_rsx_w0, i);   /* patch 2218 */
+             return cached;
+         }
+     }
+@@ -3007,6 +3014,7 @@ static D3D12_GPU_DESCRIPTOR_HANDLE sampler_table(const u32 slots[SMP_TABLE_SIZE]
+     }
+     const u32 base = ld_smp_take();
+     if (base == LD_TAKE_FAIL) { ld_smpk_take_fail(); D3D12_GPU_DESCRIPTOR_HANDLE invalid = {0}; return invalid; }   /* patch 2157; 2214 */
++    if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_smp_take(&g_rsx_w0, base / SMP_TABLE_SIZE, slots, SMP_TABLE_SIZE, SMP_DEFAULT);   /* patch 2218 */
+     memcpy(g.smp_ring_slots[base / SMP_TABLE_SIZE], slots,
+            sizeof(g.smp_ring_slots[0]));
+     D3D12_CPU_DESCRIPTOR_HANDLE dst;
+@@ -3808,6 +3816,7 @@ static void ld_flush_body(ld_flush_reason reason)
+           g.list->lpVtbl->Reset(g.list, g.alloc, NULL); LD_SM_INVALIDATE(); ld_gt_begin();   /* patches 2045, 2052 */
+           ld_fx_add(LD_FX_LIST, fx); }
+         ld_fx_frame_end();
++        if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_smp_reset(&g_rsx_w0, RSX_W0_RC_PRESENT);   /* patch 2218 */
+         ld_ring_reset(RR_SITE_PRESENT, rsx_rr_site_mask(RR_SITE_PRESENT));   /* patch 2217: every ring + s7p (2204) + cbr (2148) + cd/pcb gen (2216) + srv gen (2045) */
+         ld_smpk_reset();   /* patch 2214 */
+         ld_rb_drain();   /* patch 2027: frame N-1 is done */
+@@ -3866,6 +3875,17 @@ static void ld_flush(ld_flush_reason reason)
+         rsx_perf_add(RSX_PERF_W_FLUSH_T0 + (int)reason, rsx_perf_now() - t0);
+     }
+ }
++/* Patch 2218 (RSX_W0_PROBES): every ld_flush call below this point goes through ld_flush_w0, the drain probe by call site (and
++ * by inside / outside a draw group); it calls ld_flush unchanged. No ld_flush call precedes this definition (static check in
++ * tools/smoke/test_w0_probe.sh). */
++static void ld_flush_w0(ld_flush_reason reason, const char* fn, int line)
++{
++    if (__builtin_expect(!g_rsx_w0.on, 1)) { ld_flush(reason); return; }
++    const long long t0 = rsx_perf_now();
++    ld_flush(reason);
++    if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_seal(&g_rsx_w0, RSX_W0_K_DRAIN, fn, line, (uint64_t)(rsx_perf_now() - t0));
++}
++#define ld_flush(r) ld_flush_w0((r), __func__, __LINE__)
+ 
+ /* Public wrapper for the RSX SET_REFERENCE / sync fence: block until the GPU
+  * has finished all queued draws (mirrors RPCS3 nv406e::set_reference's sync(),
+@@ -4081,6 +4101,7 @@ static u32 g_ld_up_src_loc, g_ld_up_src_off;
+ static unsigned long long g_ld_up_flush_n, g_ld_up_toobig_n;
+ static int ld_upload_take(u64 bytes, u32 w, u32 h, u32* start)
+ {
++    if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_tex_up(&g_rsx_w0);   /* patch 2218: a texture upload inside a draw group */
+     u64 s = 0;
+     const int k = rsx_upload_place(g.upload_used, bytes, UPLOAD_SIZE, &s);
+     if (k == RSX_UP_FIT) { *start = (u32)s; return 1; }
+@@ -8453,6 +8474,7 @@ static u64 fnv1a(const void* data, u32 n, u64 h)
+ static int sampler_table_needs_flush(const u32 slots[SMP_TABLE_SIZE])
+ {
+     if (g.smp_ring_used < SMP_RING_TABLES) return 0;
++    if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_smp_nf(&g_rsx_w0, g.smp_ring_used);   /* patch 2218: upper bound of the scan */
+     for (u32 i = 0; i < g.smp_ring_used; i++)
+         if (memcmp(g.smp_ring_slots[i], slots,
+                    sizeof(g.smp_ring_slots[i])) == 0)
+@@ -11321,11 +11343,14 @@ static ID3D12PipelineState* get_pso(
+                 g_ld_current_pso.packed_offsets = masked_layout && packed_payload;
+                 LDW_ADD(RSX_PERF_W_PSO_KEY_T, gp_t2m);
+                 LDW_T0(gp_t3m);
++                const long long w0_d0 = __builtin_expect(g_rsx_w0.on, 0) ? rsx_perf_now() : 0;   /* patch 2218 */
+                 ld_pl_drain();   /* patch 2031 */
+                 ld_apso_drain();   /* patch 2048 */
++                if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_pso_drain(&g_rsx_w0, (uint64_t)(rsx_perf_now() - w0_d0), g.n_psos);   /* patch 2218 */
+                 const u32 i = g_ld_pkm.idx;   /* checked against the cache above; the drains only append (2031 refuses
+                                                  * duplicates, the 2048 merge fills pso/pending in place), so it still holds */
+                 if (g.psos[i].preloaded) { if (g.psos[i].preloaded == 2) g_pt.used++; g.psos[i].preloaded = 0; g_ld_pl_used++; }
++                if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_pso(&g_rsx_w0, 0u, 0, g.psos[i].pending != 0);   /* patch 2218; 2215: a key-memo hit skips the scan (0 probes) */
+                 LDW_ADD(RSX_PERF_W_PSO_FIND_T, gp_t3m);
+                 if (pkm_t0) { g_ld_pkm.hit_t += (unsigned long long)(rsx_perf_now() - pkm_t0); g_ld_pkm.hit_n++; }
+                 if (g.psos[i].pending) return ld_apso_await(i, packed_payload);   /* RSX pass 57: wait, never skip */
+@@ -11493,8 +11518,10 @@ static ID3D12PipelineState* get_pso(
+ #if defined(YZ_PERF_PROFILE)
+     g_ld_profile.total.pso_lookups++;
+ #endif
++    const long long w0_d0 = __builtin_expect(g_rsx_w0.on, 0) ? rsx_perf_now() : 0;   /* patch 2218 */
+     ld_pl_drain();   /* patch 2031: take what the preload finished */
+     ld_apso_drain();   /* patch 2048: and the finished asynchronous builds */
++    if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_pso_drain(&g_rsx_w0, (uint64_t)(rsx_perf_now() - w0_d0), g.n_psos);   /* patch 2218 */
+     for (u32 i = 0; i < g.n_psos; i++) {
+ #if defined(YZ_PERF_PROFILE)
+         g_ld_profile.total.pso_probes++;
+@@ -11510,12 +11537,14 @@ static ID3D12PipelineState* get_pso(
+                 if (pkm_t0) { g_ld_pkm.full_t += (unsigned long long)(rsx_perf_now() - pkm_t0); g_ld_pkm.full_n++; }
+             }
+             if (g.psos[i].preloaded) { if (g.psos[i].preloaded == 2) g_pt.used++; g.psos[i].preloaded = 0; g_ld_pl_used++; }
++            if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_pso(&g_rsx_w0, i + 1u, 0, g.psos[i].pending != 0);   /* patch 2218 */
+             LDW_ADD(RSX_PERF_W_PSO_FIND_T, gp_t3);
+             if (g.psos[i].pending) return ld_apso_await(i, packed_payload);   /* RSX pass 57: wait, never skip */
+             return g.psos[i].pso;
+         }
+     }
+     LDW_ADD(RSX_PERF_W_PSO_FIND_T, gp_t3);
++    if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_pso(&g_rsx_w0, g.n_psos, 1, 0);   /* patch 2218: a miss probed every entry */
+ #if defined(YZ_PERF_PROFILE)
+     g_ld_profile.total.pso_misses++;
+ #endif
+@@ -11729,6 +11758,7 @@ static int ld_upload_pixel_constants(u32* out_offset)
+     memcpy(
+         destination + value_slots * 16u,
+         &g.fp_alpha_ref, sizeof(g.fp_alpha_ref));
++    if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_pc(&g_rsx_w0, (const uint32_t (*)[4])g.fp_constants.values, g.fp_constants.count, &g.fp_alpha_ref, (uint32_t)sizeof g.fp_alpha_ref, data_bytes);   /* patch 2218: from the source, not the mapped ring */
+     if (g_ld_cd_mode) {   /* patch 2216 */
+         ld_cd_pcb_filled(&g_ld_cd_pcb, (uintptr_t)g.ps_cb_mapped, g_ld_cd_pcb_gen, offset, data_bytes,
+                          g.fp_constants.count, g.fp_constants.values, g.fp_alpha_ref);
+@@ -13504,6 +13534,7 @@ static int ld_movie_composite_ui_enabled(void)
+ 
+ static void ld_movie_reset_rings(void)
+ {
++    if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_smp_reset(&g_rsx_w0, RSX_W0_RC_MOVIE);   /* patch 2218 */
+     ld_ring_reset(RR_SITE_MOVIE, rsx_rr_site_mask(RR_SITE_MOVIE));   /* patch 2217: all but the upload ring, s7p first (2204) */
+     ld_smpk_reset();   /* patch 2214 */
+     ld_rm_clear_slot(g.fr_cur);   /* patch 2153: same as the old reset, which did not wait either */
+@@ -15237,7 +15268,7 @@ static int ld_submit_chunk(void)
+     if (n < 0) { const char* e = getenv("LD_SUBMIT_CHUNK"); n = e ? atoi(e) : 128; if (n < 0) n = 0; }
+     return n;
+ }
+-static void ld_submit_nowait(void)
++static void ld_submit_nowait_body(void)   /* patch 2218: was ld_submit_nowait; called only from ld_submit_nowait_at */
+ {
+     if (!g.ready || !g_ld_unsubmitted || g_oq.open) return;
+     if (g_rsx_s7p.on) rsx_s7p_barrier(&g_rsx_s7p, RSX_S7P_CLS_CHUNK, -1);   /* patch 2204: a chunk submit cuts the fill stream */
+@@ -15253,6 +15284,15 @@ static void ld_submit_nowait(void)
+     LDS_POP(s_sub2);
+     if (t0) { LDW_ADD(RSX_PERF_W_SUBMIT_T, t0); rsx_perf_add(RSX_PERF_W_CHUNK_N, 1); }
+ }
++/* Patch 2218 (RSX_W0_PROBES): the chunk-seal probe of one ld_submit_nowait() call site: submitted (g_ld_chunk_submits moved) or
++ * an attempt without a submit (open query, nothing unsubmitted, device lost). Off: a plain call of the body. */
++static void ld_submit_nowait_at(const char* fn, int line)
++{
++    if (__builtin_expect(!g_rsx_w0.on, 1)) { ld_submit_nowait_body(); return; }
++    const u64 n0 = g_ld_chunk_submits; const long long t0 = rsx_perf_now();
++    ld_submit_nowait_body();
++    if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_seal(&g_rsx_w0, g_ld_chunk_submits != n0 ? RSX_W0_K_CHUNK : RSX_W0_K_NOSUB, fn, line, (uint64_t)(rsx_perf_now() - t0));
++}
+ void rsx_live_draw_submit_pending(void)
+ {
+     if (ld_submit_chunk()) ld_submit_nowait();
+@@ -15660,6 +15700,7 @@ static void ld_fp_draw_begin(const rsx_dispatch* r)
+     rsx_fp_draw_begin(g_rsx_fp, RSX_FP_CLOCK());
+ }
+ 
++static void ld_w0_group_begin(const rsx_dispatch* r);   /* patch 2218 */
+ static void sink_end_impl(void* user, const rsx_dispatch* r)
+ {
+     (void)user; (void)r;
+@@ -15668,6 +15709,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     g_ld_stats.groups_seen++;
+     if (ld_submit_chunk() && ++g_ld_unsubmitted > (u32)ld_submit_chunk())
+         ld_submit_nowait();   /* patch 2029: before this draw records anything */
++    if (__builtin_expect(g_rsx_w0.on, 0)) ld_w0_group_begin(r);   /* patch 2218: opens here, so an empty / movie-skipped group is no group and the cut above is between groups */
+     LDW_T0(pre_t0);   /* patch 2045: draw split */
+     LDS_PUSH(s_pre, RSX_SB_X_PRE);   /* patch 2188 */
+     /*
+@@ -15696,6 +15738,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                 rsx_dsp_const_store(&g.rsx, 108 + i / 4, i % 4,
+                                     g_ld_a010_camera_bits[i]);
+             g.rsx.const_gen++;   /* patch 2148 */
++            if (g_rsx_w0_cdirty_on) g_rsx_w0_cdirty[108u >> 6] |= 0xFull << (108u & 63u);   /* patch 2218: rows 108..111 changed outside the dispatcher */
+             static u64 repairs = 0;
+             repairs++;
+             if (repairs <= 16 || (repairs & (repairs - 1)) == 0) {
+@@ -15815,6 +15858,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+          * safe to submit/wait and reuse every transient draw ring here.
+          */
+         ld_flush(LD_FLUSH_VERTEX_RING);
++        if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_smp_reset(&g_rsx_w0, RSX_W0_RC_VRING);   /* patch 2218 */
+         ld_ring_reset(RR_SITE_VTX, rsx_rr_site_mask(RR_SITE_VTX));   /* patch 2217: all but the upload ring, s7p first (2204) */
+         ld_smpk_reset();   /* patch 2214 */
+     }
+@@ -15884,6 +15928,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         ld_vertex_mask_signature() ? &used_layout : NULL,
+         ld_vertex_compact_payload() ? (dc.vg ? 2 : 1) : 0);   /* patch 2076: 2 = GPU fetch variant */
+     LDS_POP(s_pso);
++    if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_pso_latch(&g_rsx_w0, (uint64_t)(uintptr_t)pso);   /* patch 2218: mode-2 draw key */
+     LDW_ADD(RSX_PERF_W_PSO_T, pso_t0);
+     if (__builtin_expect(g_rsx_fp_on, 0)) ld_fp_draw(vc_hit);   /* patch 2172 */
+     if (dc.vg) {   /* patch 2076: the shader compiler must take the GPU-fetch vertex shaders, or the mode goes off */
+@@ -16627,6 +16672,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                 if (!g.ready) return;
+             }
+         }
++        if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_smp_wrap(&g_rsx_w0, srv_ring_full, g.smp_ring_used);   /* patch 2218 */
+         ld_ring_reset(RR_SITE_DESC, rsx_rr_desc_mask(smp_only));   /* patch 2217; 2213: smp_only keeps the SRV ring and its gen (2045) */
+         if (srv_ring_full) ld_smpk_reset(); else ld_smpk_real_wrap();   /* patch 2214: an SRV wrap resets both policies alike */
+     }
+@@ -16826,6 +16872,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         memcpy(cbdst + 512 * 16, xf, sizeof(xf));
+         ld_cbr_filled(&g_ld_cbr, g.cb_used, g.rsx.const_gen, xf, sizeof(xf));
+     }
++    if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_vc(&g_rsx_w0, g_rsx_w0_cdirty, cb_reused, CB_BLOCK_ALIGNED);   /* patch 2218: bytes uploaded vs changed */
+     if (s7on) rsx_s7p_tm_end(&g_rsx_s7p, RSX_S7P_T_VCB, s7_v0);   /* patch 2204 */
+     LDS_POP(s_vcb);
+     LDW_ADD(RSX_PERF_W_CONST_T, vcb_t0);
+@@ -17099,6 +17146,93 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     ld_profile_note_ring_highwater();
+ }
+ 
++/* Patch 2218 (RSX_W0_PROBES): the draw-group probes. H1 (opened inside sink_end_impl once the group is seen and after its
++ * pre-record chunk submit, closed by sink_end after sink_end_impl): group span, histogram and which seals / serial steps
++ * the group hit (rsx_w0.h grp_flags). Mode 2 only: H10 the draw keys (full = registers incl. every offset and first; shape = the
++ * same without offsets and without first), counted against the previous flip's keys for a group that recorded its draw, and H11
++ * a synthetic packet build (copy of the constants, the transform program from its start, a register subset, the batches and
++ * inline bytes) into a private buffer, timed. ASSUMPTIONS (not checked against the binary): TEXTURE_CONTROL0 bit 31 marks an
++ * enabled unit; the register ranges of the packet (surface/viewport/clip/state 0x0180-0x03FF, 0x0A00-0x0BFF, vertex array
++ * offset 0x1680 and format 0x1740, texture 0x1A00-0x1BFF and size1 0x1840) are about 2 KB of what a replay packet would carry;
++ * g_ld_stats.groups_executed moves only for a group that recorded its draw. */
++static u8 g_ld_w0_pkt[32768];   /* written, never read */
++static u64 ld_w0_pkt_put(u64 o, const void* p, u64 n)
++{
++    if (o >= sizeof g_ld_w0_pkt) return o;
++    if (n > sizeof g_ld_w0_pkt - o) n = sizeof g_ld_w0_pkt - o;
++    memcpy(g_ld_w0_pkt + o, p, (size_t)n);
++    return o + n;
++}
++static u64 ld_w0_packet(const rsx_dispatch* r)
++{
++    static const u32 rr[][2] = { {0x0180u, 0x0400u}, {0x0A00u, 0x0C00u}, {0x1680u, 0x16C0u}, {0x1740u, 0x1780u}, {0x1840u, 0x1880u}, {0x1A00u, 0x1C00u} };
++    u64 o = ld_w0_pkt_put(0, r->constants, sizeof r->constants);
++    u32 vs = rsx_dsp_vp_start(r); if (vs >= RSX_DSP_VP_INSTR) vs = 0;
++    u32 vw = RSX_DSP_VP_WORDS - vs * 4u; if (vw > 2048u) vw = 2048u;   /* to the end of the program store, at most 8 KB */
++    o = ld_w0_pkt_put(o, r->vp + vs * 4u, (u64)vw * 4u);
++    for (u32 i = 0; i < sizeof rr / sizeof rr[0]; i++) o = ld_w0_pkt_put(o, &r->regs[rr[i][0] >> 2], rr[i][1] - rr[i][0]);
++    o = ld_w0_pkt_put(o, dc.arr, (u64)dc.n_arr * sizeof dc.arr[0]);
++    o = ld_w0_pkt_put(o, dc.idx, (u64)dc.n_idx * sizeof dc.idx[0]);
++    if (dc.inl && dc.inl_bytes) o = ld_w0_pkt_put(o, dc.inl, dc.inl_bytes);
++    __asm__ __volatile__("" : : "r"(g_ld_w0_pkt) : "memory");   /* the copies are the measured work: keep them */
++    return o;
++}
++static void ld_w0_keys(const rsx_dispatch* r, u64* kf, u64* ks)
++{
++    u64 f = RSX_W0_FNV0, s = RSX_W0_FNV0;
++#define W0K(v) do { const u32 w0v_ = (u32)(v); f = rsx_w0_mix(f, w0v_); s = rsx_w0_mix(s, w0v_); } while (0)
++#define W0F(v) do { f = rsx_w0_mix(f, (u32)(v)); } while (0)
++    W0K(r->current_primitive);
++    for (u32 a = 0; a < 16u; a++) {
++        rsx_dsp_vertex_attr d; rsx_dsp_get_vertex_attr(r, a, &d);
++        W0K(d.type); W0K(d.size); W0K(d.stride); W0K(d.frequency); W0F(d.offset); W0F(d.location);
++    }
++    W0F(rsx_dsp_vertex_data_base_offset(r)); W0F(rsx_dsp_vertex_data_base_index(r));
++    for (u32 u = 0; u < 16u; u++) {
++        const u32 base = 0x1A00u + u * 32u;
++        if (!(rsx_dsp_reg(r, base + 0x0Cu) >> 31)) continue;
++        W0K(u); W0F(rsx_dsp_reg(r, base));
++        for (u32 k = 4u; k < 32u; k += 4u) W0K(rsx_dsp_reg(r, base + k));
++    }
++    W0K(dc.n_idx != 0);
++    if (dc.n_idx) { rsx_dsp_index_array ia; rsx_dsp_get_index_array(r, &ia); W0F(ia.location); W0F(ia.offset); W0K(ia.is_u32); }
++    rsx_dsp_surface sf; rsx_dsp_get_surface(r, &sf);
++    W0K(sf.color_format); W0K(sf.depth_format); W0K(sf.color_target);
++    for (u32 c = 0; c < 4u; c++) W0F(sf.color_offset[c]);
++    W0F(sf.zeta_offset);
++    W0K(dc.n_arr);
++    for (u32 i = 0; i < dc.n_arr; i++) { W0F(dc.arr[i].first); W0K(dc.arr[i].count); }
++    W0K(dc.n_idx);
++    for (u32 i = 0; i < dc.n_idx; i++) { W0F(dc.idx[i].first); W0K(dc.idx[i].count); }
++    W0K(dc.inl_bytes);
++#undef W0K
++#undef W0F
++    *kf = f; *ks = s;
++}
++/* walker-only state of the open group: sink_end_impl opens it (ld_w0_group_begin), sink_end closes it (ld_w0_group_end) */
++static int g_ld_w0_open;
++static u64 g_ld_w0_kf, g_ld_w0_ks;
++static unsigned long long g_ld_w0_ex;
++static void ld_w0_group_begin(const rsx_dispatch* r)
++{
++    if (!g_rsx_w0_cdirty_on) { memset(g_rsx_w0_cdirty, 0xFF, sizeof g_rsx_w0_cdirty); g_rsx_w0_cdirty_on = 1; }   /* the first group: every constant counts as changed */
++    g_ld_w0_open = 1; g_ld_w0_kf = g_ld_w0_ks = 0; g_ld_w0_ex = g_ld_stats.groups_executed;
++    if (g_rsx_w0.mode >= 2) {
++        ld_w0_keys(r, &g_ld_w0_kf, &g_ld_w0_ks);
++        const long long t0 = rsx_perf_now();
++        const u64 bytes = ld_w0_packet(r);
++        if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_pkt(&g_rsx_w0, bytes, (uint64_t)(rsx_perf_now() - t0));
++    }
++    if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_grp_begin(&g_rsx_w0, g_ld_frames, (uint64_t)rsx_perf_now());
++}
++static void ld_w0_group_end(void)
++{
++    if (!g_ld_w0_open) return;   /* sink_end_impl returned before the group opened (empty, movie-skipped) */
++    g_ld_w0_open = 0;
++    if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_grp_end(&g_rsx_w0, (uint64_t)rsx_perf_now());
++    if (__builtin_expect(g_rsx_w0.on, 0) && g_rsx_w0.mode >= 2 && g_ld_stats.groups_executed != g_ld_w0_ex) rsx_w0_key(&g_rsx_w0, g_ld_w0_kf, g_ld_w0_ks);
++}
++
+ static void sink_end(void* user, const rsx_dispatch* r)
+ {
+ #if defined(YZ_PERF_PROFILE)
+@@ -17111,6 +17245,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
+     if (__builtin_expect(g_rsx_fcap_on, 0)) g_rsx_fcap_in_draw = 1;   /* patch 2171 */
+     if (rsx_perf_draw_on() && draw_t0) ld_pd_draw(r, user, sink_end_impl);   /* patch 2135 */
+     else sink_end_impl(user, r);
++    if (__builtin_expect(g_rsx_w0.on, 0)) ld_w0_group_end();   /* patch 2218: closes the group sink_end_impl opened */
+     if (__builtin_expect(g_rsx_fcap_in_draw, 0)) g_rsx_fcap_in_draw = 0;
+     if (fp_on && g_rsx_fp_on) rsx_fp_draw_end(g_rsx_fp, RSX_FP_CLOCK());   /* patch 2172 */
+     LDS_POP(s_dr);
+@@ -19640,11 +19775,13 @@ static u32 ld_wbd_drain(int reason)
+ static void ld_wbd_touch(u32 location, u32 offset, u32 size, int reason)
+ {
+     rsx_pub_check_owner("2185 pending-store touch from a thread that is not P's owner");   /* patch 2197 (C7): counted, behaviour unchanged */
+-    if (g_wbd_owner != GetCurrentThreadId()) return;
++    if (g_wbd_owner != GetCurrentThreadId()) { if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_wbd_skip(&g_rsx_w0); return; }   /* patch 2218: counted only, never drained here */
++    const u32 w0_n0 = g_wbd.n; const long long w0_t0 = __builtin_expect(g_rsx_w0.on, 0) ? rsx_perf_now() : 0;   /* patch 2218 */
+     if (rsx_wbd_touch(&g_wbd, location, offset, size, reason, ld_wbd_wait, ld_wbd_store, NULL)) {
+         rsx_wbd_snap_publish(&g_wbd_snap, &g_wbd);
+         rsx_wbd_hold_flush(&g_wbd_hold, g_wbd.n, reason, ld_wbd_publish_one);   /* patch 2212 */
+     }
++    if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_wbd(&g_rsx_w0, w0_n0, g_wbd.n, (uint64_t)(rsx_perf_now() - w0_t0));   /* patch 2218 */
+ }
+ 
+ static void ld_wbd_push(const rsx_wbd_ent* e)
+@@ -21690,6 +21827,7 @@ static void ld_present_body(u32 buffer_id)
+ #endif
+ 
+     /* new frame: reset per-frame ring cursors */
++    if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_smp_reset(&g_rsx_w0, RSX_W0_RC_NEWFRAME);   /* patch 2218 */
+     ld_ring_reset(RR_SITE_FRAME, rsx_rr_site_mask(RR_SITE_FRAME));   /* patch 2217: all but the upload ring, s7p first (2204) */
+     ld_smpk_flip(); ld_smpk_reset();   /* patch 2214: one flip ends here */
+     ld_rm_clear_slot(g.fr_cur);   /* patch 2153 */
+diff --git a/libs/video/rsx_w0.h b/libs/video/rsx_w0.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_w0.h
+@@ -0,0 +1,423 @@
++/* KZ3 patch 2218 (W0 probes, RSX_W0_PROBES=1|2, needs RSX_PERF=1): measurement only, no behaviour change.
++ * Pure C11 (stdint/stdio/string only; no platform headers, no SIMD, no asm). The walker hooks live in rsx_live_draw.c (draw
++ * group span, drains and chunk seals by call site, sampler tables, PSO lookups, guest_ptr / 2185 drains, constant bytes,
++ * texture uploads, draw keys, packet build) and rsx_dispatch.c (the vertex-constant dirty bitmap); the printer is
++ * cellGcmSys.c's rsx_perf_thread ([w0] line, one per second). Every hook in those files is `if (g_rsx_w0.on) ...` or
++ * `if (g_rsx_w0_cdirty_on) ...`; every entry point here also returns at once when off.
++ * Threads: the walker is the only writer of the counters, except gp (guest_ptr) and wbd_skip, which other threads can also
++ * reach (2185's owner check) and are added atomically. Single-writer counters are stored with relaxed atomic stores (no
++ * read-modify-write); the printer copies them with relaxed loads, so one line may be skewed by an event between fields.
++ * Sets, sites and the PSO latch are walker-only.
++ * Times are ticks of the caller's clock (QPC on Windows); the formatter takes tk (ms per tick).
++ * RSX_W0_TEST_FAULT=N (host-test control builds only, tools/smoke/test_w0_probe.sh) breaks one rule on purpose, N = 1..7. */
++#ifndef RSX_W0_H
++#define RSX_W0_H
++
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#define RSX_PATCH_2218 1
++#ifndef RSX_W0_TEST_FAULT
++#define RSX_W0_TEST_FAULT 0
++#endif
++
++#define RSX_W0_SET_CAP   8192u      /* open-addressed key set, power of two */
++#define RSX_W0_SET_MAX   6144u      /* inserts per epoch before the set counts overflow instead (75 % load) */
++#define RSX_W0_SITES     32u
++#define RSX_W0_SMP_TABLES 128u      /* SMP_RING_TABLES of rsx_live_draw.c */
++#define RSX_W0_PC_ROWS   2049u      /* RSX_FP_MAX_INLINE_CONSTANTS + the alpha row */
++#define RSX_W0_HBINS     5          /* group time < 10, 20, 40, 80 us, rest */
++
++/* grp_flags: what happened inside one draw group (sink_end) */
++enum { RSX_W0_G_DRAIN = 1u, RSX_W0_G_CHUNK = 2u, RSX_W0_G_PSO_MISS = 4u, RSX_W0_G_TEX_UP = 8u, RSX_W0_G_WBD_DRAIN = 16u };
++#define RSX_W0_G_SERIAL (RSX_W0_G_PSO_MISS | RSX_W0_G_TEX_UP | RSX_W0_G_WBD_DRAIN)
++/* seal kinds: a draining ld_flush, a chunk submit that submitted, a chunk submit attempt that did not (open query / nothing to submit) */
++enum { RSX_W0_K_DRAIN = 0, RSX_W0_K_CHUNK, RSX_W0_K_NOSUB, RSX_W0_NK };
++/* why the sampler ring cursor went back to 0 (the cause a later re-take of a table is charged to) */
++enum { RSX_W0_RC_NONE = 0, RSX_W0_RC_SMPWRAP, RSX_W0_RC_SRVWRAP, RSX_W0_RC_VRING, RSX_W0_RC_PRESENT, RSX_W0_RC_MOVIE, RSX_W0_RC_NEWFRAME, RSX_W0_NRC };
++static const char* const rsx_w0_rc_name[RSX_W0_NRC] = { "none", "smpwrap", "srvwrap", "vring", "present", "movie", "newframe" };
++static const char rsx_w0_kind_ch[RSX_W0_NK] = { 'd', 'c', 'n' };
++
++typedef struct {
++    uint64_t flips, grp, grp_t, hist[RSX_W0_HBINS];
++    uint64_t grp_drain, grp_chunk, grp_pso, grp_tex, grp_wbd, grp_serial;
++    uint64_t seal_n[RSX_W0_NK], seal_t[RSX_W0_NK], drain_in_grp, chunk_in_grp;
++    uint64_t smp_take, smp_hit, smp_scan, smp_distinct, smp_retake, retake_by[RSX_W0_NRC], smp_segdup, smp_units;
++    uint64_t smp_wraps, srv_wraps, seg_at_wrap, single_at_wrap, wrap_ord, smp_nf_scan;
++    uint64_t pso_lk, pso_probes, pso_miss, pso_await, pso_drain_t, pso_n;   /* pso_n: a gauge (cache size at the last flip) */
++    uint64_t gp, wbd_touch, wbd_drains, wbd_ent, wbd_t, wbd_skip;
++    uint64_t vc_n, vc_up, vc_chg, vc_span, pc_n, pc_up, pc_chg;
++    uint64_t key_n, rep_full, rep_shape, key_ovf;
++    uint64_t pkt_n, pkt_t, pkt_bytes;
++} rsx_w0_ctr;
++
++typedef struct { uint64_t k[RSX_W0_SET_CAP]; uint32_t ep[RSX_W0_SET_CAP]; uint32_t cur, n; } rsx_w0_set;
++typedef struct { const char* fn; int line; uint8_t kind, ing; uint64_t n, t; } rsx_w0_site;   /* ing: inside a draw group */
++
++typedef struct {
++    int on, mode;                 /* mode 1: counters; 2: also draw-key repeat and packet build (timing-perturbing) */
++    rsx_w0_ctr c;
++    uint64_t hedge[RSX_W0_HBINS - 1];   /* histogram edges in ticks */
++    uint32_t frame;               /* the walker's frame counter at the last epoch roll */
++    int rolled;                   /* an epoch was rolled at least once */
++    int in_group; uint32_t grp_flags; uint64_t grp_t0;
++    int last_cause;               /* cause of the newest sampler-ring reset */
++    uint32_t draw_ord;            /* groups in this flip */
++    uint32_t seg_cnt[RSX_W0_SMP_TABLES];   /* binds per table of the current ring segment */
++    uint64_t pso_latch;           /* the PSO of the current group (mode 2 key) */
++    rsx_w0_set smp_flip, smp_seg; /* sampler-table contents seen this flip / in this ring segment */
++    rsx_w0_set kf[2], ks[2];      /* draw keys (full, shape) of this flip [kpar] and the previous one [kpar^1] */
++    int kpar;
++    rsx_w0_site site[RSX_W0_SITES]; uint32_t n_site; uint64_t site_ovf;
++    uint32_t pc_shadow[RSX_W0_PC_ROWS][4]; uint32_t pc_rows;
++} rsx_w0;
++
++/* globals: g_rsx_w0 in cellGcmSys.c; the dirty bitmap in rsx_dispatch.c (host tests that link rsx_dispatch.c alone need nothing else) */
++extern rsx_w0 g_rsx_w0;
++extern uint64_t g_rsx_w0_cdirty[8];   /* one bit per transform constant (512) changed since the last vertex-constant upload */
++extern int g_rsx_w0_cdirty_on;
++
++#define RSX_W0_ST(f, v) __atomic_store_n(&(f), (v), __ATOMIC_RELAXED)
++#define RSX_W0_ADD(f, v) RSX_W0_ST(f, (f) + (uint64_t)(v))   /* single writer: load + store, no RMW */
++#define RSX_W0_LD(f) __atomic_load_n(&(f), __ATOMIC_RELAXED)
++#if RSX_W0_TEST_FAULT == 1
++#define RSX_W0_OFF(w) ((void)(w), 0)   /* fault 1: the gate is ignored */
++#else
++#define RSX_W0_OFF(w) (!(w)->on)
++#endif
++
++static inline uint64_t rsx_w0_fnv(const void* p, size_t n, uint64_t h)
++{
++    const unsigned char* b = (const unsigned char*)p;
++    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
++    return h;
++}
++#define RSX_W0_FNV0 1469598103934665603ull
++static inline uint64_t rsx_w0_mix(uint64_t h, uint64_t v) { return rsx_w0_fnv(&v, sizeof v, h); }
++
++/* ---- the epoch-tagged set: a roll empties it in O(1) ---- */
++static inline void rsx_w0_set_roll(rsx_w0_set* s) { s->cur++; s->n = 0; if (!s->cur) { memset(s->ep, 0, sizeof s->ep); s->cur = 1; } }
++/* 1 = present in the current epoch */
++static inline int rsx_w0_set_has(const rsx_w0_set* s, uint64_t k)
++{
++    uint32_t i = (uint32_t)(k * 0x9E3779B97F4A7C15ull >> 51) & (RSX_W0_SET_CAP - 1u);
++    for (uint32_t p = 0; p < RSX_W0_SET_CAP; p++, i = (i + 1u) & (RSX_W0_SET_CAP - 1u)) {
++        if (s->ep[i] != s->cur) return 0;   /* entries of the epoch fill a probe chain without holes: the first stale slot ends it */
++        if (s->k[i] == k) return 1;
++    }
++    return 0;
++}
++/* 0 = new (inserted), 1 = present, 2 = new but the set is full for this epoch (not inserted) */
++static inline int rsx_w0_set_put(rsx_w0_set* s, uint64_t k)
++{
++    uint32_t i = (uint32_t)(k * 0x9E3779B97F4A7C15ull >> 51) & (RSX_W0_SET_CAP - 1u);
++    for (uint32_t p = 0; p < RSX_W0_SET_CAP; p++, i = (i + 1u) & (RSX_W0_SET_CAP - 1u)) {
++        if (s->ep[i] != s->cur) {
++            if (s->n >= RSX_W0_SET_MAX) return 2;
++            s->ep[i] = s->cur; s->k[i] = k; s->n++; return 0;
++        }
++        if (s->k[i] == k) return 1;
++    }
++    return 2;
++}
++
++/* ---- init (cellGcmSys.c, once; `on` is stored last) ---- */
++static inline void rsx_w0_init(rsx_w0* w, int mode, double ticks_per_us)
++{
++    memset(w, 0, sizeof *w);
++    static const double edge_us[RSX_W0_HBINS - 1] = { 10.0, 20.0, 40.0, 80.0 };
++    for (int i = 0; i < RSX_W0_HBINS - 1; i++) w->hedge[i] = (uint64_t)(edge_us[i] * ticks_per_us);
++    w->smp_flip.cur = w->smp_seg.cur = w->kf[0].cur = w->kf[1].cur = w->ks[0].cur = w->ks[1].cur = 1;
++    w->mode = mode;
++    __atomic_store_n(&w->on, mode > 0, __ATOMIC_RELEASE);
++}
++
++/* ---- flip epoch: lazy, from the walker's frame counter (g_ld_frames counts presents); flips += presents since the last roll ---- */
++static inline void rsx_w0_epoch(rsx_w0* w, uint32_t frame)
++{
++    if (RSX_W0_OFF(w)) return;
++#if RSX_W0_TEST_FAULT == 3
++    if (w->rolled) return;          /* fault 3: the epoch never rolls after the first */
++#endif
++    if (w->rolled && frame == w->frame) return;
++    /* the presents since the last roll, not 1: a present with no draw group (loading, a movie) still counts as a flip */
++#if RSX_W0_TEST_FAULT == 2
++    const uint32_t d = 1u;          /* fault 2: counts epoch changes instead of presents */
++#else
++    const uint32_t d = w->rolled ? frame - w->frame : 1u;
++#endif
++    w->rolled = 1; w->frame = frame;
++    RSX_W0_ADD(w->c.flips, d);
++    w->kpar ^= 1; rsx_w0_set_roll(&w->kf[w->kpar]); rsx_w0_set_roll(&w->ks[w->kpar]);
++    if (d > 1u) { rsx_w0_set_roll(&w->kf[w->kpar ^ 1]); rsx_w0_set_roll(&w->ks[w->kpar ^ 1]); }   /* the previous flip drew nothing: no repeat */
++    rsx_w0_set_roll(&w->smp_flip);
++    w->draw_ord = 0;
++}
++
++/* ---- H1: draw group (sink_end) ---- */
++/* opened by rsx_live_draw.c inside sink_end_impl after the group counted as seen (groups_seen++: not empty, not movie-skipped) and
++ * after the patch-2029 chunk submit that runs before the draw records anything, so that cut counts as between groups */
++static inline void rsx_w0_grp_begin(rsx_w0* w, uint32_t frame, uint64_t now)
++{
++    if (RSX_W0_OFF(w)) return;
++    rsx_w0_epoch(w, frame);
++#if RSX_W0_TEST_FAULT != 6
++    w->in_group = 1;                /* fault 6: never set */
++#endif
++    w->grp_flags = 0; w->grp_t0 = now; w->pso_latch = 0;
++    w->draw_ord++;
++}
++static inline void rsx_w0_grp_end(rsx_w0* w, uint64_t now)
++{
++    if (RSX_W0_OFF(w)) return;
++    const uint64_t dt = now - w->grp_t0;
++    int b = 0; while (b < RSX_W0_HBINS - 1 && dt >= w->hedge[b]) b++;
++    RSX_W0_ADD(w->c.grp, 1); RSX_W0_ADD(w->c.grp_t, dt); RSX_W0_ADD(w->c.hist[b], 1);
++    const uint32_t f = w->grp_flags;
++    if (f & RSX_W0_G_DRAIN) RSX_W0_ADD(w->c.grp_drain, 1);
++    if (f & RSX_W0_G_CHUNK) RSX_W0_ADD(w->c.grp_chunk, 1);
++    if (f & RSX_W0_G_PSO_MISS) RSX_W0_ADD(w->c.grp_pso, 1);
++    if (f & RSX_W0_G_TEX_UP) RSX_W0_ADD(w->c.grp_tex, 1);
++    if (f & RSX_W0_G_WBD_DRAIN) RSX_W0_ADD(w->c.grp_wbd, 1);
++    if (f & RSX_W0_G_SERIAL) RSX_W0_ADD(w->c.grp_serial, 1);
++    w->in_group = 0; w->grp_flags = 0;
++}
++
++/* ---- H2/H3: seals by call site (a draining ld_flush, a chunk submit attempt) ---- */
++static inline void rsx_w0_seal(rsx_w0* w, int kind, const char* fn, int line, uint64_t ticks)
++{
++    if (RSX_W0_OFF(w) || kind < 0 || kind >= RSX_W0_NK) return;
++    RSX_W0_ADD(w->c.seal_n[kind], 1); RSX_W0_ADD(w->c.seal_t[kind], ticks);
++    if (w->in_group) {
++        if (kind == RSX_W0_K_DRAIN) { RSX_W0_ADD(w->c.drain_in_grp, 1); w->grp_flags |= RSX_W0_G_DRAIN; }
++        if (kind == RSX_W0_K_CHUNK) { RSX_W0_ADD(w->c.chunk_in_grp, 1); w->grp_flags |= RSX_W0_G_CHUNK; }
++    }
++    const uint8_t ing = w->in_group != 0;   /* a site is split by inside / outside a draw group */
++    uint32_t i = 0;
++    for (; i < w->n_site; i++) if (w->site[i].line == line && w->site[i].kind == (uint8_t)kind && w->site[i].ing == ing && w->site[i].fn == fn) break;
++    if (i == w->n_site) {
++        if (w->n_site >= RSX_W0_SITES) { RSX_W0_ADD(w->site_ovf, 1); return; }
++        w->site[i].fn = fn; w->site[i].line = line; w->site[i].kind = (uint8_t)kind; w->site[i].ing = ing;
++        __atomic_store_n(&w->n_site, i + 1u, __ATOMIC_RELEASE);   /* the printer reads fn/line only below n_site */
++    }
++    RSX_W0_ADD(w->site[i].n, 1); RSX_W0_ADD(w->site[i].t, ticks);
++}
++
++/* ---- H4: sampler tables ---- */
++/* the cursor of the sampler ring went back to 0 (wrap, present slot, movie, vertex-ring flush, new frame) */
++static inline void rsx_w0_smp_reset(rsx_w0* w, int cause)
++{
++    if (RSX_W0_OFF(w)) return;
++#if RSX_W0_TEST_FAULT != 4
++    rsx_w0_set_roll(&w->smp_seg);   /* fault 4: the segment set is not rolled */
++#endif
++#if RSX_W0_TEST_FAULT != 7
++    if (cause >= 0 && cause < RSX_W0_NRC) w->last_cause = cause;   /* fault 7: the cause is not latched */
++#else
++    (void)cause;
++#endif
++    memset(w->seg_cnt, 0, sizeof w->seg_cnt);
++}
++/* a full ring wrapped at `used` tables (srv: the SRV ring forced it); then the cursor resets */
++static inline void rsx_w0_smp_wrap(rsx_w0* w, int srv, uint32_t used)
++{
++    if (RSX_W0_OFF(w)) return;
++    RSX_W0_ADD(*(srv ? &w->c.srv_wraps : &w->c.smp_wraps), 1);
++    RSX_W0_ADD(w->c.seg_at_wrap, used);
++    uint64_t single = 0;
++    for (uint32_t i = 0; i < used && i < RSX_W0_SMP_TABLES; i++) single += w->seg_cnt[i] == 1u;
++    RSX_W0_ADD(w->c.single_at_wrap, single);
++    RSX_W0_ADD(w->c.wrap_ord, w->draw_ord);
++    rsx_w0_smp_reset(w, srv ? RSX_W0_RC_SRVWRAP : RSX_W0_RC_SMPWRAP);
++}
++/* a draw found its table at index i (scan length i+1) */
++static inline void rsx_w0_smp_hit(rsx_w0* w, uint32_t i)
++{
++    if (RSX_W0_OFF(w)) return;
++    RSX_W0_ADD(w->c.smp_hit, 1); RSX_W0_ADD(w->c.smp_scan, i + 1u);
++    if (i < RSX_W0_SMP_TABLES) w->seg_cnt[i]++;
++}
++/* a draw took table t (after scanning all t tables) for the sampler slots `slots` (n entries; `dflt` = unused unit) */
++static inline void rsx_w0_smp_take(rsx_w0* w, uint32_t t, const uint32_t* slots, uint32_t n, uint32_t dflt)
++{
++    if (RSX_W0_OFF(w)) return;
++    RSX_W0_ADD(w->c.smp_take, 1); RSX_W0_ADD(w->c.smp_scan, t);
++    uint32_t units = 0;
++    for (uint32_t u = 0; u < n; u++) units += slots[u] != dflt;
++    RSX_W0_ADD(w->c.smp_units, units);
++    const uint64_t h = rsx_w0_fnv(slots, (size_t)n * sizeof slots[0], RSX_W0_FNV0);
++    if (rsx_w0_set_has(&w->smp_seg, h)) RSX_W0_ADD(w->c.smp_segdup, 1);   /* a miss of a table this segment holds: should stay 0 */
++    else if (rsx_w0_set_has(&w->smp_flip, h)) { RSX_W0_ADD(w->c.smp_retake, 1); RSX_W0_ADD(w->c.retake_by[w->last_cause], 1); }
++    else RSX_W0_ADD(w->c.smp_distinct, 1);
++    rsx_w0_set_put(&w->smp_seg, h); rsx_w0_set_put(&w->smp_flip, h);
++    if (t < RSX_W0_SMP_TABLES) w->seg_cnt[t] = 1;
++}
++/* sampler_table_needs_flush scanned `n` tables of a full ring */
++static inline void rsx_w0_smp_nf(rsx_w0* w, uint32_t n) { if (RSX_W0_OFF(w)) return; RSX_W0_ADD(w->c.smp_nf_scan, n); }
++
++/* ---- H5: PSO lookup ---- */
++static inline void rsx_w0_pso_drain(rsx_w0* w, uint64_t ticks, uint32_t n_psos)
++{
++    if (RSX_W0_OFF(w)) return;
++    RSX_W0_ADD(w->c.pso_drain_t, ticks); RSX_W0_ST(w->c.pso_n, n_psos);
++}
++/* probes = compared entries (hit index + 1, or the cache size on a miss) */
++static inline void rsx_w0_pso(rsx_w0* w, uint32_t probes, int miss, int await)
++{
++    if (RSX_W0_OFF(w)) return;
++    RSX_W0_ADD(w->c.pso_lk, 1); RSX_W0_ADD(w->c.pso_probes, probes);
++    if (miss) { RSX_W0_ADD(w->c.pso_miss, 1); w->grp_flags |= RSX_W0_G_PSO_MISS; }
++    if (await) RSX_W0_ADD(w->c.pso_await, 1);
++}
++static inline void rsx_w0_pso_latch(rsx_w0* w, uint64_t pso) { if (RSX_W0_OFF(w)) return; w->pso_latch = pso; }
++
++/* ---- H6: guest_ptr and the 2185 pending-store drain (gp and skip: any thread, atomic adds) ---- */
++static inline void rsx_w0_gp(rsx_w0* w) { if (RSX_W0_OFF(w)) return; __atomic_fetch_add(&w->c.gp, 1, __ATOMIC_RELAXED); }
++static inline void rsx_w0_wbd_skip(rsx_w0* w) { if (RSX_W0_OFF(w)) return; __atomic_fetch_add(&w->c.wbd_skip, 1, __ATOMIC_RELAXED); }
++static inline void rsx_w0_wbd(rsx_w0* w, uint32_t n_before, uint32_t n_after, uint64_t ticks)
++{
++    if (RSX_W0_OFF(w)) return;
++    RSX_W0_ADD(w->c.wbd_touch, 1); RSX_W0_ADD(w->c.wbd_t, ticks);
++    if (n_after < n_before) { RSX_W0_ADD(w->c.wbd_drains, 1); RSX_W0_ADD(w->c.wbd_ent, n_before - n_after); w->grp_flags |= RSX_W0_G_WBD_DRAIN; }
++}
++
++/* ---- H7/H8: constant bytes ---- */
++/* the vertex-constant block was uploaded (reused = the 2148 slot was reused, nothing copied): bytes changed since the last
++ * upload (16 per dirty constant) and the contiguous dirty span; the bitmap is cleared */
++static inline void rsx_w0_vc(rsx_w0* w, uint64_t* dirty, int reused, uint32_t block_bytes)
++{
++    if (RSX_W0_OFF(w)) return;
++    uint64_t chg = 0; int lo = -1, hi = -1;
++    for (int i = 0; i < 8; i++) {
++        if (!dirty[i]) continue;
++        chg += (uint64_t)__builtin_popcountll(dirty[i]);
++        if (lo < 0) lo = i * 64 + __builtin_ctzll(dirty[i]);
++        hi = i * 64 + 63 - __builtin_clzll(dirty[i]);
++    }
++    RSX_W0_ADD(w->c.vc_n, 1); RSX_W0_ADD(w->c.vc_up, reused ? 0u : block_bytes);
++    RSX_W0_ADD(w->c.vc_chg, chg * 16u); RSX_W0_ADD(w->c.vc_span, lo < 0 ? 0u : (uint64_t)(hi - lo + 1) * 16u);
++#if RSX_W0_TEST_FAULT != 5
++    memset(dirty, 0, 8 * sizeof dirty[0]);   /* fault 5: not cleared */
++#endif
++}
++/* the pixel constants were uploaded: `rows` value rows (16 B each) plus the alpha row (`alpha`, `alpha_bytes` <= 16) */
++static inline void rsx_w0_pc(rsx_w0* w, const uint32_t (*vals)[4], uint32_t rows, const void* alpha, uint32_t alpha_bytes, uint32_t data_bytes)
++{
++    if (RSX_W0_OFF(w)) return;
++    if (rows > RSX_W0_PC_ROWS - 1u) rows = RSX_W0_PC_ROWS - 1u;
++    if (alpha_bytes > 16u) alpha_bytes = 16u;
++    uint64_t chg = 0;
++    for (uint32_t i = 0; i < rows; i++)
++        if (i >= w->pc_rows || memcmp(w->pc_shadow[i], vals[i], 16)) { chg++; memcpy(w->pc_shadow[i], vals[i], 16); }
++    uint32_t a[4] = { 0, 0, 0, 0 }; memcpy(a, alpha, alpha_bytes);
++    if (rows + 1u > w->pc_rows || memcmp(w->pc_shadow[rows], a, 16)) { chg++; memcpy(w->pc_shadow[rows], a, 16); }
++    w->pc_rows = rows + 1u;
++    RSX_W0_ADD(w->c.pc_n, 1); RSX_W0_ADD(w->c.pc_up, data_bytes); RSX_W0_ADD(w->c.pc_chg, chg * 16u);
++}
++
++/* ---- H9: a texture upload inside the group (a serial step of prepare) ---- */
++static inline void rsx_w0_tex_up(rsx_w0* w) { if (RSX_W0_OFF(w)) return; if (w->in_group) w->grp_flags |= RSX_W0_G_TEX_UP; }
++
++/* ---- H10 (mode 2): draw-key repeat across flips; the latched PSO is mixed in ---- */
++static inline void rsx_w0_key(rsx_w0* w, uint64_t kfull, uint64_t kshape)
++{
++    if (RSX_W0_OFF(w)) return;
++    kfull = rsx_w0_mix(kfull, w->pso_latch); kshape = rsx_w0_mix(kshape, w->pso_latch);
++    RSX_W0_ADD(w->c.key_n, 1);
++    if (rsx_w0_set_has(&w->kf[w->kpar ^ 1], kfull)) RSX_W0_ADD(w->c.rep_full, 1);
++    if (rsx_w0_set_has(&w->ks[w->kpar ^ 1], kshape)) RSX_W0_ADD(w->c.rep_shape, 1);
++    if ((rsx_w0_set_put(&w->kf[w->kpar], kfull) | rsx_w0_set_put(&w->ks[w->kpar], kshape)) & 2) RSX_W0_ADD(w->c.key_ovf, 1);
++}
++/* ---- H11 (mode 2): the synthetic packet build of one group ---- */
++static inline void rsx_w0_pkt(rsx_w0* w, uint64_t bytes, uint64_t ticks)
++{
++    if (RSX_W0_OFF(w)) return;
++    RSX_W0_ADD(w->c.pkt_n, 1); RSX_W0_ADD(w->c.pkt_bytes, bytes); RSX_W0_ADD(w->c.pkt_t, ticks);
++}
++
++/* ---- printer side ---- */
++static inline void rsx_w0_snap(const rsx_w0* w, rsx_w0_ctr* out)
++{
++    const uint64_t* s = (const uint64_t*)&w->c; uint64_t* d = (uint64_t*)out;
++    for (size_t i = 0; i < sizeof *out / sizeof(uint64_t); i++) d[i] = __atomic_load_n(&s[i], __ATOMIC_RELAXED);
++}
++#define RSX_W0_D(f) ((double)(cur->f - prev->f))
++static inline double rsx_w0_pct(double a, double b) { return b > 0 ? 100.0 * a / b : 0.0; }
++/* One [w0] line for the period cur - prev (values per flip unless marked). 0 = nothing written (off, or no flip in the period:
++ * the caller keeps prev and the counters roll into the next period). tk = ms per tick. */
++static inline int rsx_w0_fmt(char* out, size_t cap, double tnow, double tk, const rsx_w0* w, const rsx_w0_ctr* cur, const rsx_w0_ctr* prev)
++{
++    if (!cap) return 0;
++    out[0] = 0;
++    if (RSX_W0_OFF(w)) return 0;
++    const double fl = RSX_W0_D(flips);
++    if (fl <= 0) return 0;
++    const double grp = RSX_W0_D(grp), tk_us = tk * 1000.0;
++    const double take = RSX_W0_D(smp_take), wraps = RSX_W0_D(smp_wraps) + RSX_W0_D(srv_wraps), lk = RSX_W0_D(pso_lk);
++    const double vcn = RSX_W0_D(vc_n), pcn = RSX_W0_D(pc_n), kn = RSX_W0_D(key_n), pn = RSX_W0_D(pkt_n);
++    int n = snprintf(out, cap,
++        "[w0] t=%.0f fl=%.0f grp=%.0f us<10/20/40/80/+=%.0f/%.0f/%.0f/%.0f/%.0f grp_us %.2f"
++        " | seal drain %.2f (in-grp %.2f) %.3fms chunk %.2f (in-grp %.2f nosub %.2f) %.3fms sealed%% d%.2f c%.2f serial%% %.2f (pso %.2f tex %.2f wbd %.2f)"
++        " | smp take %.1f hit %.1f scan %.1f/draw distinct %.1f retake %.2f (vring %.2f present %.2f smpwrap %.2f srvwrap %.2f movie %.2f newframe %.2f none %.2f) segdup %.2f"
++        " wraps %.3f srv %.3f seg@wrap %.1f single %.1f ord@wrap %.0f units %.2f nfscan %.1f"
++        " | pso lk %.1f probes/lk %.1f miss %.3f await %.3f n %llu drain %.3fms"
++        " | gp %.0f touch %.1f drain %.2f ent %.2f %.3fms skip %.1f"
++        " | vc up %.3fMB chg %.3fMB span %.3fMB n %.0f | pc up %.3fMB chg %.3fMB n %.0f"
++        " | key n %.0f full %.1f%% shape %.1f%% ovf %.0f (mode 2) | pkt %.3fus %.2fKB n %.0f (mode 2)",
++        tnow, fl, grp / fl,
++        RSX_W0_D(hist[0]) / fl, RSX_W0_D(hist[1]) / fl, RSX_W0_D(hist[2]) / fl, RSX_W0_D(hist[3]) / fl, RSX_W0_D(hist[4]) / fl,
++        grp > 0 ? RSX_W0_D(grp_t) * tk_us / grp : 0.0,
++        RSX_W0_D(seal_n[RSX_W0_K_DRAIN]) / fl, RSX_W0_D(drain_in_grp) / fl, RSX_W0_D(seal_t[RSX_W0_K_DRAIN]) * tk / fl,
++        RSX_W0_D(seal_n[RSX_W0_K_CHUNK]) / fl, RSX_W0_D(chunk_in_grp) / fl, RSX_W0_D(seal_n[RSX_W0_K_NOSUB]) / fl,
++        (RSX_W0_D(seal_t[RSX_W0_K_CHUNK]) + RSX_W0_D(seal_t[RSX_W0_K_NOSUB])) * tk / fl,
++        rsx_w0_pct(RSX_W0_D(grp_drain), grp), rsx_w0_pct(RSX_W0_D(grp_chunk), grp), rsx_w0_pct(RSX_W0_D(grp_serial), grp),
++        rsx_w0_pct(RSX_W0_D(grp_pso), grp), rsx_w0_pct(RSX_W0_D(grp_tex), grp), rsx_w0_pct(RSX_W0_D(grp_wbd), grp),
++        take / fl, RSX_W0_D(smp_hit) / fl, (take + RSX_W0_D(smp_hit)) > 0 ? RSX_W0_D(smp_scan) / (take + RSX_W0_D(smp_hit)) : 0.0,
++        RSX_W0_D(smp_distinct) / fl, RSX_W0_D(smp_retake) / fl,
++        RSX_W0_D(retake_by[RSX_W0_RC_VRING]) / fl, RSX_W0_D(retake_by[RSX_W0_RC_PRESENT]) / fl, RSX_W0_D(retake_by[RSX_W0_RC_SMPWRAP]) / fl,
++        RSX_W0_D(retake_by[RSX_W0_RC_SRVWRAP]) / fl, RSX_W0_D(retake_by[RSX_W0_RC_MOVIE]) / fl, RSX_W0_D(retake_by[RSX_W0_RC_NEWFRAME]) / fl,
++        RSX_W0_D(retake_by[RSX_W0_RC_NONE]) / fl, RSX_W0_D(smp_segdup) / fl,
++        RSX_W0_D(smp_wraps) / fl, RSX_W0_D(srv_wraps) / fl, wraps > 0 ? RSX_W0_D(seg_at_wrap) / wraps : 0.0,
++        wraps > 0 ? RSX_W0_D(single_at_wrap) / wraps : 0.0, wraps > 0 ? RSX_W0_D(wrap_ord) / wraps : 0.0,
++        take > 0 ? RSX_W0_D(smp_units) / take : 0.0, RSX_W0_D(smp_nf_scan) / fl,
++        lk / fl, lk > 0 ? RSX_W0_D(pso_probes) / lk : 0.0, RSX_W0_D(pso_miss) / fl, RSX_W0_D(pso_await) / fl,
++        (unsigned long long)cur->pso_n, RSX_W0_D(pso_drain_t) * tk / fl,
++        RSX_W0_D(gp) / fl, RSX_W0_D(wbd_touch) / fl, RSX_W0_D(wbd_drains) / fl, RSX_W0_D(wbd_ent) / fl, RSX_W0_D(wbd_t) * tk / fl, RSX_W0_D(wbd_skip) / fl,
++        RSX_W0_D(vc_up) / fl / 1048576.0, RSX_W0_D(vc_chg) / fl / 1048576.0, RSX_W0_D(vc_span) / fl / 1048576.0, vcn / fl,
++        RSX_W0_D(pc_up) / fl / 1048576.0, RSX_W0_D(pc_chg) / fl / 1048576.0, pcn / fl,
++        kn / fl, rsx_w0_pct(RSX_W0_D(rep_full), kn), rsx_w0_pct(RSX_W0_D(rep_shape), kn), RSX_W0_D(key_ovf) / fl,
++        pn > 0 ? RSX_W0_D(pkt_t) * tk_us / pn : 0.0, pn > 0 ? RSX_W0_D(pkt_bytes) / pn / 1024.0 : 0.0, pn / fl);
++    if (n < 0) { out[0] = 0; return 0; }
++    if ((size_t)n >= cap) n = (int)cap - 1;
++    return n;
++}
++/* Appends " [top fn:line kind n/flip|...]" (kind d = drain, c = chunk submit, n = chunk attempt without a submit; upper case =
++ * inside a draw group) (the `top` busiest call sites of the period, by count) to out (len = its length);
++ * site_prev[] holds each site's count at the last call and is updated. Returns the new length. */
++static inline int rsx_w0_fmt_sites(char* out, size_t cap, int len, const rsx_w0* w, uint64_t* site_prev, double flips, int top)
++{
++    if (RSX_W0_OFF(w) || len < 0 || (size_t)len >= cap || flips <= 0) return len;
++    const uint32_t ns = __atomic_load_n(&w->n_site, __ATOMIC_ACQUIRE);
++    uint64_t d[RSX_W0_SITES]; int used[RSX_W0_SITES];
++    for (uint32_t i = 0; i < ns; i++) { const uint64_t c = __atomic_load_n(&w->site[i].n, __ATOMIC_RELAXED); d[i] = c - site_prev[i]; site_prev[i] = c; used[i] = 0; }
++    int any = 0;
++    for (uint32_t i = 0; i < ns; i++) any |= d[i] != 0;
++    if (!any || top <= 0) return len;   /* no site sealed in the period: no [top] block at all (an empty "[top]" breaks the summary regex) */
++    int n = snprintf(out + len, cap - (size_t)len, " [top");
++    for (int k = 0; k < top; k++) {
++        int b = -1;
++        for (uint32_t i = 0; i < ns; i++) if (!used[i] && d[i] && (b < 0 || d[i] > d[b])) b = (int)i;
++        if (b < 0) break;
++        used[b] = 1;
++        if (n >= 0 && (size_t)(len + n) < cap)
++            n += snprintf(out + len + n, cap - (size_t)(len + n), "%s%s:%d %c %.2f", k ? "|" : " ", w->site[b].fn ? w->site[b].fn : "?", w->site[b].line,
++                          (char)(rsx_w0_kind_ch[w->site[b].kind % RSX_W0_NK] - (w->site[b].ing ? 32 : 0)), (double)d[b] / flips);
++    }
++    if (n >= 0 && (size_t)(len + n) < cap) n += snprintf(out + len + n, cap - (size_t)(len + n), "]");
++    len += n < 0 ? 0 : n;
++    if ((size_t)len >= cap) len = (int)cap - 1;
++    return len;
++}
++#undef RSX_W0_D
++#endif

@@ -50,6 +50,8 @@ static int s_ppu_note_on;
 extern int ppu_store_note_pages(uint32_t ea, uint32_t size, int on) __attribute__((weak));
 /* v0.19 (upstream): populate/clear mirror each entry into the guest's table copy once published; not published here */
 static void gcm_mirror_offset_entry(u32 ea_page, u32 io_page) { (void)ea_page; (void)io_page; }
+/* patch 2219: populate/clear mark the IO range for the texture cache under KZ3_TEX_GEN_SKIP; off here */
+static void gcm_tgs_note_io(u32 io, u32 size) { (void)io; (void)size; }
 $POP
 $CLR
 $LOOK

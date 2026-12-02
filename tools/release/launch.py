@@ -48,7 +48,20 @@ install), then firstrun.py --bar with the recorded paths: the check step always 
 hash), and every later step whose inputs fingerprint changed runs again (the others are kept; ninja recompiles what
 changed). Never built or inputs gone = the same questions as a normal start. Ends with a message; does not start the game.
 
---print: show the decision, the command, the working folder and the variables it sets, as JSON; starts nothing.
+Under RecompLauncher (recomplauncher.json; it sets RECOMPLAUNCHER=1 and RECOMPLAUNCHER_DATA for every game it starts): saves,
+settings and caches go to RECOMPLAUNCHER_DATA (caches in <data>/cache; online.ini and the shared folder move there too through
+KZ3_NET_CONFIG / KZ3_SHARED_DIR), nothing moves from or to %APPDATA%, --portable/--appdata/--switch-data have no effect, and
+nothing checks for or announces a new version (the launcher brings every release). --game PATH and --update DIR (its Easy
+Setup picks, passed at every start) are the answers for a first build or missing inputs, ignored otherwise.
+
+Native Linux (without APPDATA or RecompLauncher): state_root routes generated build/, vfs/, game/disc and logs/ to
+$XDG_DATA_HOME/project-helghast (default ~/.local/share); shader caches to $XDG_CACHE_HOME/project-helghast (default
+~/.cache); settings and kz3-install.ini to $XDG_CONFIG_HOME/project-helghast (default ~/.config). portable.txt or the
+portable choice keeps these beside the install. The install remains the read-only source root. kz3.ini uses absolute
+paths; the child receives KZ3_CONFIG_DIR for the runtime's reads and atomic saves. Windows/RecompLauncher keep their
+existing paths and receive no computed KZ3_CONFIG_DIR override.
+
+--print: show the decision, the command, the working folder and the variables it sets, as JSON; starts nothing. --print-file FILE also writes that JSON to FILE (the launcher exe has no console; a Wine test reads the file).
 """
 import argparse
 import datetime
@@ -75,7 +88,7 @@ GAME_VARS = ("PS3_VFS_ROOT", "KZ3_UPDATE_DIR", "PS3_HDD0_ROOT", "PS3_EDAT_CACHE"
 
 
 # ------------------------------------------------------------------------------------------------------- reading
-def load_json(path):
+def load_json(path, root=None):
     """The JSON file, or None. build/paths.json comes back with its install-relative paths made absolute (PATHS_KEYS)."""
     try:
         with open(path, encoding="utf-8") as f:
@@ -83,7 +96,7 @@ def load_json(path):
     except (OSError, ValueError):
         return None
     if os.path.basename(path) == "paths.json" and isinstance(j, dict):
-        j = paths_abs(j, os.path.dirname(os.path.dirname(os.path.abspath(path))))
+        j = paths_abs(j, root or os.path.dirname(os.path.dirname(os.path.abspath(path))))
     return j
 
 
@@ -133,26 +146,44 @@ def data_mode(root, flag=None, ini_value=None):
     return False, "default"
 
 
+RL_RULE = "RECOMPLAUNCHER_DATA"
+
+
+def under_launcher(environ):
+    """True when RecompLauncher started us: it sets RECOMPLAUNCHER=1 for every game it starts (its guide, "Where your
+    game writes"). Then nothing updates itself and nothing is written outside the install folder and its data folder."""
+    return (environ or {}).get("RECOMPLAUNCHER", "") == "1"
+
+
+def launcher_data(environ):
+    """The folder RecompLauncher gave as {data} (RECOMPLAUNCHER_DATA, `recompdata` in the game's folder) when started by
+    it, else "". An empty or relative value is not a folder to trust: it is ignored (the usual rule applies)."""
+    d = (environ or {}).get(RL_RULE, "").strip()
+    return d if under_launcher(environ) and d and is_abs(d) else ""
+
+
 def data_line(portable, rule):
+    if rule == RL_RULE:
+        return f"data: RecompLauncher folder ({RL_RULE}); caches in its cache folder"
     return f"data: {'portable' if portable else 'AppData'} ({rule})"
 
 
-def read_ini(root, flag=None):
-    cp = fr.ini_parser(os.path.join(root, "kz3-install.ini"))
+def read_ini(root, flag=None, environ=None):
+    cp = install_parser(root, environ)
     g = lambda s, k, d="": cp.get(s, k, fallback=d).strip()  # noqa: E731
     portable, rule = data_mode(root, flag, g("install", "portable"))
     return {"portable": portable, "rule": rule, "check_updates": g("online", "check_updates", "0") == "1",
             "last_check": g("online", "last_check"), "dismissed": g("online", "dismissed")}
 
 
-def write_ini(root, section, key, value):
-    fr.ini_set(os.path.join(root, "kz3-install.ini"), [(section, key, value)])
+def write_ini(root, section, key, value, environ=None, portable=None):
+    return write_install_settings(root, [(section, key, value)], environ, portable)
 
 
-def version_line(root):
+def version_line(root, portable=None, environ=None):
     """"version: <names.VERSION>", plus what the build recorded in build/build-stamp.json (port version, patch set,
     build time) when that file exists; nothing is invented."""
-    stamp = load_json(os.path.join(root, "build", "build-stamp.json")) or {}
+    stamp = load_json(os.path.join(build_dir(root, portable, environ), "build-stamp.json")) or {}
     rec = [f"{k} {stamp[k]}" for k in ("version", "patchset", "built") if stamp.get(k)]
     return f"version: {names.VERSION}" + (f" (build stamp: {', '.join(rec)})" if rec else "")
 
@@ -166,10 +197,10 @@ def _redact(text, root=None):
         return text
 
 
-def note(root, text):
+def note(root, text, portable=None, environ=None):
     """One line in <root>/logs/launcher.log (what the launcher decided; pythonw has no console). Never fails."""
     try:
-        d = os.path.join(root, "logs")
+        d = os.path.join(state_root(root, portable, environ), "logs")
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "launcher.log"), "a", encoding="utf-8") as f:
             f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')} {_redact(text, root)}\n")
@@ -177,9 +208,9 @@ def note(root, text):
         pass
 
 
-def ctx_for(root, paths):
+def ctx_for(root, paths, portable=None, environ=None):
     """A firstrun Ctx for the recorded paths, so the fingerprint parts are computed the same way as the build's."""
-    return fr.Ctx(root=root, build=os.path.join(root, "build"), dump=paths.get("dump", ""),
+    return fr.Ctx(root=root, build=build_dir(root, portable, environ), dump=paths.get("dump", ""),
                   update=paths.get("update", ""), eboot=paths.get("eboot", ""), facts=paths.get("facts") or {})
 
 
@@ -285,11 +316,11 @@ def game_exit_message(rc, log_path, causes):
     return head + why + where + REPORT
 
 
-def decide(root):
+def decide(root, portable=None, environ=None):
     """-> (action, reason); action is one of first-build, missing-inputs, resume, rebuild, run."""
-    build = os.path.join(root, "build")
+    build = build_dir(root, portable, environ)
     fr.heal_moved_paths(root, build)   # a moved install: recorded paths below the old folder follow it (issue 20 follow-up)
-    paths = load_json(os.path.join(build, "paths.json"))
+    paths = load_paths(root, build)
     if not paths or not paths.get("dump"):
         return "first-build", "The port is not built on this computer yet"
     gone = [paths[k] for k in ("dump", "update", "eboot") if paths.get(k) and not os.path.exists(paths[k])]
@@ -305,7 +336,7 @@ def decide(root):
         return "rebuild", "The install folder was moved or renamed since the port was built (configure and compile again)"
     if paths.get("eboot") and stamp.get("eboot_stat") != fr.eboot_stat(paths["eboot"]):
         return "rebuild", "The EBOOT changed since the port was built (lift and compile again)"
-    now, then = ctx_for(root, paths).parts(), stamp.get("parts") or {}
+    now, then = ctx_for(root, paths, portable, environ).parts(), stamp.get("parts") or {}
     if now["base"] != then.get("base"):
         return "rebuild", "The game folders changed since the port was built (lift and compile again)"
     if now["lift"] != then.get("lift"):
@@ -359,20 +390,127 @@ def user_folder(environ, name):
     return known_folder(name) or environ.get("APPDATA" if name == "AppData" else "LOCALAPPDATA", "")
 
 
+def on_linux():
+    return sys.platform.startswith("linux")
+
+
+def linux_layout(environ=None):
+    """Native Linux only. Windows profiles and RecompLauncher keep their existing layout."""
+    e = os.environ if environ is None else environ
+    return on_linux() and not under_launcher(e) and not user_folder(e, "AppData")
+
+
+def xdg_dir(environ, kind):
+    """Ignore empty/relative XDG bases; never fall back to writing inside an AppImage."""
+    value = environ.get("XDG_" + kind.upper() + "_HOME", "")
+    if not os.path.isabs(value):
+        home = environ.get("HOME") or os.path.expanduser("~")
+        if not os.path.isabs(home):
+            raise ValueError("Linux state folders require an absolute HOME or XDG base")
+        value = os.path.join(home, {"data": ".local/share", "cache": ".cache", "config": ".config"}[kind])
+    return os.path.abspath(os.path.join(value, "project-helghast"))
+
+
+def install_parser(root, environ=None):
+    """Read install defaults, then native Linux's saved choices; portable.txt always wins."""
+    e = os.environ if environ is None else environ
+    cp = fr.ini_parser(os.path.join(root, "kz3-install.ini"))
+    if linux_layout(e) and not os.path.isfile(os.path.join(root, PORTABLE_FILE)):
+        # A portable install's own settings travel with it.
+        if cp.get("install", "portable", fallback="").strip() != "1":
+            saved = fr.ini_parser(os.path.join(xdg_dir(e, "config"), "kz3-install.ini"))
+            for section in saved.sections():
+                if not cp.has_section(section):
+                    cp.add_section(section)
+                for key, value in saved.items(section):
+                    cp.set(section, key, value)
+    return cp
+
+
+def state_root(root, portable=None, environ=None, kind="state", appdata=None, localappdata=None):
+    """The single writable-root policy. Install sources are always read through `root`.
+
+    Linux: state/data under XDG data, settings under XDG config, shaders under XDG cache.
+    Portable Linux: all three next to the install. Other platforms and RecompLauncher keep
+    their old build/VFS/install-settings roots and their existing save/cache folder rules.
+    This function computes paths; it creates nothing.
+    """
+    e = os.environ if environ is None else environ
+    if portable is None:
+        portable = read_ini(root, environ=e)["portable"]
+    native = linux_layout(e) and appdata is None and localappdata is None
+    if native:
+        return root if portable else xdg_dir(e, "data" if kind in ("state", "import") else kind)
+    if kind == "state":
+        return root
+    if kind == "import":
+        # Preserve firstrun's older save-import rule, including its raw APPDATA
+        # precedence under Windows and RecompLauncher.
+        return os.path.join(e["APPDATA"], SAVE_FOLDER) if not portable and e.get("APPDATA") else root
+    if launcher_data(e):
+        return launcher_data(e)
+    if portable:
+        return root
+    if kind == "cache":
+        local = localappdata if localappdata is not None else user_folder(e, "LocalAppData")
+        if local:
+            return os.path.join(local, SAVE_FOLDER)
+    roaming = appdata if appdata is not None else user_folder(e, "AppData")
+    return os.path.join(roaming, SAVE_FOLDER) if roaming else root
+
+
+def build_dir(root, portable=None, environ=None):
+    return os.path.join(state_root(root, portable, environ), "build")
+
+
+def config_dir(root, portable=None, environ=None):
+    return state_root(root, portable, environ, "config")
+
+
+def install_ini_path(root, portable=None, environ=None):
+    folder = config_dir(root, portable, environ) if linux_layout(environ) else state_root(root, portable, environ)
+    return os.path.join(folder, "kz3-install.ini")
+
+
+def write_install_settings(root, items, environ=None, portable=None):
+    p = install_ini_path(root, portable, environ)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    original = os.path.join(root, "kz3-install.ini")
+    if p != original and not os.path.exists(p) and os.path.isfile(original):
+        import shutil
+        shutil.copyfile(original, p)
+    fr.ini_set(p, items)
+    if linux_layout(environ) and p != original and ("install", "portable", "0") in items:
+        old = fr.ini_parser(original).get("install", "portable", fallback="").strip()
+        if old == "1":
+            # An explicit change back to XDG must also release the old portable
+            # record, or it would mask the newly written configuration forever.
+            fr.ini_set(os.path.join(state_root(root, True, environ), "kz3-install.ini"), [("install", "portable", "0")])
+    return p
+
+
+def game_ini_path(root, build=None, portable=None, environ=None):
+    folder = config_dir(root, portable, environ) if linux_layout(environ) else (build or build_dir(root, portable, environ))
+    return os.path.join(folder, GAME_INI)
+
+
+def load_paths(root, build=None, portable=None, environ=None):
+    """paths.json is relative to the install, even when build output lives elsewhere."""
+    p = os.path.join(build or build_dir(root, portable, environ), "paths.json")
+    return load_json(p, root if linux_layout(environ) else None)
+
+
 def data_dir(root, portable, environ, appdata=None):
-    """Where saves, logs and caches of play go: the install folder when portable, else %APPDATA%/SAVE_FOLDER."""
-    appdata = appdata if appdata is not None else user_folder(environ, "AppData")
-    return root if portable or not appdata else os.path.join(appdata, SAVE_FOLDER)
+    """Where saves, logs and caches of play go: RecompLauncher's {data} when it started us, else the install folder
+    when portable, else %APPDATA%/SAVE_FOLDER."""
+    return state_root(root, portable, environ, "data", appdata=appdata)
 
 
 def cache_dir(root, portable, environ, localappdata=None, appdata=None):
     """Where the caches go (shader cache, warm-up output): the install folder when portable, else
     %LOCALAPPDATA%/SAVE_FOLDER (not the roaming %APPDATA%, which a roaming profile would sync; pass 32).
     No %LOCALAPPDATA% (not Windows): the data folder."""
-    local = localappdata if localappdata is not None else user_folder(environ, "LocalAppData")
-    if portable:
-        return root
-    return os.path.join(local, SAVE_FOLDER) if local else data_dir(root, portable, environ, appdata)
+    return state_root(root, portable, environ, "cache", appdata=appdata, localappdata=localappdata)
 
 
 DATA_ENTRIES = ("gamedata", "keybinds.ini", "display.ini", "online.ini")   # saves and settings (the rest of the data folder is ours)
@@ -477,8 +615,10 @@ def switch_data(root, to_portable, environ, appdata=None, localappdata=None):
     """Move saves, settings and caches between the install folder (portable) and %APPDATA% / %LOCALAPPDATA%, then record
     the mode in kz3-install.ini. Copy, verify, then remove: a failure at any step leaves the old data and the old mode.
     -> (ok, message)."""
-    cur = read_ini(root)["portable"]
-    marker = os.path.join(root, PORTABLE_FILE)
+    if linux_layout(environ) and appdata is None and localappdata is None:
+        return switch_linux_data(root, to_portable, environ)
+    cur = read_ini(root, environ=environ)["portable"]
+    marker = os.path.join(state_root(root, True, environ), PORTABLE_FILE)
     if cur == to_portable and os.path.isfile(marker) == to_portable:
         return False, "Already " + ("portable." if to_portable else "using %APPDATA%.")
     new = to_portable
@@ -506,7 +646,7 @@ def switch_data(root, to_portable, environ, appdata=None, localappdata=None):
             open(marker, "w").close()
         elif not new and had:
             os.remove(marker)
-        write_ini(root, "install", "portable", "1" if new else "0")
+        write_ini(root, "install", "portable", "1" if new else "0", environ)
     except OSError as e:
         try:
             if had and not os.path.isfile(marker):
@@ -524,6 +664,67 @@ def switch_data(root, to_portable, environ, appdata=None, localappdata=None):
                            f"{d_dst} or {d_src}: copy them back by hand if the game does not find them")
         return False, f"could not record the new setting ({e}); your files are unchanged"
     return True, f"{m1}. Caches: {m2}"
+
+
+def switch_linux_data(root, to_portable, environ):
+    """Move Linux's separate data/config/cache homes together; keep the old mode on failure."""
+    cur = read_ini(root, environ=environ)["portable"]
+    if cur == to_portable:
+        return False, "Already " + ("portable." if cur else "using XDG folders.")
+    prefs = install_parser(root, environ)
+    marker = os.path.join(state_root(root, True, environ), PORTABLE_FILE)
+    ini_paths = [install_ini_path(root, mode, environ) for mode in (False, True)]
+    saved = {}
+    for path in [marker] + ini_paths:
+        try:
+            with open(path, "rb") as f:
+                saved[path] = f.read()
+        except FileNotFoundError:
+            saved[path] = None
+        except OSError as e:
+            return False, f"Could not read the existing settings ({e}); your files and mode are unchanged."
+    moved = []
+    try:
+        groups = [(("gamedata",), "data"),
+                  (("kz3.ini", INI_WRITTEN, "display.ini", "keybinds.ini", "online.ini"), "config"),
+                  (CACHE_ENTRIES, "cache")]
+        for entries, kind in groups:
+            src = state_root(root, cur, environ, kind)
+            dst = state_root(root, to_portable, environ, kind)
+            todo = tuple(n for n in entries if os.path.exists(os.path.join(src, n)))
+            ok, msg = move_entries(todo, src, dst, hashed=kind != "cache")
+            if not ok:
+                raise OSError(msg)
+            moved.append((todo, src, dst))
+        items = [(s, k, v) for s in prefs.sections() for k, v in prefs.items(s) if (s, k) != ("install", "portable")]
+        items.append(("install", "portable", "1" if to_portable else "0"))
+        write_install_settings(root, items, environ, to_portable)
+        if to_portable:
+            with open(marker, "w"):
+                pass
+        else:
+            if os.path.isfile(marker):
+                os.remove(marker)
+            # The old portable install must no longer mask the XDG preferences.
+            write_ini(root, "install", "portable", "0", environ, True)
+    except OSError as e:
+        restored = True
+        for entries, src, dst in reversed(moved):
+            restored = move_entries(entries, dst, src, hashed=True)[0] and restored
+        for path, content in saved.items():
+            try:
+                if content is None:
+                    if os.path.exists(path):
+                        os.remove(path)
+                else:
+                    with open(path + ".tmp", "wb") as f:
+                        f.write(content)
+                    os.replace(path + ".tmp", path)
+            except OSError:
+                restored = False
+        return False, f"Could not move saves and settings ({e}). " + ("Your files and mode are unchanged." if restored else
+                       "Some files could not be put back; check both the install and XDG folders before playing.")
+    return True, "Moved saves, settings and caches to " + ("the install folder." if to_portable else "the XDG folders.")
 
 
 def migrate_data(environ, old, new=None, appdata=None):
@@ -573,8 +774,8 @@ VFS = "vfs"                 # <root>/vfs: the game's writable VFS root (pass 17)
 VFS_LINK = "link.json"      # what <root>/vfs/PS3_GAME was made to point at
 
 
-def vfs_root(root):
-    return os.path.join(root, VFS)
+def vfs_root(root, portable=None, environ=None):
+    return os.path.join(state_root(root, portable, environ), VFS)
 
 
 def _is_dir_link(p):
@@ -633,17 +834,17 @@ def _make_dir_link(target, link):
     return "; ".join(errs) + "." + _link_error_words("; ".join(errs))
 
 
-def link_free(root, build=None):
+def link_free(root, build=None, portable=None, environ=None):
     """True when the installed kz3.exe takes the game folder and the writable folder as two settings (kz3.ini
     vfs_root = the dump, cache_root = <root>/vfs; build-stamp.json "cache_root", set by firstrun.after_stamp when the
     payload's port/kz3/kz3_ini.h has the key). Then nothing is linked: the game reads the dump in place. An exe from an
     older payload needs the junction (ensure_vfs, pass 17) and keeps getting it. Why (round KZ3-03): the first native
     Windows install could not open anything through the junction."""
-    stamp = load_json(os.path.join(build or os.path.join(root, "build"), "build-stamp.json")) or {}
+    stamp = load_json(os.path.join(build or build_dir(root, portable, environ), "build-stamp.json")) or {}
     return bool(stamp.get("cache_root"))
 
 
-def ensure_vfs(root, dump, no_link=False):
+def ensure_vfs(root, dump, no_link=False, portable=None, environ=None):
     """Make <root>/vfs with PS3_GAME -> <dump>/PS3_GAME. -> (vfs folder, error text or "").
 
     no_link (link_free): only make <root>/vfs (the writable cache root) and drop the link an older start left in it
@@ -654,7 +855,7 @@ def ensure_vfs(root, dump, no_link=False):
     instead); with our record (a moved install keeps the old link text) only an empty one can go (rmdir; a non-empty
     one gives an error); a link to another dump (the player picked a new folder) is replaced; removing a link leaves
     its target alone."""
-    v = vfs_root(root)
+    v = vfs_root(root, portable, environ)
     link = os.path.join(v, "PS3_GAME")
     target = os.path.join(dump, "PS3_GAME")
     rec = os.path.join(v, VFS_LINK)
@@ -697,18 +898,26 @@ def game_env(root, paths, portable, environ, appdata=None, localappdata=None, bu
     """-> (argv, cwd, env, added): the game command for the recorded paths.
     Link-free exe: PS3_VFS_ROOT = the dump itself (read in place), KZ3_CACHE_ROOT = <root>/vfs (every write)."""
     cwd = data_dir(root, portable, environ, appdata)
-    added = {"PS3_VFS_ROOT": vfs_root(root), "PS3_EDAT_CACHE": os.path.join(root, "build", "cache", "edat"),
+    build = build or build_dir(root, portable, environ)
+    runtime_build = build if linux_layout(environ) else build_dir(root, portable, environ)
+    added = {"PS3_VFS_ROOT": vfs_root(root, portable, environ), "PS3_EDAT_CACHE": os.path.join(runtime_build, "cache", "edat"),
              "RSX_SHADER_CACHE_DIR": shader_dir(cache_dir(root, portable, environ, localappdata, appdata))}
-    if link_free(root, build) and paths.get("dump"):
+    if link_free(root, build, portable, environ) and paths.get("dump"):
         added["PS3_VFS_ROOT"] = paths["dump"]
-        added["KZ3_CACHE_ROOT"] = vfs_root(root)
+        added["KZ3_CACHE_ROOT"] = vfs_root(root, portable, environ)
     if paths.get("update"):
         added["KZ3_UPDATE_DIR"] = os.path.join(paths["update"], "USRDIR")
         hdd0 = rpcs3_hdd0(paths["update"])
         if hdd0:   # ASSUMPTION (plan 4.3): trophies + update resolve; cellSaveData keeps ./gamedata (cwd), not this
             added["PS3_HDD0_ROOT"] = hdd0
     added["KZ3_INSTALL_DIR"] = root   # the game's log names it %INSTALL% (kz3_log_redact.h)
-    for k, v in hand_paths(root, build).items():   # a path the player edited in kz3.ini is theirs (not rewritten)
+    ld = launcher_data(environ)
+    if ld:   # RecompLauncher: write only under {install} and {data}; the runtime's two %APPDATA% homes move in
+        if not environ.get("KZ3_NET_CONFIG"):
+            added["KZ3_NET_CONFIG"] = os.path.join(ld, "online.ini")
+        if not (environ.get("KZ3_SHARED_DIR") or environ.get("PS3RECOMP_SHARED_DIR")):
+            added["KZ3_SHARED_DIR"] = os.path.join(ld, "shared")
+    for k, v in hand_paths(root, build, portable, environ).items():   # a path the player edited in kz3.ini is theirs (not rewritten)
         if k == "data_dir":
             cwd = v
         else:
@@ -716,10 +925,12 @@ def game_env(root, paths, portable, environ, appdata=None, localappdata=None, bu
     # The runtime reads display.ini beside these bindings. Its stored portable flag
     # cannot express a one-run mode or a hand-edited data_dir; pass the final path.
     if not environ.get("KZ3_KEYBINDS"):
-        added["KZ3_KEYBINDS"] = os.path.join(cwd, "keybinds.ini")
+        added["KZ3_KEYBINDS"] = os.path.join(config_dir(root, portable, environ) if linux_layout(environ) else cwd, "keybinds.ini")
+    if linux_layout(environ):
+        added["KZ3_CONFIG_DIR"] = os.path.abspath(config_dir(root, portable, environ))
     env = dict(environ)
     env.update(added)
-    return [os.path.join(root, "build", "kz3.exe"), paths["eboot"]], cwd, env, added
+    return [os.path.join(runtime_build, "kz3.exe"), paths["eboot"]], cwd, env, added
 
 
 INI_ENV = {"vfs_root": "PS3_VFS_ROOT", "cache_root": "KZ3_CACHE_ROOT", "update_dir": "KZ3_UPDATE_DIR",
@@ -738,26 +949,27 @@ def ini_root_supported(root):
         return False
 
 
-def ini_base(root, build=None):
+def ini_base(root, build=None, portable=None, environ=None):
     """The folder the game takes relative kz3.ini values from: the install folder when the exe knows `root`, else build\\."""
-    return root if ini_root_supported(root) else (build or os.path.join(root, "build"))
+    return root if ini_root_supported(root) else (build or build_dir(root, portable, environ))
 
 
-def ini_rel(p, root, build=None):
+def ini_rel(p, root, build=None, portable=None, environ=None):
     """`p` as written to kz3.ini: relative to ini_base when it lies below the install folder, else unchanged."""
-    if not p or not is_abs(p) or fr.path_under(p, root) is None:
+    if linux_layout(environ) or not p or not is_abs(p) or fr.path_under(p, root) is None:
         return p
-    return os.path.relpath(os.path.abspath(p), os.path.abspath(ini_base(root, build))).replace("\\", "/")
+    return os.path.relpath(os.path.abspath(p), os.path.abspath(ini_base(root, build, portable, environ))).replace("\\", "/")
 
 
-def hand_paths(root, build=None):
+def hand_paths(root, build=None, portable=None, environ=None):
     """{key: absolute path} for the INI_PATH_KEYS the player edited in build/kz3.ini: a value that differs from the one
     the launcher last wrote (INI_WRITTEN); with no such record (an older install) only a relative value counts, since
     older launchers wrote absolute ones. Relative values are taken from the folder the game takes them from (ini_base);
     a value whose folder (for the writable ones, its parent) does not exist is not used (the launcher's value stays)."""
-    build = build or os.path.join(root, "build")
-    old = read_game_ini(os.path.join(build, GAME_INI))
-    rec = load_json(os.path.join(build, INI_WRITTEN))
+    build = build or build_dir(root, portable, environ)
+    p = game_ini_path(root, build, portable, environ)
+    old = read_game_ini(p)
+    rec = load_json(os.path.join(os.path.dirname(p), INI_WRITTEN))
     out = {}
     for k in INI_PATH_KEYS:
         v = old.get(k)
@@ -765,7 +977,7 @@ def hand_paths(root, build=None):
             continue
         if rec is None and is_abs(v):
             continue
-        a = os.path.normpath(v if is_abs(v) else os.path.join(ini_base(root, build), v))
+        a = os.path.normpath(v if is_abs(v) else os.path.join(ini_base(root, build, portable, environ), v))
         ok = os.path.isdir(a) if k in ("vfs_root", "update_dir", "hdd0_root") else os.path.isdir(os.path.dirname(a) or a)
         if ok:
             out[k] = a
@@ -902,11 +1114,12 @@ def game_ini(root, paths, portable, environ, appdata=None, build=None, localappd
     folder, the player's choices (paths.json, else what kz3.ini already holds) and the version block (port_version,
     newer_version; newer = newer_version_for(...))."""
     _, cwd, _, added = game_env(root, paths, portable, environ, appdata, localappdata, build)
-    old = read_game_ini(os.path.join(build or os.path.join(root, "build"), GAME_INI))
-    hand = hand_paths(root, build)
+    build = build or build_dir(root, portable, environ)
+    old = read_game_ini(game_ini_path(root, build, portable, environ))
+    hand = hand_paths(root, build, portable, environ)
     # Step 9s: an exe with the EBOOT linked in (build-stamp.json eboot_embedded) gets no eboot line; kz3.exe still
     # reads one from an older kz3.ini, and an exe built before 9s keeps needing it.
-    stamp = load_json(os.path.join(build or os.path.join(root, "build"), "build-stamp.json")) or {}
+    stamp = load_json(os.path.join(build, "build-stamp.json")) or {}
     v = {"eboot": "" if stamp.get("eboot_embedded") else paths.get("eboot", ""), "vfs_root": added["PS3_VFS_ROOT"],
          "cache_root": added.get("KZ3_CACHE_ROOT", ""), "update_dir": added.get("KZ3_UPDATE_DIR", ""), "hdd0_root": added.get("PS3_HDD0_ROOT", ""),
          "edat_cache": added["PS3_EDAT_CACHE"], "shader_cache": added["RSX_SHADER_CACHE_DIR"], "data_dir": cwd,
@@ -914,11 +1127,11 @@ def game_ini(root, paths, portable, environ, appdata=None, build=None, localappd
     for k in GAME_INI_CHOICES:
         v[k] = paths.get(k) or old.get(k, "")
     if paths.get("font_dir"):
-        v["font_dir"] = ini_rel(v["font_dir"], root, build)
+        v["font_dir"] = ini_rel(v["font_dir"], root, build, portable, environ)
     for k in ("eboot",) + INI_PATH_KEYS:   # in-install paths relative; hand-edited ones as the player wrote them
-        v[k] = old[k] if k in hand else ini_rel(v[k], root, build)
+        v[k] = (hand[k] if linux_layout(environ) else old[k]) if k in hand else ini_rel(v[k], root, build, portable, environ)
     if ini_root_supported(root):
-        v["root"] = os.path.relpath(root, build or os.path.join(root, "build")).replace("\\", "/")
+        v["root"] = os.path.abspath(root) if linux_layout(environ) else os.path.relpath(root, build).replace("\\", "/")
     v["_hand"] = sorted(hand)
     return v
 
@@ -958,10 +1171,10 @@ def extra_game_ini(path):
     return out
 
 
-def set_game_ini_key(root, key, value, section="game", build=None):
+def set_game_ini_key(root, key, value, section="game", build=None, portable=None, environ=None):
     """Set one hand-editable key in kz3.ini (the line is replaced where it stands, else added under [section]); every
     other key stays; -> the path. The launcher-owned values are the ones already in the file."""
-    p = os.path.join(build or os.path.join(root, "build"), GAME_INI)
+    p = game_ini_path(root, build, portable, environ)
     extra = extra_game_ini(p)
     line, hit = f"{key} = {value}", False
     for i, (sec, k, old) in enumerate(extra):
@@ -970,16 +1183,16 @@ def set_game_ini_key(root, key, value, section="game", build=None):
             hit = True
     if not hit:
         extra.append((section, key, line))
-    return write_game_ini(root, read_game_ini(p), build=build, extra=extra, record=False)
+    return write_game_ini(root, read_game_ini(p), build=build, extra=extra, record=False, portable=portable, environ=environ)
 
 
-def write_game_ini(root, values, build=None, extra=None, record=True):
+def write_game_ini(root, values, build=None, extra=None, record=True, portable=None, environ=None):
     """Write <root>/build/kz3.ini; -> its path. Every other key=value line already in the file (a setting the player
     added, e.g. discord_presence = 1) is kept, with its section, after the launcher's keys (extra_game_ini; comments
     are not kept). The runtime opens files with the ANSI code page (fopen), so on Windows
     the file is in that code page ("mbcs"); a path it cannot encode falls back to UTF-8 (such a path would not open
     either way: ASSUMPTION, non-ANSI install paths are untested)."""
-    p = os.path.join(build or os.path.join(root, "build"), GAME_INI)
+    p = game_ini_path(root, build, portable, environ)
     extra = extra_game_ini(p) if extra is None else extra
     lines, sec = [GAME_INI_HEAD.rstrip("\n")], None
     done = set()
@@ -1039,38 +1252,53 @@ def template_env(root, cwd, environ, export=False):
     return {k: v for k, v in add.items() if not environ.get(k)}
 
 
-def game_argv(root, paths, extra=()):
+def game_argv(root, paths, extra=(), portable=None, environ=None):
     """The launcher's game command: kz3.exe alone (it reads kz3.ini); with extra game arguments, the EBOOT first as
     before (kz3.exe's argv[1] is the EBOOT)."""
-    exe = os.path.join(root, "build", "kz3.exe")
+    exe = os.path.join(build_dir(root, portable, environ), "kz3.exe")
     return [exe, paths["eboot"], *extra] if extra else [exe]
 
 
-def setup_paths(root):
+def setup_paths(root, environ=None):
     """The folders the installer wizard resolved (kz3-install.ini [paths]: dump, update, eboot, font_dir), or {}.
     Only a pair of dump and update counts: the wizard writes both whenever it writes any."""
-    cp = fr.ini_parser(os.path.join(root, "kz3-install.ini"))
+    cp = install_parser(root, environ)
     g = {k: cp.get("paths", k, fallback="").strip() for k in ("dump", "update", "eboot", "font_dir")}
     bad = [k for k, v in g.items() if any(c in v for c in fr.CMAKE_BAD)]
     g = {k: ("" if k in bad else v) for k, v in g.items()}   # a recorded path with [ ] ; is dropped and asked again
     return g if g["dump"] and g["update"] else {}
 
 
-def firstrun_cmd(root, action, paths, portable, python):
+def firstrun_cmd(root, action, paths, portable, python, game="", update="", environ=None):
     """The build command for an action other than run. A first build with the installer's folders in
     kz3-install.ini [paths] starts from them (checks them first; the console asks only after a FAIL or on c);
-    without them, and for missing-inputs (the recorded folders are gone), the console asks."""
-    a = [python, os.path.join(HERE, "firstrun.py"), "--root", root, "--log-dir", root, "--log-name", FIRSTRUN_LOG]
-    given = setup_paths(root) if (action == "first-build" and not paths) else {}
-    if given:
+    without them, and for missing-inputs (the recorded folders are gone), the console asks.
+    game / update (the launcher's --game / --update: RecompLauncher's Easy Setup picks) replace the installer's folders
+    for a first build and for missing inputs: with both the check runs first, with one the console offers it as the
+    answer to its question. For every other action the recorded folders stand and they are ignored."""
+    log_dir = os.path.join(state_root(root, portable, environ), "logs") if linux_layout(environ) else root
+    a = [python, os.path.join(HERE, "firstrun.py"), "--root", root, "--log-dir", log_dir, "--log-name", FIRSTRUN_LOG]
+    if linux_layout(environ):
+        a += ["--build", build_dir(root, portable, environ), "--portable" if portable else "--appdata"]
+    given = dict(setup_paths(root, environ)) if (action == "first-build" and not paths) else {}
+    if action in ("first-build", "missing-inputs"):
+        if game:
+            given["dump"] = game
+        if update:
+            given["update"] = update
+    if given.get("dump") and given.get("update"):
         a += ["--interactive", "--check-first", "--rpcs3", "off", "--dump", given["dump"], "--update", given["update"]]
-        if given["eboot"]:
+        if given.get("eboot"):
             a += ["--eboot", given["eboot"]]
-        if given["font_dir"]:
+        if given.get("font_dir"):
             a += ["--font-dir", given["font_dir"]]
         return a + (["--portable"] if portable else [])
     if action in ("first-build", "missing-inputs") or not paths:
-        return a + ["--interactive"] + (["--portable"] if portable else [])
+        a += ["--interactive"]
+        for k in ("dump", "update"):
+            if given.get(k):
+                a += [f"--{k}", given[k]]
+        return a + (["--portable"] if portable else [])
     a += ["--bar", "--dump", paths["dump"]]
     for k in ("update", "eboot"):
         if paths.get(k):
@@ -1078,9 +1306,12 @@ def firstrun_cmd(root, action, paths, portable, python):
     return a
 
 
-def shaders_cmd(root, python):
+def shaders_cmd(root, python, portable=None, environ=None):
     """The launcher's "Prepare shaders again": always runs (--force)."""
-    return [python, os.path.join(HERE, "shaders.py"), "--root", root, "--force"]
+    argv = [python, os.path.join(HERE, "shaders.py"), "--root", root, "--force"]
+    if linux_layout(environ) and portable is not None:
+        argv.append("--portable" if portable else "--appdata")
+    return argv
 
 
 def verify_install(root):
@@ -1111,7 +1342,7 @@ def verify_install(root):
     return n, bad
 
 
-def repair(root, action, reason, paths, ini, ui, run):
+def repair(root, action, reason, paths, ini, ui, run, environ=None):
     """--repair: verify the install, then re-run the checks and rebuild what changed (docstring)."""
     checked, bad = verify_install(root)
     if bad:
@@ -1128,10 +1359,10 @@ def repair(root, action, reason, paths, ini, ui, run):
         return 0
     flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
     rc = run(firstrun_cmd(root, "rebuild" if action not in ("first-build", "missing-inputs") else action, paths,
-                          ini["portable"], console_python()), creationflags=flags)
-    after, _ = decide(root)
+                          ini["portable"], console_python(), environ=environ), creationflags=flags)
+    after, _ = decide(root, ini["portable"], environ)
     if rc != 0 or after != "run":
-        ui.info(f"{did_not_finish(rc, 'The check or the build did not finish')}. {log_note(root)}")
+        ui.info(f"{did_not_finish(rc, 'The check or the build did not finish')}. {log_note(root, ini['portable'], environ)}")
         return rc or 1
     ui.info(f"Verified: {checked} install files intact, your game files pass the checks and the port is up to date.")
     return 0
@@ -1211,10 +1442,10 @@ def did_not_finish(rc, what):
     return f"{what} (code {rc})" if rc not in CONSOLE_CLOSED else what
 
 
-def log_note(root):
+def log_note(root, portable=None, environ=None):
     """The dialog's log sentence: the first-run log's path and how to report it, or, when the window was closed before
     the first check wrote it (VM test 2026-10-27), that no log exists yet."""
-    log = os.path.join(root, FIRSTRUN_LOG)
+    log = os.path.join(state_root(root, portable, environ), "logs", FIRSTRUN_LOG) if linux_layout(environ) else os.path.join(root, FIRSTRUN_LOG)
     if os.path.isfile(log):
         return f"The log is {log}.{REPORT}"
     return "No log was written yet: it starts with the first check."
@@ -1240,15 +1471,17 @@ def support_package(root, ini, environ, out, ui, today):
     if not out:
         home = environ.get("USERPROFILE") or os.path.expanduser("~")
         desk = os.path.join(home, "Desktop")
-        out = desk if os.path.isdir(desk) else root
+        out = desk if os.path.isdir(desk) else state_root(root, ini["portable"], environ)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     try:
-        dest, skipped = support.build(root, data_dir(root, ini["portable"], environ), out, fr.redactor(root), stamp)
+        locations = {"state": state_root(root, ini["portable"], environ),
+                     "config": config_dir(root, ini["portable"], environ)} if linux_layout(environ) else {}
+        dest, skipped = support.build(root, data_dir(root, ini["portable"], environ), out, fr.redactor(root), stamp, **locations)
     except OSError as e:
         ui.info(st.FAILED.format(why=e.strerror or "the folder cannot be written"))
         return 1
     note(root, "support package: " + (os.path.basename(dest) if dest else "nothing to collect")
-         + (f" ({'; '.join(skipped)})" if skipped else ""))
+         + (f" ({'; '.join(skipped)})" if skipped else ""), ini["portable"], environ)
     if not dest:
         ui.info(st.NOTHING)
         return 1
@@ -1260,17 +1493,17 @@ def support_package(root, ini, environ, out, ui, today):
 DISCORD_KEY = "discord_presence"
 
 
-def discord_toggle(root, ui):
+def discord_toggle(root, ui, portable=None, environ=None):
     """--discord-status: say whether the Discord status is on and offer to switch (writes discord_presence = 1|0 into
     kz3.ini, every other key stays)."""
-    p = os.path.join(root, "build", GAME_INI)
+    p = game_ini_path(root, portable=portable, environ=environ)
     on = read_game_ini(p).get(DISCORD_KEY, "0").strip().lower() in ("1", "true", "yes", "on")
     what = ("the port tells the Discord app on this PC what to show on your profile (\"Playing Project Helghast\" with the "
             "current chapter). Nothing is sent when it is off. The Discord app must be running.")
     if ui.ask(f"Discord status is on: {what}\n\nTurn the Discord status off?" if on else
               f"Discord status is off.\n\nTurn it on? If you do, {what}"):
-        set_game_ini_key(root, DISCORD_KEY, "0" if on else "1")
-        note(root, f"discord status: {'off' if on else 'on'}")
+        set_game_ini_key(root, DISCORD_KEY, "0" if on else "1", portable=portable, environ=environ)
+        note(root, f"discord status: {'off' if on else 'on'}", portable, environ)
         ui.info(f"Discord status is {'off' if on else 'on'}. It applies the next time the game starts.")
     return 0
 
@@ -1298,19 +1531,42 @@ def main(argv=None, ui=None, run=run_wait, start=spawn, today=None, environ=None
     ap.add_argument("--export-template", action="store_true",
                     help='"Export pipeline template": run the game with LD_PSO_TEMPLATE_OUT in the data folder, then '
                          'show where the file went')
+    ap.add_argument("--game", default="", metavar="PATH",
+                    help="the disc dump to use: its folder (the one with PS3_GAME) or a decrypted .iso. For a first build "
+                         "or when the recorded one is gone it is offered as the answer; otherwise ignored (RecompLauncher "
+                         "passes it at every start)")
+    ap.add_argument("--update", default="", metavar="DIR",
+                    help="the 1.14 update folder (the one with PARAM.SFO and USRDIR); used like --game")
+    ap.add_argument("--print-file", default="", metavar="FILE",
+                    help="with --print: also write the report to FILE (a GUI start has no console; Wine tests read it)")
     a, extra = ap.parse_known_args(argv)
     root = os.path.abspath(a.root)
     ui = ui or UI()
     environ = dict(os.environ if environ is None else environ)
     today = today or datetime.date.today()
+    under = under_launcher(environ)       # RecompLauncher started us: it updates the game, owns {data}
+    rl_data = launcher_data(environ)
+
+    def read_settings(flag=None):
+        ini = read_ini(root, None if rl_data else flag, environ)   # one-run data flags have no meaning when the launcher gives {data}
+        if rl_data:
+            ini["rule"] = RL_RULE
+        if under:
+            ini["check_updates"] = False    # RecompLauncher brings every release by itself: no check, no notice
+        return ini
+
     flag = "portable" if a.portable else "appdata" if a.appdata else None
-    ini = read_ini(root, flag)
-    action, reason = decide(root)
-    paths = load_json(os.path.join(root, "build", "paths.json")) or {}
+    ini = read_settings(flag)
+
+    def log(text):
+        note(root, text, ini["portable"], environ)
+
+    action, reason = decide(root, ini["portable"], environ)
+    paths = load_paths(root, portable=ini["portable"], environ=environ) or {}
 
     if a.open_data:
         folder = data_dir(root, ini["portable"], environ)
-        note(root, data_line(ini["portable"], ini["rule"]))
+        log(data_line(ini["portable"], ini["rule"]))
         ui.info(f"{data_line(ini['portable'], ini['rule'])}\n{folder}")
         ui.open_folder(folder)
         return 0
@@ -1318,12 +1574,16 @@ def main(argv=None, ui=None, run=run_wait, start=spawn, today=None, environ=None
     if a.crash_reports:
         return 0   # the option is gone; an old Start-menu entry just does nothing
     if a.discord_status:
-        return discord_toggle(root, ui)
+        return discord_toggle(root, ui, ini["portable"], environ)
     if a.support_package:
         return support_package(root, ini, environ, a.out, ui, today)
 
+    if a.switch_data and rl_data:
+        ui.info(f"RecompLauncher keeps the saves and settings in its game folder ({rl_data}). Move the game there, "
+                "not the data.")
+        return 0
     if a.switch_data:
-        ini = read_ini(root)   # a one-run flag does not decide what is switched
+        ini = read_ini(root, environ=environ)   # a one-run flag does not decide what is switched
         to = not ini["portable"]
         src, dst = data_dir(root, ini["portable"], environ), data_dir(root, to, environ)
         if not ui.ask(f"Move your saves and settings to {dst}?\n\nThey are copied, checked, and only then removed from "
@@ -1331,7 +1591,7 @@ def main(argv=None, ui=None, run=run_wait, start=spawn, today=None, environ=None
                       f"{cache_dir(root, to, environ)}."):
             return 0
         ok, msg = switch_data(root, to, environ)
-        note(root, f"switch-data to {'portable' if to else '%APPDATA%'}: {msg}")
+        log(f"switch-data to {'portable' if to else '%APPDATA%'}: {msg}")
         ui.info(("Done. " if ok else "Not changed. ") + msg + ("" if ok else REPORT))
         return 0 if ok else 1
 
@@ -1341,38 +1601,47 @@ def main(argv=None, ui=None, run=run_wait, start=spawn, today=None, environ=None
         if action == "run":
             _, cwd, _, added = game_env(root, paths, ini["portable"], environ)
             rep["template_env"] = template_env(root, cwd, environ, a.export_template)
-            rep.update(argv=game_argv(root, paths, extra), cwd=cwd, env=added,
+            rep.update(argv=game_argv(root, paths, extra, ini["portable"], environ), cwd=cwd, env=added,
                        ini=game_ini(root, paths, ini["portable"], environ))
         else:
-            rep["build"] = firstrun_cmd(root, action, paths, ini["portable"], console_python())
+            rep["build"] = firstrun_cmd(root, action, paths, ini["portable"], console_python(), a.game, a.update, environ)
         if a.repair:
             checked, bad = verify_install(root)
             rep["repair"] = {"checked": checked, "problems": bad,
                              "build": firstrun_cmd(root, action if action in ("first-build", "missing-inputs")
-                                                   else "rebuild", paths, ini["portable"], console_python())}
-        print(json.dumps(rep, indent=1))
+                                                   else "rebuild", paths, ini["portable"], console_python(), environ=environ)}
+        text = json.dumps(rep, indent=1)
+        print(text)
+        if a.print_file:
+            with open(a.print_file, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text + "\n")
         return 0
 
-    logs = os.path.join(root, "logs")
-    note(root, f"start: {action}" + (f" ({reason})" if reason else ""))
-    note(root, version_line(root))
-    note(root, data_line(ini["portable"], ini["rule"]))
-    if not ini["portable"]:
+    logs = os.path.join(state_root(root, ini["portable"], environ), "logs")
+    log(f"start: {action}" + (f" ({reason})" if reason else ""))
+    log(version_line(root, ini["portable"], environ))
+    log(data_line(ini["portable"], ini["rule"]))
+    if under:
+        log("started by RecompLauncher: no version check, nothing written outside the install folder and its data folder")
+    if a.game or a.update:
+        log("game/update from the command line: " + ("used" if action in ("first-build", "missing-inputs")
+                                                              else "ignored (the recorded folders stand)"))
+    if not ini["portable"] and not rl_data:
         for old in names.OLD_DATA_FOLDERS:
             moved = migrate_data(environ, old)
             if moved:
-                note(root, moved)
+                log(moved)
         moved = migrate_caches(environ)
         if moved:
-            note(root, moved)
-    nv = newer_from_result(os.path.join(logs, "version-check.txt"), ini["dismissed"])
+            log(moved)
+    nv = None if under else newer_from_result(os.path.join(logs, "version-check.txt"), ini["dismissed"])
     declined = False
     if nv:
         if ui.ask(f"{TITLE} {nv[0]} is out. Open its release page?"):
             if nv[1].startswith("https://"):
                 ui.open_url(nv[1])
         else:
-            write_ini(root, "online", "dismissed", nv[0])
+            write_ini(root, "online", "dismissed", nv[0], environ, ini["portable"])
             declined = True
     newer = newer_version_for(ini["check_updates"], nv, declined)
     if check_due(ini, today):
@@ -1381,10 +1650,10 @@ def main(argv=None, ui=None, run=run_wait, start=spawn, today=None, environ=None
         start([sys.executable, os.path.join(HERE, "version_check.py"), "--current", fr.port_version(root),
                "--timeout", "8", "--result-file", os.path.join(logs, "version-check.txt"),
                "--log", os.path.join(logs, "version-check.log")], creationflags=flags)
-        write_ini(root, "online", "last_check", today.isoformat())
+        write_ini(root, "online", "last_check", today.isoformat(), environ, ini["portable"])
 
     if a.repair:
-        return repair(root, action, reason, paths, ini, ui, run)
+        return repair(root, action, reason, paths, ini, ui, run, environ)
 
     if a.prepare_shaders:
         if action != "run":
@@ -1394,7 +1663,7 @@ def main(argv=None, ui=None, run=run_wait, start=spawn, today=None, environ=None
                       "itself for about 7 minutes (17 the first time), so shaders compile now instead of while you play."):
             return 0
         flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-        rc = run(shaders_cmd(root, console_python()), creationflags=flags)
+        rc = run(shaders_cmd(root, console_python(), ini["portable"], environ), creationflags=flags)
         if rc != 0:
             ui.info(f"Preparing shaders did not finish (code {rc}). The game's output is in "
                     f"{os.path.join(cache_dir(root, ini['portable'], environ), 'cache', 'shader-warmup')}.{REPORT}")
@@ -1404,28 +1673,28 @@ def main(argv=None, ui=None, run=run_wait, start=spawn, today=None, environ=None
         if not ui.ask(f"{reason}.\n\n{QUESTION[action]}"):
             return 0
         flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-        rc = run(firstrun_cmd(root, action, paths, ini["portable"], console_python()), creationflags=flags)
+        rc = run(firstrun_cmd(root, action, paths, ini["portable"], console_python(), a.game, a.update, environ), creationflags=flags)
         if rc != 0:
-            ui.info(f"{did_not_finish(rc, 'The build did not finish')}. {log_note(root)}")
+            ui.info(f"{did_not_finish(rc, 'The build did not finish')}. {log_note(root, ini['portable'], environ)}")
             return rc
-        ini = read_ini(root, flag)   # --interactive may have written portable/check_updates
-        note(root, data_line(ini["portable"], ini["rule"]))   # the mode the game will use, after the first run decided
-        action, reason = decide(root)
-        paths = load_json(os.path.join(root, "build", "paths.json")) or {}
+        ini = read_settings(flag)   # --interactive may have written portable/check_updates
+        log(data_line(ini["portable"], ini["rule"]))   # the mode the game will use, after the first run decided
+        action, reason = decide(root, ini["portable"], environ)
+        paths = load_paths(root, portable=ini["portable"], environ=environ) or {}
         if action != "run":
-            ui.info(f"{reason}. {log_note(root)}")
+            ui.info(f"{reason}. {log_note(root, ini['portable'], environ)}")
             return 1
 
     _, cwd, _, added = game_env(root, paths, ini["portable"], environ)
-    _, err = ensure_vfs(root, paths["dump"], link_free(root))
-    note(root, f"vfs: {err or 'ok'}")
+    _, err = ensure_vfs(root, paths["dump"], link_free(root, portable=ini["portable"], environ=environ), ini["portable"], environ)
+    log(f"vfs: {err or 'ok'}")
     if err:
         ui.info(f"{err}.{REPORT}")
         return 1
-    gargv = game_argv(root, paths, extra)
-    note(root, f"kz3.ini: {write_game_ini(root, game_ini(root, paths, ini['portable'], environ, newer=newer))}")
-    note(root, "default settings files: " + ("; ".join(ensure_default_inis(cwd)) or "ok"))
-    note(root, "game: " + " ".join(gargv) + f" (cwd {cwd}; the game's log is in build\\logs)")
+    gargv = game_argv(root, paths, extra, ini["portable"], environ)
+    log(f"kz3.ini: {write_game_ini(root, game_ini(root, paths, ini['portable'], environ, newer=newer), portable=ini['portable'], environ=environ)}")
+    log("default settings files: " + ("; ".join(ensure_default_inis(config_dir(root, ini["portable"], environ) if linux_layout(environ) else cwd)) or "ok"))
+    log("game: " + " ".join(gargv) + f" (cwd {cwd}; the game's log is in build\\logs)")
     fr.place_lang(root, os.path.dirname(gargv[0]))
     fr.place_fonts(root, os.path.dirname(gargv[0]))     # the notice fonts next to kz3.exe (RSX pass 38)
     fr.place_sdl3(root, os.path.dirname(gargv[0]))      # SDL3.dll next to kz3.exe: native pads (patch 4010)
@@ -1434,12 +1703,15 @@ def main(argv=None, ui=None, run=run_wait, start=spawn, today=None, environ=None
     os.makedirs(added["RSX_SHADER_CACHE_DIR"], exist_ok=True)
     tenv = template_env(root, cwd, environ, a.export_template)
     if tenv:
-        note(root, "pipeline template: " + " ".join(f"{k}={v}" for k, v in tenv.items()))
+        log("pipeline template: " + " ".join(f"{k}={v}" for k, v in tenv.items()))
     # Paths supported by kz3.ini stay there, so the player's environment wins.
     # Bindings/display have no INI mapping: forward just this computed override.
     child_env = {**environ, **tenv}
     if "KZ3_KEYBINDS" in added:
         child_env["KZ3_KEYBINDS"] = added["KZ3_KEYBINDS"]
+    for k in ("KZ3_NET_CONFIG", "KZ3_SHARED_DIR", "KZ3_CONFIG_DIR"):   # RecompLauncher's {data}: the runtime's other homes (game_env)
+        if k in added:
+            child_env[k] = added[k]
     out = tenv.get("LD_PSO_TEMPLATE_OUT") or environ.get("LD_PSO_TEMPLATE_OUT", "")
     if a.export_template and out and os.path.isfile(out):
         os.remove(out)   # an export left by an earlier run must not pass as this run's result
@@ -1447,13 +1719,13 @@ def main(argv=None, ui=None, run=run_wait, start=spawn, today=None, environ=None
     rc = run(gargv, cwd=cwd, env=child_env)
     log_path = newest_game_log(os.path.dirname(gargv[0]), started)
     msg = game_exit_message(rc, log_path, log_causes(read_log(log_path)) if log_path else [])
-    note(root, f"game ended with code {rc}; log {log_path or 'none'}; " + (msg.split("\n")[0] if msg else "no message"))
+    log(f"game ended with code {rc}; log {log_path or 'none'}; " + (msg.split("\n")[0] if msg else "no message"))
     if msg and not a.export_template:
         ui.info(msg)
     if a.export_template:
         tool = os.path.join(root, TEMPLATE_TOOL)
         if rc == 0 and out and os.path.isfile(out) and run([console_python(), tool, "check", out]) == 0:
-            note(root, f"template exported: {out}")
+            log(f"template exported: {out}")
             ui.info(f"Your pipeline template is saved as\n{out}\n\nIt holds only hashes and render-state numbers, no game "
                     f"data. To share it, attach it to an issue: {ISSUES_URL}")
             ui.open_folder(os.path.dirname(out))

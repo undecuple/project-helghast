@@ -48,6 +48,8 @@ class SettingsLocation(unittest.TestCase):
         self.paths = {'dump': 'GameDump', 'eboot': 'GameDump/EBOOT.elf'}
         (self.root / 'build/paths.json').write_text(json.dumps(self.paths))
         self.write(self.root / 'port/kz3/kz3_ini.h', '"root"\n')
+        # Windows fixtures; native Linux is exercised by test_state_root.py.
+        patch.object(la, "on_linux", return_value=False, create=True).start()
         self.mode(False)
         self.addCleanup(patch.stopall)
         patch.object(la, 'known_folder', return_value='').start()

@@ -33,12 +33,15 @@ def check(name, cond, detail=""):
         fails.append(name)
 
 
-def run(tree, lists, args=(), env=None):
+def run(tree, lists, args=(), env=None, *, scripts=None):
     os.makedirs(os.path.join(tree, "tools"), exist_ok=True)
     shutil.copy(SCRIPT, os.path.join(tree, "tools", "run-host-tests.sh"))
     for nm, code in (("ok.py", 0), ("bad.py", 1), ("skip.py", 77)):
         with open(os.path.join(tree, "tools", nm), "w", newline="\n") as f:
             f.write(f"import sys\nsys.exit({code})\n")
+    for nm, source in (scripts or {}).items():
+        with open(os.path.join(tree, "tools", nm), "w", newline="") as f:
+            f.write(source)
     for name, text in lists.items():
         with open(os.path.join(tree, "tools", name), "w", newline="\n") as f:
             f.write(text)
@@ -92,6 +95,22 @@ with tempfile.TemporaryDirectory() as tmp:
         f.write("tools/skip.py\n")
     rc, out = run(tree, {"host-tests.txt": "tools/ok.py\ntools/skip.py\n"}, ("--skip-allow", "tools/allow.txt"))
     check("a skip inside the allowlist passes", rc == 0, f"rc={rc} {out[-300:]}")
+
+    for name in ("host-tests.txt", "host-tests-extra.txt", "host-tests-private.txt", "host-tests-linux.txt"):
+        scripts = {"live.sh": "# header\r\n" * 9 + "# kz3-test: live\r\necho 'live check ran' > live-ran\n"}
+        lists = {"host-tests.txt": "tools/ok.py\n"}
+        lists[name] = lists.get(name, "") + "tools/live.sh\n"
+        tree = os.path.join(tmp, name)
+        rc, out = run(tree, lists, scripts=scripts)
+        check(f"{name} refuses a marked live check before any tests run",
+              rc == 1 and f"tools/live.sh (live check listed in tools/{name})" in out
+              and "ok   tools/ok.py" not in out and not os.path.exists(os.path.join(tree, "live-ran")),
+              f"rc={rc} {out[-400:]}")
+
+    rc, out = run(os.path.join(tmp, "late-marker"), {"host-tests.txt": "tools/late.py\n"},
+                  scripts={"late.py": "# header\n" * 10 + "# kz3-test: live\nraise SystemExit(0)\n"})
+    check("a marker after line 10 does not change host-test classification", rc == 0 and "1/1 pass" in out,
+          f"rc={rc} {out[-300:]}")
 
 
 print("FAIL: " + ", ".join(fails) if fails else "all run-host-tests checks passed")

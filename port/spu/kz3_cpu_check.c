@@ -10,7 +10,9 @@
 #include <windows.h>
 #endif
 
-#if defined(KZ3_SPU_NEEDS_FMA) && (defined(__GNUC__) || defined(__clang__)) &&                                         \
+/* KZ3 patch 2236: KZ3_PPU_ISA=ON (port/kz3/CMakeLists.txt) builds the lifted PPU code with -mfma too, and defines
+ * KZ3_PPU_NEEDS_FMA here; either option alone needs the check. */
+#if (defined(KZ3_SPU_NEEDS_FMA) || defined(KZ3_PPU_NEEDS_FMA)) && (defined(__GNUC__) || defined(__clang__)) &&                                         \
     (defined(__x86_64__) || defined(__i386__))
 __attribute__((constructor(101))) static void kz3_cpu_check(void)
 {
@@ -18,7 +20,7 @@ __attribute__((constructor(101))) static void kz3_cpu_check(void)
     if (__builtin_cpu_supports("avx") && __builtin_cpu_supports("fma")) return;
     static const char msg[] =
         "This build of Killzone 3 needs a CPU with AVX and FMA3 (Intel Haswell / AMD Piledriver or newer).\n"
-        "This CPU (or the operating system) does not provide them. Rebuild with -DKZ3_SPU_FMA=OFF to run it here.";
+        "This CPU (or the operating system) does not provide them. Rebuild with -DKZ3_SPU_FMA=OFF -DKZ3_PPU_ISA=OFF to run it here.";
     fprintf(stderr, "[kz3] %s\n", msg);
 #if defined(_WIN32)
     MessageBoxA(NULL, msg, "Killzone 3", MB_OK | MB_ICONERROR | MB_TOPMOST);

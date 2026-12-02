@@ -152,7 +152,7 @@ def main():
         zp = os.path.join(tmp, "rel", rn.zip_name("0.1.0"))
         with zipfile.ZipFile(zp) as z:
             tops = {n.split("/")[0] for n in z.namelist()}
-        check(rc == 0 and os.path.basename(zp) == "Project-Helghast-0.1.0-portable.zip"
+        check(rc == 0 and os.path.basename(zp) == "Project-Helghast-0.1.0-Windows-x64.zip"
               and tops == {"Project Helghast"} and os.path.isfile(zp + ".sha256"),
               f"--out folder -> {os.path.basename(zp)} under {tops}", txt)
     finally:

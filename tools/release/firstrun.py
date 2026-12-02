@@ -9,7 +9,8 @@ builder, done-marker). Standard library only, Python 3.11+, Windows and Linux.
     firstrun.py --interactive [--portable] [same options; --dump/--update/--eboot become the defaults it offers]
 
   --root       the install (or source tree) holding the toolkit and our tools; default: two folders above this script
-  --build      where everything generated goes; default <root>/build (the dump is never written to, plan 4.4)
+  --build      where everything generated goes; default launch.build_dir(root): <root>/build on Windows/portable,
+               XDG data/project-helghast/build on native Linux (the dump is never written to, plan 4.4)
   --jobs       compile/lift job count; default from free RAM: (available - 8 GB) / 1.5 GB, clamped 1..8 (build-kz3.sh)
   --low-memory auto|on|off  one compile job, one lift worker, low priority (Linux: OOM score 1000; Windows: BELOW_NORMAL
                class + low memory priority) so the build is the first to give way; slower (step 9u). auto (default) = on
@@ -48,6 +49,9 @@ builder, done-marker). Standard library only, Python 3.11+, Windows and Linux.
 After the build (stamp step) kz3.ini is written next to kz3.exe (launch.game_ini), so kz3.exe starts with no launch
 options (pass 26; the runtime side is port/kz3/kz3_ini.h). The configure step links the EBOOT.elf it lifted into
 kz3.exe (-DKZ3_EMBED_EBOOT, step 9s; port/kz3/kz3_embed.h): the exe checks its hash at start and needs no eboot line.
+On native Linux, launch.state_root selects the separate XDG settings folder for kz3.ini; start through the launcher
+so it passes KZ3_CONFIG_DIR. The install payload is read-only, including across upgrades: changed payload hashes
+invalidate writable build objects instead of updating source timestamps.
 
 Machine-readable lines on stdout, for the Inno wizard's output page and the zip's console:
   LOG path=<file>
@@ -144,6 +148,7 @@ class Ctx:
     font_copy: bool = True          # copy font_dir into <build>/fonts/ps3 (step 9s); False = point at the original
     font_src: str = ""              # the folder the copy came from (paths.json, the log)
     low_memory: bool = False        # step 9u: one compile job, one lift worker, low priority (see low_memory_for)
+    portable: bool | None = None   # Linux writable roots; None uses the saved mode / portable.txt
 
     def tool(self, *rel):
         """Our tools: <root>/kz3-setup/... in the release (plan 3, ASSUMPTION), <root>/tools/... in the source tree."""
@@ -333,7 +338,7 @@ def heal_moved_paths(root, build):
             ch |= n != j[k]
             j[k] = n
     if ch:
-        if os.path.samefile(build, os.path.join(root, "build")):
+        if same_dir(build, _la().build_dir(root)):
             j = _la().paths_rel(j, root)
         tmp = p + ".tmp"   # written whole, then swapped in: a kill in between leaves the old file, never a cut one
         with open(tmp, "w", encoding="utf-8") as f:
@@ -684,6 +689,12 @@ def prepare_sources(c):
         return []
     if not cur or not isinstance(prev, dict):
         return []
+    if _la().linux_layout():
+        # An AppImage's payload is immutable, and timestamps can go backwards on an
+        # upgrade. Invalidate objects through the writable build tree instead of
+        # touching payload sources. The lift output and its fingerprints stay intact.
+        c.touched = []
+        return [c.b("obj")] if cur != prev else []
     now, touched, tool = time.time(), [], False
     for path, h in sorted(cur.items()):
         if prev.get(path) == h:
@@ -691,7 +702,7 @@ def prepare_sources(c):
         if path.startswith("toolchain/"):
             tool = True
             continue
-        f = os.path.join(c.root, *path.split("/"))
+        f = os.path.join(_la().state_root(c.root, c.portable), *path.split("/"))
         if os.path.isfile(f):
             os.utime(f, (now, now))
             touched.append(path)
@@ -802,7 +813,7 @@ ISO_MARGIN = 1 << 30           # free space kept beyond the bytes still to copy 
 
 def iso_dest(c):
     """Where an ISO's files go: the folder the installer's "copy the game files" uses for a folder dump."""
-    return os.path.join(c.root, "game", "disc")
+    return os.path.join(_la().state_root(c.root, c.portable), "game", "disc")
 
 
 def iso_extract(c, say=print, progress=None, free=None, hash_psarc=False):
@@ -897,7 +908,7 @@ def after_record(c):
         print(f"firmware fonts: not copied ({e.strerror}); kz3.ini points at the original folder", flush=True)
     j = {"dump": c.dump, "iso": c.iso, "update": c.update, "eboot": c.eboot, "facts": c.facts,
          "font_dir": c.font_dir, "font_src": c.font_src, "lang": c.lang, "window_size": c.window_size}
-    if os.path.exists(c.build) and os.path.samefile(c.build, os.path.join(c.root, "build")):
+    if os.path.exists(c.build) and same_dir(c.build, _la().build_dir(c.root, c.portable)):
         j = _la().paths_rel(j, c.root)   # paths inside the install are stored relative to it (la.load_json expands them)
     with open(c.b("paths.json"), "w", encoding="utf-8") as f:
         json.dump(j, f, indent=2)
@@ -1020,12 +1031,13 @@ def write_game_ini(c):
     shortcut). The same values the launcher writes before each start (launch.game_ini); here too so the exe works
     before the launcher ever ran. In an install (no .git beside it) the writable VFS folder is made as well."""
     import launch as la   # here, not at the top: launch imports this module
-    paths = la.load_json(c.b("paths.json")) or {"dump": c.dump, "update": c.update, "eboot": c.eboot}
+    paths = la.load_paths(c.root, c.build) or {"dump": c.dump, "update": c.update, "eboot": c.eboot}
     if not os.path.exists(os.path.join(c.root, ".git")):
-        _, err = la.ensure_vfs(c.root, c.dump, la.link_free(c.root, c.build))
+        _, err = la.ensure_vfs(c.root, c.dump, la.link_free(c.root, c.build), c.portable)
         print(f"vfs folder: {err or 'ok'}", flush=True)
-    p = la.write_game_ini(c.root, la.game_ini(c.root, paths, la.read_ini(c.root)["portable"], os.environ,
-                                                   build=c.build), build=c.build)
+    portable = c.portable if c.portable is not None else la.read_ini(c.root)["portable"]
+    p = la.write_game_ini(c.root, la.game_ini(c.root, paths, portable, os.environ,
+                                                   build=c.build), build=c.build, portable=portable)
     print(f"kz3.ini: {p}", flush=True)
 
 
@@ -1052,7 +1064,10 @@ STEPS = [   # weights: % of stage B at 4 jobs (pass 12, plan 4.11): load 20 s, p
 
 def cmd_shaders(c):
     """shaders.py decides itself whether the cache is warm for this exe and version."""
-    return [[*c.py, c.tool("release", "shaders.py"), "--root", c.root]]
+    argv = [*c.py, c.tool("release", "shaders.py"), "--root", c.root]
+    if _la().linux_layout() and c.portable is not None:
+        argv.append("--portable" if c.portable else "--appdata")
+    return [argv]
 
 
 # Optional, after the build (wizard checkbox / --interactive question, kz3-install.ini [shaders] prepare): one
@@ -1066,7 +1081,7 @@ def shaders_wanted(root, choice):
     "Warm it while playing" choice: plan 4.16)."""
     if choice in ("on", "off"):
         return choice == "on"
-    return ini_parser(os.path.join(root, "kz3-install.ini")).get("shaders", "prepare", fallback="0").strip() == "1"
+    return _la().install_parser(root).get("shaders", "prepare", fallback="0").strip() == "1"
 
 
 ISO_CHECK_WEIGHT = 8    # the check step also copies ~10 GiB out of an ISO: a bigger share of the bar than the plain check
@@ -1777,7 +1792,7 @@ def write_install_ini(root, portable, check_updates, shaders=None):
         items.insert(0, ("install", "portable", "1" if portable else "0"))
     if shaders is not None:
         items.append(("shaders", "prepare", "1" if shaders else "0"))
-    return ini_set(os.path.join(root, "kz3-install.ini"), items)
+    return _la().write_install_settings(root, items, portable=portable)
 
 
 def _same_file(a, b):
@@ -1870,7 +1885,7 @@ def interactive(a, root, log_path, notes, ask=input, out=sys.stdout, check=_chec
     target = EBOOT_VERS[Ctx(root=root, build=root).ver]["check"]
     prev = {}
     try:
-        prev = _la().load_json(os.path.join(os.path.abspath(a.build or os.path.join(root, "build")), "paths.json")) or {}
+        prev = _la().load_paths(root, os.path.abspath(a.build or _la().build_dir(root, getattr(a, "portable", None)))) or {}
     except (OSError, ValueError):
         pass
     for k in ("dump", "update", "eboot"):   # a recorded path with [ ] ; is not offered again
@@ -1959,7 +1974,7 @@ def interactive(a, root, log_path, notes, ask=input, out=sys.stdout, check=_chec
     # answer was no. rpcs3_import.import_saves stays for a caller that asks (the tests, a later settings screen).
     if imp is not None and rp.get("saves"):
         notes.append(f"# RPCS3 saves: {len(rp['saves'])} found, not asked about (copy off by default)")
-    fd = (getattr(a, "font_dir", "") or earlier_fonts(os.path.abspath(a.build or os.path.join(root, "build")))
+    fd = (getattr(a, "font_dir", "") or earlier_fonts(os.path.abspath(a.build or _la().build_dir(root, getattr(a, "portable", None))))
           or font_guess(upd))
     given_font = bool(getattr(a, "check_first", False) and getattr(a, "font_dir_set", False))
     # The PS3 fonts are not asked about either (same as the setup's Recommended path): setup's answer ("-", auto or a
@@ -2021,16 +2036,15 @@ def _rpcs3_eboot_guide(upd):
 
 def _is_portable(a, root):
     """The data mode this run uses: --portable when given, else what portable.txt / kz3-install.ini say (launch.data_mode)."""
-    if getattr(a, "portable", None):
-        return True
+    if getattr(a, "portable", None) is not None:
+        return a.portable
     import launch as la   # here, not at the top: launch imports this module
     return la.read_ini(root)["portable"]
 
 
 def _save_root(a, root):
     """Where the port keeps saves and settings (the same rule as launch.data_dir)."""
-    appdata = os.environ.get("APPDATA", "")
-    return root if _is_portable(a, root) or not appdata else os.path.join(appdata, names.DATA_FOLDER)
+    return _la().state_root(root, _is_portable(a, root), os.environ, "import")
 
 
 def has_fonts(d):
@@ -2234,7 +2248,9 @@ def main(argv=None, steps=None, out=sys.stdout, ask=input):
     ap.add_argument("--rpcs3", default="auto", metavar="DIR|auto|off",
                     help="with --interactive: look in the player's RPCS3 folder (auto = the usual places) for the disc, "
                          "the 1.14 update and saves, and offer them as the answers; off = the plain prompts")
-    ap.add_argument("--portable", action="store_const", const=True, default=None,
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--appdata", dest="portable", action="store_const", const=False)
+    mode.add_argument("--portable", action="store_const", const=True, default=None,
                     help="saves and settings stay in the install folder; without it the stored mode (kz3-install.ini, portable.txt) is kept")
     ap.add_argument("--bar", action="store_true")
     ap.add_argument("--font-dir", default="", help="the PS3 firmware's dev_flash/data/font folder (optional)")
@@ -2257,13 +2273,14 @@ def main(argv=None, steps=None, out=sys.stdout, ask=input):
     if not a.dump and not a.interactive:
         ap.error("--dump is required (or --interactive)")
     root = os.path.abspath(a.root)
-    heal_moved_paths(root, os.path.abspath(a.build or os.path.join(root, "build")))   # before anything reads paths.json
+    heal_moved_paths(root, os.path.abspath(a.build or _la().build_dir(root, a.portable)))   # before anything reads paths.json
     if font_is_auto:   # the earlier install's folder (an upgrade), else RPCS3's beside the update, else none
-        a.font_dir = font_auto(a.update, os.path.abspath(a.build or os.path.join(root, "build")))
+        a.font_dir = font_auto(a.update, os.path.abspath(a.build or _la().build_dir(root, a.portable)))
+    log_dir = a.log_dir or (os.path.join(_la().state_root(root, a.portable), "logs") if _la().linux_layout() else None)
     notes, quit_early = [], False
     if a.interactive and not a.dry_run:
         try:
-            if not interactive(a, root, pick_log(a.log_dir or None, a.log_name)[0], notes, ask=ask, out=out):
+            if not interactive(a, root, pick_log(log_dir, a.log_name)[0], notes, ask=ask, out=out):
                 quit_early = True
         except EOFError:   # stdin ended (a file or pipe fed to run.cmd ran out): stop plainly, not with a traceback
             print("\nNo more input: stopping before the build. Start it again and answer the questions.", file=out)
@@ -2276,14 +2293,14 @@ def main(argv=None, steps=None, out=sys.stdout, ask=input):
         out = ConsoleBar(out, steps)
     bundled = payload_tools(root)
     toolchain = os.path.abspath(a.toolchain) if a.toolchain else bundled.get("llvm_mingw", "")
-    ctx = Ctx(root=root, build=os.path.abspath(a.build or os.path.join(root, "build")),
+    ctx = Ctx(root=root, build=os.path.abspath(a.build or _la().build_dir(root, a.portable)),
               dump=os.path.abspath(a.dump), iso=os.path.abspath(a.dump) if is_iso else "", update=os.path.abspath(a.update) if a.update else "",
               eboot=os.path.abspath(a.eboot) if a.eboot else "",
               jobs=a.jobs or jobs_for(available_ram(), clang=bool(toolchain), cores=os.cpu_count()),
               toolchain=toolchain,
               python=bundled.get("python", sys.executable), cmake=bundled.get("cmake", "cmake"),
               ninja=bundled.get("ninja", ""), font_dir=os.path.abspath(a.font_dir) if a.font_dir else "",
-              lang=a.lang, window_size=a.window_size, font_copy=a.font_copy == "yes")
+              lang=a.lang, window_size=a.window_size, font_copy=a.font_copy == "yes", portable=a.portable)
     ctx.low_memory, low_why = low_memory_for(a.low_memory, total_ram())
     if ctx.low_memory:
         ctx.jobs = 1
@@ -2299,7 +2316,7 @@ def main(argv=None, steps=None, out=sys.stdout, ask=input):
                  f"({cpu_how}) -> " + ("KZ3_SPU_FMA=OFF (slower SPU code, runs on this CPU)" if ctx.spu_fma is False
                                        else "the default build (KZ3_SPU_FMA=ON)"))
     try:   # the player's choices of the last run (a resume or rebuild passes only the three game paths)
-        p = _la().load_json(ctx.b("paths.json"))
+        p = _la().load_paths(ctx.root, ctx.build)
         if p is None:
             raise OSError("no paths.json")
         for k in ("font_dir", "font_src", "lang", "window_size"):
@@ -2308,14 +2325,14 @@ def main(argv=None, steps=None, out=sys.stdout, ask=input):
     except (OSError, ValueError):
         pass
     try:   # facts of the last check, so --dry-run and resume see the same fingerprint before the check re-runs
-        p = _la().load_json(ctx.b("paths.json"))
+        p = _la().load_paths(ctx.root, ctx.build)
         if p is None:
             raise OSError("no paths.json")
         if (p.get("dump"), p.get("update")) == (ctx.dump, ctx.update) and (not ctx.eboot or ctx.eboot == p.get("eboot")):
             ctx.facts, ctx.eboot = p.get("facts", {}), p.get("eboot", "")
     except (OSError, ValueError):
         pass
-    log_path, fallback = pick_log(a.log_dir or None, a.log_name, would_write if a.dry_run else None)
+    log_path, fallback = pick_log(log_dir, a.log_name, would_write if a.dry_run else None)
     if a.dry_run:
         return dry_run(ctx, steps, log_path, fallback, out)
     rotate(log_path)
@@ -2347,7 +2364,7 @@ def main(argv=None, steps=None, out=sys.stdout, ask=input):
         rc = r.failed("internal", f"internal error: {e!r}")
     finally:
         log.close()
-    copy_to_install_logs(log_path, os.path.join(root, "logs"))
+    copy_to_install_logs(log_path, os.path.join(_la().state_root(root, a.portable), "logs"))
     return rc
 
 

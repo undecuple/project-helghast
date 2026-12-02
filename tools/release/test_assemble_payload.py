@@ -86,6 +86,14 @@ def fake_repo(root):
         "NotoSans-Regular.ttf": hashlib.sha256(ndata).hexdigest()}}))
 
 
+def fake_so(size=1000, machine=62):
+    head = bytearray(64)
+    head[:7] = b"\x7fELF\x02\x01\x01"
+    head[16:18] = (3).to_bytes(2, "little")
+    head[18:20] = machine.to_bytes(2, "little")
+    return bytes(head) + bytes(size - len(head))
+
+
 def fake_dll(size, machine=0x8664, flags=0x2000):
     """A minimal PE header: MZ, e_lfanew = 64, PE signature, machine, characteristics (0x2000 = DLL)."""
     head = bytearray(64) + b"PE\0\0" + machine.to_bytes(2, "little") + bytes(16) + flags.to_bytes(2, "little")
@@ -133,6 +141,7 @@ def main():
         rc, txt = run(["--repo", repo, "--out", out, "--version", "0.1.0"])
         check(rc == 0 and "scrub clean" in txt, "clean fake tree assembles", txt)
         got = listing(out)
+        # Golden Windows file set copied unchanged from c94f8a74.
         want = {"kz3-setup/release/firstrun.py", "kz3-setup/release/firstrun_check.py", "kz3-setup/release/iso9660.py",
                 "kz3-setup/release/version_check.py", "kz3-setup/release/pathrules.py", "kz3-setup/release/eboot_ids.json", "kz3-setup/release/psarc_sha256.json", "kz3-setup/jobmods.py",
                 "kz3-setup/pso_template.py", "kz3-setup/release/launch.py", "kz3-setup/release/lift_fixups.py", "kz3-setup/release/shaders.py", "kz3-setup/release/names.py", "kz3-setup/release/support.py", "kz3-setup/release/support_text.py", "kz3-setup/release/rpcs3_import.py", "kz3-setup/release/rpcs3_text.py", "kz3-setup/release/rpcs3_locate.py",
@@ -152,6 +161,69 @@ def main():
                 "runtime/SDL3.dll", "licenses/SDL3-LICENSE.txt"}
         check(got == want, "payload holds exactly the allowlisted files",
               f"extra {sorted(got - want)} missing {sorted(want - got)}")
+        # Base manifest bytes from c94f8a74 plus re/spu/native_gates.tsv (issue #65), same fake_repo/version (no git required).
+        check(ap.sha256(os.path.join(out, "manifest.json")) ==
+              "1684fdadb53c0a3556639f35858ef5840fc1b42edac4820e447084e10bfdb069",
+              "Windows manifest bytes match the base golden digest")
+        explicit = os.path.join(tmp, "windows")
+        rc, txt = run(["--repo", repo, "--out", explicit, "--version", "0.1.0", "--target", "windows"])
+        check(rc == 0 and listing(explicit) == got and all(
+              Path(explicit, rel).read_bytes() == Path(out, rel).read_bytes() for rel in got),
+              "explicit Windows and default payload bytes are identical", txt)
+
+        # One independent platform-difference table: Windows-only -> Linux replacement.
+        differences = {"run.cmd": "project-helghast", "runtime/SDL3.dll": "runtime/libSDL3.so.0"}
+        put(repo, "work/release/sdl3/libSDL3.so.0", fake_so(3 << 20))
+        linux = os.path.join(tmp, "linux")
+        rc, txt = run(["--repo", repo, "--out", linux, "--version", "0.1.0", "--target", "linux"])
+        check(rc == 0 and listing(linux) == (want - differences.keys()) | set(differences.values()),
+              "Linux first-run set equals Windows minus Windows-only plus Linux table", txt)
+        lman = json.loads(Path(linux, "manifest.json").read_text())
+        wman = json.loads(Path(out, "manifest.json").read_text())
+        common = want - differences.keys() - {"manifest.json"}
+        check(all(Path(linux, rel).read_bytes() == Path(out, rel).read_bytes() for rel in common),
+              "shared first-run files are byte-identical")
+        check({e["path"] for e in lman["files"]} ==
+              ({e["path"] for e in wman["files"]} - differences.keys()) | set(differences.values()),
+              "Linux and Windows manifests have exactly the table differences")
+        check([e["path"] for e in lman["files"] if e.get("executable")] == ["project-helghast"],
+              "Linux entry has a deterministic executable marker")
+        # Windows stat has no POSIX mode bits for a file without an executable suffix.
+        if os.name == "posix":
+            check(Path(linux, "project-helghast").stat().st_mode & 0o777 == 0o755,
+                  "Linux entry has mode 0755")
+        # Linux must not need Windows-only inputs, and ELF exemptions remain narrowly scoped.
+        os.remove(os.path.join(repo, "installer/run.cmd"))
+        os.remove(os.path.join(repo, "work/release/sdl3/SDL3.dll"))
+        rc, txt = run(["--repo", repo, "--dry-run", "--target", "linux"])
+        check(rc == 0, "Linux does not require Windows-only inputs", txt)
+        put(repo, "installer/run.cmd", "// installer/run.cmd\n")
+        put(repo, "work/release/sdl3/SDL3.dll", fake_dll(3 << 20))
+        for blob in (fake_so(machine=21), fake_dll(1000), b"not ELF"):
+            put(repo, "work/release/sdl3/libSDL3.so.0", blob)
+            rc, txt = run(["--repo", repo, "--dry-run", "--target", "linux"])
+            check(rc == 1 and "SCRUB FAIL runtime/libSDL3.so.0" in txt, "invalid Linux SDL3 refused", txt)
+        put(repo, "work/release/sdl3/libSDL3.so.0", fake_so())
+        rc, txt = run(["--repo", repo, "--dry-run", "--target", "linux", "--launcher", "unused.exe"])
+        check(rc == 2, "Linux refuses the Windows launcher option", txt)
+
+        # Native pinned tools may be ET_EXEC or PIE; SDL remains ET_DYN only.
+        tool = bytearray(fake_so())
+        for typ in (2, 3):
+            tool[16:18] = typ.to_bytes(2, "little")
+            src = put(tmp, "native-tool", bytes(tool))
+            check(not ap.scrub_toolchain_file(src, "toolchain/bin/compiler", "linux")
+                  and ap.scrub_toolchain_file(src, "toolchain/bin/compiler"),
+                  f"ET type {typ} allowed only in Linux toolchain")
+            if typ == 2:
+                check(bool(ap.scrub_ship(src, "runtime/libSDL3.so.0")), "ET_EXEC is refused as SDL3")
+        src = put(tmp, "native-tool", fake_so(machine=21))
+        check(bool(ap.scrub_toolchain_file(src, "toolchain/bin/compiler", "linux")),
+              "non-x86-64 ELF refused in Linux toolchain")
+        pin = put(tmp, "toolchain-windows.json", json.dumps({"format": 1, "components": []}))
+        check("target=linux" in " ".join(ap.collect_toolchain(tmp, pin, "linux")[1]),
+              "Linux refuses a toolchain without an explicit Linux target")
+
         # profile_edit.py finds its level table where it looks for it in the repo (parents[2]/re/data)
         pe = Path(out) / "kz3-setup" / "assets" / "profile_edit.py"
         check((pe.parents[2] / "re" / "data" / "campaign_levels.tsv").is_file(),

@@ -46,6 +46,11 @@ typedef struct {
      * onto the update directories). resolve() then returns only added entries and directories, so the file served under
      * a disc path is the same in every set, as on the PS3 (FIOS keeps one size/time per path for the whole run). */
     int native_patch;
+    /* KZ3_PSARC_PAR (RE-08): block-parallel inflate of an archive entry, kz3_psarc_par_read of port/vfs/kz3_psarc_par.h,
+     * passed in so this file links without it. NULL or par_workers < 2 = the serial walk. */
+    int (*par_read)(void* sf, uint64_t offset, const uint32_t* blocks, size_t nblocks, uint32_t first_block,
+                    uint32_t block_size, uint64_t size, kz3_inflate_fn inflate, int workers, uint8_t* out);
+    int par_workers;
 } kz3_overlay_config;
 
 enum { KZ3_SET_SP = 0, KZ3_SET_MP = 1 };

@@ -19,6 +19,8 @@ volatile uint32_t g_spu_dma_watch_lo[SPU_DMA_WATCH_SLOTS_STUB], g_spu_dma_watch_
 volatile long g_spu_dma_watch_hits[SPU_DMA_WATCH_SLOTS_STUB];
 volatile int g_spu_dma_watch_on;
 void (*g_spu_guest_write_hook)(uint32_t ea, uint32_t size);
+void (*g_spu_line_write_hook)(uint32_t ea, uint32_t size);   /* patch 2219: SDCRZ note */
+void (*g_spu_put_after_hook)(uint32_t ea, uint32_t size);    /* patch 2219: PUT after-copy note */
 uint64_t spu_ll_mask(uint32_t ea, uint32_t len) { (void)ea; (void)len; return 0; }
 void spu_ll_lock_mask(uint64_t m) { (void)m; }
 void spu_ll_unlock_mask(uint64_t m) { (void)m; }

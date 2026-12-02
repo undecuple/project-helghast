@@ -43,8 +43,12 @@ FIRSTRUN_LOG = f"{FILE_BASE}-firstrun.log"
 ZIP_TOP = PRODUCT                            # the portable zip's one top folder
 
 
+SYSTEM_TAG = "Windows-x64"                   # RecompLauncher picks a build by the system and the CPU in the file name (its guide, "One file per system")
+
+
 def zip_name(version):
-    return f"{FILE_BASE}-{version}-portable.zip"
+    """The portable zip: <FILE_BASE>-<version>-Windows-x64.zip (earlier releases: ...-portable.zip)."""
+    return f"{FILE_BASE}-{version}-{SYSTEM_TAG}.zip"
 
 
 # %APPDATA% data folder (saves, keybinds.ini, online.ini, caches) and the names it had before. launch.py moves an

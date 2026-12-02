@@ -1,0 +1,43 @@
+KZ3 patch 2240 (follow-up of 2076, found in the 2233 follow-up review): LD_VTX_GPU's rsx_vg_plan keeps a frequency-1 attribute with the modulo bit on the CPU path (RSX_VG_DIVIDED). No new switch; LD_VTX_GPU stays default off.
+
+Cause (read from the code; tools/smoke/test_vtx_gpu.c part 3 failed on today's tree): rsx_vg_plan rejected only frequency > 1. Frequency 1 with the modulo bit of NV4097_SET_FREQUENCY_DIVIDER_OPERATION is not a per-vertex array (rsx_vertex_formats.h rsx_vertex_freq_plain, patch 2162): vertex % 1 is 0, so every vertex reads element 0. The GPU payload rsx_vg_element reads vertex_id + base_index, which is the tracer-trail wedge bug (one side of the ribbon started at the next element) again, under LD_VTX_GPU=1 only. The switch is off by default, so nothing shipped is affected.
+
+Change: rsx_vg_plain (rsx_vertex_freq_plain without rsx_vertex_formats.h, whose DXGI_FORMAT_* macros break dxgiformat.h; the same text as rsx_vtx_native.h's rsx_vn_plain) and rsx_vg_plan returns RSX_VG_DIVIDED unless rsx_vg_plain(frequency, divider_mask bit) holds. Frequency 0 and frequency 1 with division stay on the GPU path.
+
+Expected effect: none with LD_VTX_GPU off (default). With LD_VTX_GPU=1 the draws with a frequency-1 modulo attribute (tracer trails) go to the CPU path, which reads element 0 as patch 2162 does.
+
+NOT verified: no game run, no exe built. Host test only: tools/smoke/test_vtx_gpu.sh (part 3: rsx_vg_element against rsx_vertex_element_index only where the frequency is plain, element 0 for frequency 1 + modulo on 2^20 refs, rsx_vg_plain == rsx_vertex_freq_plain, a frequency 1 + modulo draw gives DIVIDED and the same draw with division is OK; negative control: a sed copy with the old frequency > 1 check through KZ3_VTX_GPU_DIR must FAIL).
+
+diff --git a/libs/video/rsx_vtx_gpu.h b/libs/video/rsx_vtx_gpu.h
+--- a/libs/video/rsx_vtx_gpu.h
++++ b/libs/video/rsx_vtx_gpu.h
+@@ -108,12 +108,17 @@
+ /* Why a draw stays on the CPU path ([vtx-gpu] log columns). */
+ enum { RSX_VG_OK = 0, RSX_VG_NO_INPUTS, RSX_VG_DIVIDED, RSX_VG_UNMAPPED, RSX_VG_TYPE, RSX_VG_BIG, RSX_VG_REASONS };
+ 
+-/* The per-vertex payload: the element index every non-divided attribute reads (rsx_vertex_element_index with
+- * frequency <= 1; the host test compares the two). */
++/* KZ3 patch 2240: rsx_vertex_freq_plain without rsx_vertex_formats.h (its DXGI_FORMAT_* macros, above): frequency 0, or
++ * frequency 1 with division. Frequency 1 with modulo is NOT plain: vertex % 1 = 0, one element for the whole draw (the
++ * tracer-trail wedge). The host test compares it with rsx_vertex_freq_plain. */
++static inline int rsx_vg_plain(u32 frequency, u32 modulo) { return frequency == 0 || (frequency == 1 && !modulo); }
++
++/* The per-vertex payload: the element index every plain attribute reads (rsx_vertex_element_index where
++ * rsx_vertex_freq_plain holds; the host test compares the two). */
+ static inline u32 rsx_vg_element(const rsx_vertex_ref* r) { return (r->vertex_id + r->base_index) & 0x000FFFFFu; }
+ 
+ /* Plan one draw from a prepared fetch plan (rsx_vertex_fetch_plan_prepare over the draw's unique refs): every
+- * enabled attribute of the layout needs its whole element range mapped (stable_base), frequency <= 1 and a known
++ * enabled attribute of the layout needs its whole element range mapped (stable_base), a plain frequency (rsx_vg_plain) and a known
+  * type; otherwise the draw keeps the CPU path and the reason is returned. */
+ static inline int rsx_vg_plan(const rsx_vertex_fetch_plan* p, u32 max_block, rsx_vg_draw* d)
+ {
+@@ -126,7 +131,7 @@
+         const u32 a = p->layout.attrs[s];
+         const rsx_vertex_fetch_attr* f = &p->attr[a];
+         if (!f->desc.type || !f->desc.size) { memcpy(d->table[a].dflt, f->default_value, 16); continue; }
+-        if (f->desc.frequency > 1) return RSX_VG_DIVIDED;
++        if (!rsx_vg_plain(f->desc.frequency, (p->divider_mask >> a) & 1u)) return RSX_VG_DIVIDED;   /* patch 2240: frequency 1 + modulo too */
+         if (f->desc.type < 1 || f->desc.type > 7 || !f->elem_size) return RSX_VG_TYPE;
+         if (!f->stable_base) return RSX_VG_UNMAPPED;
+         const u64 bytes = (u64)(f->stable_last - f->stable_first) * f->stride + f->elem_size;

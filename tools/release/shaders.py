@@ -105,16 +105,16 @@ def route_script(route):
 
 
 # ------------------------------------------------------------------------------------------------------ where
-def paths_for(root, environ=None, appdata=None, localappdata=None):
+def paths_for(root, environ=None, appdata=None, localappdata=None, portable=None):
     """-> dict of the folders this step uses, from kz3-install.ini (portable) and the launcher's rules."""
     environ = dict(os.environ if environ is None else environ)
-    portable = la.read_ini(root)["portable"]
+    portable = la.read_ini(root, environ=environ)["portable"] if portable is None else portable
     data = la.data_dir(root, portable, environ, appdata)
     cache = la.cache_dir(root, portable, environ, localappdata, appdata)   # caches: local, not roaming (pass 32)
     shaders = la.shader_dir(cache)
     return {"portable": portable, "data": data, "cache": cache, "shaders": shaders,
             "warmup": os.path.join(cache, "cache", "shader-warmup"),
-            "exe": os.path.join(root, "build", "kz3.exe")}
+            "exe": os.path.join(la.build_dir(root, portable, environ), "kz3.exe")}
 
 
 def exe_id(exe):
@@ -183,13 +183,13 @@ def prepare_profile(warmup, log=print):
         return "first-boot"
 
 
-def warm_env(root, environ=None, appdata=None, localappdata=None):
+def warm_env(root, environ=None, appdata=None, localappdata=None, portable=None):
     """-> (argv, cwd, env, added, where) of the warm-up session; None when the port is not built."""
     environ = dict(os.environ if environ is None else environ)
-    paths = la.load_json(os.path.join(root, "build", "paths.json")) or {}
+    w = paths_for(root, environ, appdata, localappdata, portable)
+    paths = la.load_paths(root, os.path.dirname(w["exe"])) or {}
     if not paths.get("dump") or not paths.get("eboot"):
         return None
-    w = paths_for(root, environ, appdata, localappdata)
     argv, _, env, added = la.game_env(root, paths, w["portable"], environ, appdata, localappdata)
     extra = {"PAD_NO_KEYBOARD": "1", "KZ3_ERROR_NOTICE_TIMEOUT": "15"}
     env.update(extra)
@@ -326,6 +326,9 @@ def main(argv=None, out=sys.stdout, session=None, environ=None, appdata=None, lo
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--root", default=os.path.dirname(os.path.dirname(HERE)))
     ap.add_argument("--force", action="store_true", help="run even when the cache is warm (Prepare shaders again)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--portable", dest="portable", action="store_const", const=True, default=None)
+    mode.add_argument("--appdata", dest="portable", action="store_const", const=False)
     ap.add_argument("--window", choices=("minimized", "hidden", "normal"), default="minimized")
     ap.add_argument("--print", action="store_true", help="show the decision, route and environment as JSON")
     ap.add_argument("--route-script", choices=("profile", "first-boot"),
@@ -337,7 +340,7 @@ def main(argv=None, out=sys.stdout, session=None, environ=None, appdata=None, lo
         print(text, end="", file=out)
         return 0
     root = os.path.abspath(a.root)
-    we = warm_env(root, environ, appdata, localappdata)
+    we = warm_env(root, environ, appdata, localappdata, a.portable)
     if we is None:
         print("The port is not built yet: build it first.", file=out)
         return 1
@@ -362,7 +365,8 @@ def main(argv=None, out=sys.stdout, session=None, environ=None, appdata=None, lo
           "runs minimised and plays the first level by itself.", file=out, flush=True)
     for d in (cwd, w["shaders"], added["PS3_EDAT_CACHE"]):
         os.makedirs(d, exist_ok=True)
-    _, err = la.ensure_vfs(root, la.load_json(os.path.join(root, "build", "paths.json"))["dump"], la.link_free(root))
+    _, err = la.ensure_vfs(root, la.load_paths(root, os.path.dirname(w["exe"]))["dump"],
+                         la.link_free(root, os.path.dirname(w["exe"])), w["portable"], environ)
     if err:
         print(err, file=out)
         return 1

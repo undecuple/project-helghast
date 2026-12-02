@@ -1,0 +1,987 @@
+KZ3 patch 2224 (stacked on 2223): the remaining list calls as packet ops, the seal funnel, the B1 fill edge, the B2 decide/bytes/commit split in today's order (default off: LD_EMIT_SPLIT=0 is unchanged; no new switch).
+rsx_draw_packet.h: new ops RES_BARRIER, COPY_TEX, COPY_RES, COPY_BUF, DISPATCH with a payload array (ldp_xfer, ldp_loc; up to LDP_MAX_XF per packet, selected by op.a), new neutral barrier usages, the backend vtable functions, be_null hashes, ldp_xs_op (a full packet is replayed, an op is never lost), stats.
+rsx_live_draw.c: transfer sequences (ld_xs_begin/_barrier/_copy_tex/_copy_res/_dispatch/_end) at the feedback copy (surface_feedback_srv), the surface and depth windows, the depth snapshot (compute pass as one ldb_dispatch_body), the two 1:1 surface blits and the three readback copies: under LD_EMIT_SPLIT=1 they are ops of one packet replayed inline at the old position through be_d3d12; with 0 each recorder makes the old call at once. ld_oq_close records the EndQuery as an op under split. ld_seal(kind) is the one cut of the open list (flush, ring wrap, write-back chunk) and starts with oq_close; frame load and cursor reset are counted. rsx_vd_seal.h (new): the seal log, the fill edge (g_vd.cp[] entries carry stage_seq; ld_vbd_submit asserts every entry was staged before the seal), the busy rule (ld_vc_entry.busy_seq; ldv_wait_idle at ld_vc_drop and at the top of the lookup's state==2 branch). ld_vd_fill is split into ld_vd_decide, ld_vd_bytes and ld_vd_commit in today's order (no reorder: that is O8). The [emit] line gets a second line with the transfer, seal, fill-edge and busy counters (every *_bad must stay 0).
+Rebased 2026-11-24 from branch o5-5 (4a9a8870, numbered 2210 there, on 2209 = today's 2223) onto 2209-2219 + 2223 as 2224. Patch 2217 moved the flush's ring resets
+into ld_ring_reset and the submit into ld_submit_core: the flush keeps ld_seal(...) in ld_flush_body before ld_submit_core, and the cursor-reset count sits right after
+ld_ring_reset(RR_SITE_PRESENT) at the frame-slot load. Patch 2218 turned ld_submit_nowait into a call-site macro, so this patch's old forward declaration is gone.
+Patch 2213 (LD_SMP_RING_NODRAIN) added a cut of the open list (ld_smp_wrap_nodrain: oq_close, then a no-wait submit): it now goes through ld_seal with a new
+seal kind LDV_SEAL_SMP_WRAP (rsx_vd_seal.h), counted as smpwrap= in the second [emit] line, so every cut still starts with oq_close and is counted.
+
+diff --git a/libs/video/rsx_draw_packet.h b/libs/video/rsx_draw_packet.h
+--- a/libs/video/rsx_draw_packet.h
++++ b/libs/video/rsx_draw_packet.h
+@@ -28,13 +28,37 @@
+ #define LDP_MAX_BAR   16    /* SRV_TABLE_SIZE: one barrier pair per sampled render target */
+ #define LDP_MAX_OPS   64
+ #define LDP_MAX_LISTS 4
++#define LDP_MAX_XF    8     /* transfer/compute payloads per packet: the worst pre-draw sequence is a zdepth snapshot plus a window copy */
+ 
+ enum { LDP_OP_NONE = 0, LDP_OP_BARRIER, LDP_OP_CLEAR_RTV, LDP_OP_CLEAR_DSV, LDP_OP_BIND_RT, LDP_OP_BIND_STATE,
+        LDP_OP_OQ_PRED_STATE, LDP_OP_OQ_RESOLVE, LDP_OP_OQ_SET_PRED, LDP_OP_OQ_BEGIN, LDP_OP_DRAW, LDP_OP_OQ_PRED_CLEAR,
+-       LDP_OP_OQ_END, LDP_OP_KINDS };
++       LDP_OP_OQ_END,
++       /* Patch 2224: the remaining list calls. a = index into the packet's xf[] */
++       LDP_OP_RES_BARRIER, LDP_OP_COPY_TEX, LDP_OP_COPY_RES, LDP_OP_COPY_BUF, LDP_OP_DISPATCH,
++       LDP_OP_KINDS };
+ 
+ /* barrier usages (the D3D12 backend maps them to resource states; Vulkan maps them to sync2 stages) */
+-enum { LDP_U_RENDER_TARGET = 1, LDP_U_SHADER_READ = 2, LDP_U_PREDICATION = 3, LDP_U_COPY_DEST = 4 };
++enum { LDP_U_RENDER_TARGET = 1, LDP_U_SHADER_READ = 2, LDP_U_PREDICATION = 3, LDP_U_COPY_DEST = 4,
++       LDP_U_COPY_SOURCE = 5, LDP_U_DEPTH_WRITE = 6, LDP_U_NON_PIXEL_READ = 7, LDP_U_UAV = 8 };
++
++/* a copy location: a texture subresource, or a buffer placed footprint (uploads and readbacks). `res` is an opaque handle (the backend's
++ * resource); `fmt` is the backend's format id. */
++typedef struct ldp_loc {
++    uint64_t res; uint32_t footprint;   /* 0 = subresource `sub`; 1 = placed footprint (off, fmt, w, h, d, pitch) */
++    uint32_t sub; uint64_t off; uint32_t fmt, w, h, d, pitch;
++} ldp_loc;
++
++/* the payload of a RES_BARRIER / COPY_* / DISPATCH op (selected by op.a) */
++typedef struct ldp_xfer {
++    /* RES_BARRIER: up to two transitions (or UAV barriers) recorded as one call, as the legacy sites do */
++    uint32_t n_bar; struct { uint64_t res; uint8_t before, after, uav, pad; } bar[2];
++    /* COPY_TEX */
++    ldp_loc dst, src; uint32_t dx, dy, dz; uint32_t has_box; uint32_t box[6];   /* left, top, front, right, bottom, back */
++    /* COPY_RES (dres <- sres) and COPY_BUF (dres+doff <- sres+soff, n bytes) */
++    uint64_t dres, sres, doff, soff, n;
++    /* DISPATCH: a compute pass with two descriptor tables and two root constants */
++    uint64_t pso, rootsig, t0, t1; uint32_t c[2]; uint32_t gx, gy, gz;
++} ldp_xfer;
+ 
+ /* a render-target or depth view carried by a packet: the live slot it came from, the view generation it was copied at, and the
+  * private handle (a CPU descriptor value). `src` is the heap index of the live view; `h` the value the backend binds. */
+@@ -59,6 +83,7 @@
+     uint32_t view_gen;      /* g_ld_view_gen when the views were copied; emit asserts it is unchanged */
+     uint32_t n_ops;
+     ldp_op   ops[LDP_MAX_OPS];
++    uint32_t n_xf; ldp_xfer xf[LDP_MAX_XF];   /* payloads of the transfer ops, indexed by op.a */
+ 
+     /* LDP_OP_BIND_RT */
+     uint32_t n_mrt; ldp_view rtv[LDP_MAX_MRT]; int have_dsv; ldp_view dsv;
+@@ -82,7 +107,7 @@
+ static inline void ldp_reset(ldp_packet* p, uint64_t seq, uint32_t list_id, uint32_t chunk, uint32_t view_gen)
+ {
+     /* only the header and the op count: ops are filled on append, and the bind/draw fields are written by prepare */
+-    p->seq = seq; p->list_id = list_id; p->chunk = chunk; p->view_gen = view_gen; p->n_ops = 0;
++    p->seq = seq; p->list_id = list_id; p->chunk = chunk; p->view_gen = view_gen; p->n_ops = 0; p->n_xf = 0;
+     p->n_mrt = 0; p->have_dsv = 0; p->have_ps_cb = 0; p->have_vtex = 0; p->db_on = 0; p->have_vb = 0; p->have_vg = 0;
+     p->indexed = 0; p->n_tri = 0; p->vb_off = p->ib_off = 0; p->vb_bytes = p->ib_bytes = 0;
+ }
+@@ -93,6 +118,16 @@
+     memset(o, 0, sizeof *o); o->kind = (uint8_t)kind;
+     return o;
+ }
++/* adds a transfer op and returns its zeroed payload; 0 when the packet is full (callers size LDP_MAX_XF for the worst sequence) */
++static inline ldp_xfer* ldp_add_xf(ldp_packet* p, int kind)
++{
++    if (p->n_xf >= LDP_MAX_XF) return 0;
++    ldp_op* o = ldp_add(p, kind);
++    if (!o) return 0;
++    ldp_xfer* x = &p->xf[p->n_xf]; memset(x, 0, sizeof *x);
++    o->a = p->n_xf++;
++    return x;
++}
+ static inline void ldp_add_barrier(ldp_packet* p, uint32_t surf, int from, int to)
+ {
+     ldp_op* o = ldp_add(p, LDP_OP_BARRIER);
+@@ -123,12 +158,18 @@
+     void (*draw)(void* u, const ldp_packet* p);
+     void (*oq_pred_clear)(void* u);
+     void (*oq_end)(void* u, uint32_t serial);
++    void (*res_barrier)(void* u, const ldp_xfer* x);
++    void (*copy_tex)(void* u, const ldp_xfer* x);
++    void (*copy_res)(void* u, const ldp_xfer* x);
++    void (*copy_buf)(void* u, const ldp_xfer* x);
++    void (*dispatch)(void* u, const ldp_xfer* x);
+ } ldp_backend;
+ 
+ typedef struct ldp_emit_stats {
+-    uint64_t packets, ops, draws, barriers, clears, oq_ops;
++    uint64_t packets, ops, draws, barriers, clears, oq_ops, xfers, res_barriers, copies, dispatches;
+     uint64_t stale_view_gen;    /* a view stamped at another generation than the one live at emit (must stay 0 inline) */
+     uint64_t bad_list;          /* list_id outside the backend's lists */
++    uint64_t bad_xf;            /* a transfer op whose payload index is outside the packet (prepare bug) */
+ } ldp_emit_stats;
+ 
+ #ifdef LDP_MUTANT_DROP_BARRIER   /* host-test control: emit loses the barrier ops */
+@@ -136,6 +177,21 @@
+ #else
+ #define LDP_DROP_BARRIER 0
+ #endif
++#ifdef LDP_MUTANT_XF_NO_RANGE       /* host-test control: a payload index outside the packet is replayed (reads garbage) */
++#define LDP_XF_BAD(a, n) 0
++#else
++#define LDP_XF_BAD(a, n) ((a) >= (n))
++#endif
++#ifdef LDP_MUTANT_DROP_XF_BARRIER   /* host-test control: emit loses the resource barriers of the transfer ops (a copy would run in the wrong state) */
++#define LDP_DROP_XF_BARRIER 1
++#else
++#define LDP_DROP_XF_BARRIER 0
++#endif
++#ifdef LDP_MUTANT_DROP_XF_COPY      /* host-test control: emit loses the copy ops */
++#define LDP_DROP_XF_COPY 1
++#else
++#define LDP_DROP_XF_COPY 0
++#endif
+ #ifdef LDP_MUTANT_NO_GEN_CHECK   /* host-test control: emit does not look at the view generation */
+ #define LDP_GEN_CHECK 0
+ #else
+@@ -175,6 +231,25 @@
+         case LDP_OP_DRAW:       st->draws++; be->draw(be->user, p); n++; break;
+         case LDP_OP_OQ_PRED_CLEAR: st->oq_ops++; be->oq_pred_clear(be->user); n++; break;
+         case LDP_OP_OQ_END:        st->oq_ops++; be->oq_end(be->user, o->a); n++; break;
++        case LDP_OP_RES_BARRIER:
++            if (LDP_XF_BAD(o->a, p->n_xf)) { st->bad_xf++; break; }
++            if (LDP_DROP_XF_BARRIER) break;
++            st->xfers++; st->res_barriers++; be->res_barrier(be->user, &p->xf[o->a]); n++; break;
++        case LDP_OP_COPY_TEX:
++            if (LDP_XF_BAD(o->a, p->n_xf)) { st->bad_xf++; break; }
++            if (LDP_DROP_XF_COPY) break;
++            st->xfers++; st->copies++; be->copy_tex(be->user, &p->xf[o->a]); n++; break;
++        case LDP_OP_COPY_RES:
++            if (LDP_XF_BAD(o->a, p->n_xf)) { st->bad_xf++; break; }
++            if (LDP_DROP_XF_COPY) break;
++            st->xfers++; st->copies++; be->copy_res(be->user, &p->xf[o->a]); n++; break;
++        case LDP_OP_COPY_BUF:
++            if (LDP_XF_BAD(o->a, p->n_xf)) { st->bad_xf++; break; }
++            if (LDP_DROP_XF_COPY) break;
++            st->xfers++; st->copies++; be->copy_buf(be->user, &p->xf[o->a]); n++; break;
++        case LDP_OP_DISPATCH:
++            if (LDP_XF_BAD(o->a, p->n_xf)) { st->bad_xf++; break; }
++            st->xfers++; st->dispatches++; be->dispatch(be->user, &p->xf[o->a]); n++; break;
+         default: break;
+         }
+     }
+@@ -182,6 +257,19 @@
+     return n;
+ }
+ 
++/* Appends a transfer op to a sequence packet (the ld_xs_* recorders of rsx_live_draw.c). A full packet is replayed first and the sequence goes on in a
++ * fresh packet: an op is never lost. `seq` is the caller's packet sequence counter. */
++static inline ldp_xfer* ldp_xs_op(const ldp_backend* be, ldp_packet* p, int kind, uint32_t view_gen_now, ldp_emit_stats* st, uint64_t* seq)
++{
++    ldp_xfer* x = ldp_add_xf(p, kind);
++#ifndef LDP_MUTANT_XS_NO_FLUSH   /* host-test control: a full packet loses the op instead of being replayed */
++    if (!x) { ldp_emit(be, p, view_gen_now, st); ldp_reset(p, ++*seq, p->list_id, p->chunk, view_gen_now); x = ldp_add_xf(p, kind); }
++#else
++    (void)be; (void)view_gen_now; (void)st; (void)seq;
++#endif
++    return x;
++}
++
+ /* ---- be_null: hashes and logs the op stream (L2 and the host tests) ---------------------------------------------------- */
+ #define LDP_NULL_LOG 4096
+ typedef struct ldp_null_entry { uint32_t kind, a, b, c; uint64_t h; } ldp_null_entry;
+@@ -237,6 +325,37 @@
+ static void ldp_nb_oq_pred_clear(void* u) { ldp_null_put((ldp_null*)u, LDP_OP_OQ_PRED_CLEAR, 0, 0, 0, 0); }
+ static void ldp_nb_oq_end(void* u, uint32_t s) { ldp_null_put((ldp_null*)u, LDP_OP_OQ_END, s, 0, 0, 0); }
+ 
++static uint64_t ldp_nb_loc(uint64_t h, const ldp_loc* l)
++{
++    h = ldp_fnv(h, &l->res, 8); h = ldp_fnv(h, &l->footprint, 4); h = ldp_fnv(h, &l->sub, 4); h = ldp_fnv(h, &l->off, 8);
++    h = ldp_fnv(h, &l->fmt, 4); h = ldp_fnv(h, &l->w, 4); h = ldp_fnv(h, &l->h, 4); h = ldp_fnv(h, &l->d, 4); return ldp_fnv(h, &l->pitch, 4);
++}
++static void ldp_nb_res_barrier(void* u, const ldp_xfer* x)
++{
++    uint64_t h = 1469598103934665603ull;
++    for (uint32_t i = 0; i < x->n_bar; i++) { h = ldp_fnv(h, &x->bar[i].res, 8); h = ldp_fnv(h, &x->bar[i].before, 1); h = ldp_fnv(h, &x->bar[i].after, 1); h = ldp_fnv(h, &x->bar[i].uav, 1); }
++    ldp_null_put((ldp_null*)u, LDP_OP_RES_BARRIER, x->n_bar, 0, 0, h);
++}
++static void ldp_nb_copy_tex(void* u, const ldp_xfer* x)
++{
++    uint64_t h = ldp_nb_loc(ldp_nb_loc(1469598103934665603ull, &x->dst), &x->src);
++    h = ldp_fnv(h, &x->dx, 4); h = ldp_fnv(h, &x->dy, 4); h = ldp_fnv(h, &x->dz, 4); h = ldp_fnv(h, &x->has_box, 4);
++    if (x->has_box) h = ldp_fnv(h, x->box, 24);
++    ldp_null_put((ldp_null*)u, LDP_OP_COPY_TEX, x->dx, x->dy, x->has_box, h);
++}
++static void ldp_nb_copy_res(void* u, const ldp_xfer* x) { ldp_null_put((ldp_null*)u, LDP_OP_COPY_RES, 0, 0, 0, x->dres ^ (x->sres * 31u)); }
++static void ldp_nb_copy_buf(void* u, const ldp_xfer* x)
++{
++    uint64_t h = ldp_fnv(1469598103934665603ull, &x->dres, 8); h = ldp_fnv(h, &x->sres, 8); h = ldp_fnv(h, &x->doff, 8); h = ldp_fnv(h, &x->soff, 8);
++    ldp_null_put((ldp_null*)u, LDP_OP_COPY_BUF, 0, 0, 0, ldp_fnv(h, &x->n, 8));
++}
++static void ldp_nb_dispatch(void* u, const ldp_xfer* x)
++{
++    uint64_t h = ldp_fnv(1469598103934665603ull, &x->pso, 8); h = ldp_fnv(h, &x->rootsig, 8); h = ldp_fnv(h, &x->t0, 8); h = ldp_fnv(h, &x->t1, 8);
++    h = ldp_fnv(h, x->c, 8);
++    ldp_null_put((ldp_null*)u, LDP_OP_DISPATCH, x->gx, x->gy, x->gz, h);
++}
++
+ static inline void ldp_be_null_init(ldp_backend* be, ldp_null* z)
+ {
+     memset(be, 0, sizeof *be); memset(z, 0, sizeof *z);
+@@ -245,6 +364,8 @@
+     be->bind_rt = ldp_nb_bind_rt; be->bind_state = ldp_nb_bind_state;
+     be->oq_pred_state = ldp_nb_oq_pred_state; be->oq_resolve = ldp_nb_oq_resolve; be->oq_set_pred = ldp_nb_oq_set_pred;
+     be->oq_begin = ldp_nb_oq_begin; be->draw = ldp_nb_draw; be->oq_pred_clear = ldp_nb_oq_pred_clear; be->oq_end = ldp_nb_oq_end;
++    be->res_barrier = ldp_nb_res_barrier; be->copy_tex = ldp_nb_copy_tex; be->copy_res = ldp_nb_copy_res;
++    be->copy_buf = ldp_nb_copy_buf; be->dispatch = ldp_nb_dispatch;
+ }
+ 
+ /* ---- private RTV/DSV copy ring -------------------------------------------------------------------------------------- */
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -37,6 +37,7 @@
+ #include "rsx_cb_reuse.h"
+ #include "rsx_const_delta.h"   /* patch 2216 */
+ #include "rsx_draw_packet.h"   /* patch 2223 */
++#include "rsx_vd_seal.h"      /* patch 2224 */
+ #include "ps3emu/yz_runtime_config.h"
+ #include "ps3emu/yz_frontier_trace.h"
+ #include "ps3emu/log_first.h"
+@@ -2704,6 +2705,121 @@
+ static void ld_submit_nowait_body(void);
+ static void ld_submit_nowait_at(const char* fn, int line);
+ #define ld_submit_nowait() ld_submit_nowait_at(__func__, __LINE__)
++
++/* ===========================================================================================================================
++ * KZ3 patch 2224: the remaining list calls as packet ops, the seal funnel, the B1 fill edge, the B2 busy rule.
++ *
++ *  - Transfer sequences (ld_xs_*): the barrier / copy / compute calls of the feedback copy, the surface and depth windows, the depth snapshot,
++ *    the 1:1 surface blits and the readback copies. A site calls ld_xs_begin(), the ld_xs_* recorders and ld_xs_end() in the order it always
++ *    issued the calls. Under LD_EMIT_SPLIT=1 the recorders add ops (RES_BARRIER, COPY_TEX, COPY_RES, DISPATCH) to one packet and ld_xs_end replays
++ *    it inline through be_d3d12, at the position of the old calls; with LD_EMIT_SPLIT=0 each recorder makes the old call at once (the oracle).
++ *    A state the neutral usage enum has no name for replays the packet so far and makes the direct call (counted, order kept).
++ *  - ld_seal(kind): every cut of the open list starts with oq_close (a query ends in the chunk it began in); the kinds are counted.
++ *  - B1 fill edge, B2 busy rule: rsx_vd_seal.h; counters in the [emit] line.
++ * =========================================================================================================================== */
++static u64 g_ld_pk_seq;
++static ldp_packet g_ld_pkx, g_ld_pkq;
++static ldp_emit_stats g_ld_emit_st;
++static ldp_backend g_ld_be;
++static ldv_seal_log g_ld_seal;
++static ldf_stats g_ld_fillst;
++static u64 g_ld_fill_done;       /* the highest fill seq whose staging bytes are written (inline: written at the op) */
++static u32 g_ld_xs_on, g_ld_xs_unmapped;
++static int ld_emit_split_on(void);
++static void ld_draw_emit(const ldp_packet* pk);
++static void ld_seal(int kind)
++{
++    ldv_seal_begin(&g_ld_seal, kind);
++    ldv_seal_step(&g_ld_seal, LDV_STEP_OQ_CLOSE);
++    ld_oq_close();
++}
++static void ld_seal_note(int kind) { g_ld_seal.n[kind]++; }   /* a seal point that always sits inside a flush: counted only */
++
++static u8 ld_usage_of(D3D12_RESOURCE_STATES st)
++{
++    switch (st) {
++    case D3D12_RESOURCE_STATE_RENDER_TARGET:             return LDP_U_RENDER_TARGET;
++    case D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE:     return LDP_U_SHADER_READ;
++    case D3D12_RESOURCE_STATE_PREDICATION:               return LDP_U_PREDICATION;
++    case D3D12_RESOURCE_STATE_COPY_DEST:                 return LDP_U_COPY_DEST;
++    case D3D12_RESOURCE_STATE_COPY_SOURCE:               return LDP_U_COPY_SOURCE;
++    case D3D12_RESOURCE_STATE_DEPTH_WRITE:               return LDP_U_DEPTH_WRITE;
++    case D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE: return LDP_U_NON_PIXEL_READ;
++    case D3D12_RESOURCE_STATE_UNORDERED_ACCESS:          return LDP_U_UAV;
++    default:                                             return 0;
++    }
++}
++static void ld_xs_restart(void) { ldp_reset(&g_ld_pkx, ++g_ld_pk_seq, 0, g_ld_chunk, g_ld_view_gen); }
++static void ld_xs_begin(void)
++{
++    if (g_ld_xs_on) { g_ld_xs_on = 0; ld_draw_emit(&g_ld_pkx); }   /* a sequence left open is replayed, never lost */
++    if (!ld_emit_split_on()) return;
++    ld_xs_restart();
++    g_ld_xs_on = 1;
++}
++static void ld_xs_end(void) { if (g_ld_xs_on) { g_ld_xs_on = 0; ld_draw_emit(&g_ld_pkx); } }
++static ldp_xfer* ld_xs_op(int kind) { return ldp_xs_op(&g_ld_be, &g_ld_pkx, kind, g_ld_view_gen, &g_ld_emit_st, &g_ld_pk_seq); }   /* a full packet is replayed, the sequence goes on */
++static void ld_xs_barrier(UINT n, const D3D12_RESOURCE_BARRIER* b)
++{
++    if (!g_ld_xs_on) { g.list->lpVtbl->ResourceBarrier(g.list, n, b); return; }
++    for (UINT i = 0; i < n; i += 2) {
++        const UINT m = n - i < 2u ? n - i : 2u;
++        int ok = 1;
++        for (UINT k = 0; k < m; k++) {
++            const D3D12_RESOURCE_BARRIER* q = &b[i + k];
++            if (q->Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) continue;
++            if (q->Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || q->Transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
++                !ld_usage_of(q->Transition.StateBefore) || !ld_usage_of(q->Transition.StateAfter)) ok = 0;
++        }
++        if (!ok) {   /* no neutral name for this state: replay what is recorded, then call directly (order kept) */
++            g_ld_xs_unmapped++;
++            ld_draw_emit(&g_ld_pkx); ld_xs_restart();
++            g.list->lpVtbl->ResourceBarrier(g.list, m, &b[i]);
++            continue;
++        }
++        ldp_xfer* x = ld_xs_op(LDP_OP_RES_BARRIER);
++        x->n_bar = m;
++        for (UINT k = 0; k < m; k++) {
++            const D3D12_RESOURCE_BARRIER* q = &b[i + k];
++            if (q->Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) { x->bar[k].res = (u64)(uintptr_t)q->UAV.pResource; x->bar[k].uav = 1; continue; }
++            x->bar[k].res = (u64)(uintptr_t)q->Transition.pResource;
++            x->bar[k].before = ld_usage_of(q->Transition.StateBefore); x->bar[k].after = ld_usage_of(q->Transition.StateAfter);
++        }
++    }
++}
++static void ld_xs_loc(ldp_loc* o, const D3D12_TEXTURE_COPY_LOCATION* l)
++{
++    o->res = (u64)(uintptr_t)l->pResource;
++    if (l->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
++        o->footprint = 1; o->off = l->PlacedFootprint.Offset; o->fmt = (u32)l->PlacedFootprint.Footprint.Format;
++        o->w = l->PlacedFootprint.Footprint.Width; o->h = l->PlacedFootprint.Footprint.Height; o->d = l->PlacedFootprint.Footprint.Depth;
++        o->pitch = l->PlacedFootprint.Footprint.RowPitch;
++    } else o->sub = l->SubresourceIndex;
++}
++static void ld_xs_copy_tex(const D3D12_TEXTURE_COPY_LOCATION* d, UINT dx, UINT dy, UINT dz, const D3D12_TEXTURE_COPY_LOCATION* s, const D3D12_BOX* box)
++{
++    if (!g_ld_xs_on) { g.list->lpVtbl->CopyTextureRegion(g.list, d, dx, dy, dz, s, box); return; }
++    ldp_xfer* x = ld_xs_op(LDP_OP_COPY_TEX);
++    ld_xs_loc(&x->dst, d); ld_xs_loc(&x->src, s);
++    x->dx = dx; x->dy = dy; x->dz = dz;
++    if (box) { x->has_box = 1; x->box[0] = box->left; x->box[1] = box->top; x->box[2] = box->front; x->box[3] = box->right; x->box[4] = box->bottom; x->box[5] = box->back; }
++}
++static void ld_xs_copy_res(ID3D12Resource* d, ID3D12Resource* s)
++{
++    if (!g_ld_xs_on) { g.list->lpVtbl->CopyResource(g.list, d, s); return; }
++    ldp_xfer* x = ld_xs_op(LDP_OP_COPY_RES);
++    x->dres = (u64)(uintptr_t)d; x->sres = (u64)(uintptr_t)s;
++}
++static void ldb_dispatch_body(ID3D12PipelineState* pso, ID3D12RootSignature* rs, D3D12_GPU_DESCRIPTOR_HANDLE t0, D3D12_GPU_DESCRIPTOR_HANDLE t1,
++                              const UINT* c, UINT gx, UINT gy, UINT gz);
++static void ld_xs_dispatch(ID3D12PipelineState* pso, ID3D12RootSignature* rs, D3D12_GPU_DESCRIPTOR_HANDLE t0, D3D12_GPU_DESCRIPTOR_HANDLE t1,
++                           const UINT* c, UINT gx, UINT gy, UINT gz)
++{
++    if (!g_ld_xs_on) { ldb_dispatch_body(pso, rs, t0, t1, c, gx, gy, gz); return; }
++    ldp_xfer* x = ld_xs_op(LDP_OP_DISPATCH);
++    x->pso = (u64)(uintptr_t)pso; x->rootsig = (u64)(uintptr_t)rs; x->t0 = t0.ptr; x->t1 = t1.ptr; x->c[0] = c[0]; x->c[1] = c[1];
++    x->gx = gx; x->gy = gy; x->gz = gz;
++}
+ static u32 g_ld_unsubmitted;
+ static int ld_ring_fence_wait_on(void)
+ {
+@@ -2757,7 +2873,7 @@
+ static int ld_rm_try_wrap(const int* rings, int n)
+ {
+     if (!ld_ring_fence_wait_on() || !g.ready) return 0;
+-    ld_oq_close();   /* patch 2157: end an open occlusion query in this list, as ld_flush (patch 2025) does for the drain it replaces */
++    ld_seal(LDV_SEAL_RM_WRAP);   /* patch 2157: end an open occlusion query in this list, as ld_flush (patch 2025) does for the drain it replaces; patch 2224: through the seal funnel */
+     g_ld_unsubmitted = 1;
+     ld_submit_nowait();
+     if (g_ld_unsubmitted) {   /* an open query: the old drain */
+@@ -2823,7 +2939,7 @@
+ static int ld_smp_wrap_nodrain(void)
+ {
+     if (!ld_smp_nodrain_on() || ld_ring_fence_wait_on() || !g.ready) return 0;
+-    ld_oq_close();
++    ld_seal(LDV_SEAL_SMP_WRAP);   /* patch 2224: a cut of the open list, through the seal funnel (oq_close first) */
+     g_ld_unsubmitted = 1;
+     ld_submit_nowait();
+     if (g_ld_unsubmitted) {
+@@ -3649,7 +3765,7 @@
+ static struct {
+     rsx_vd_arena a; ID3D12Resource* buf; u64 va; int tried, ok;
+     rsx_vd_arena sa; ID3D12Resource* stage; u8* stage_mapped;   /* staging blocks (UPLOAD heap) */
+-    struct { u32 src_off, dst_off, len; } cp[LD_VD_COPIES]; u32 n_cp;
++    ldf_entry cp[LD_VD_COPIES]; u32 n_cp;   /* patch 2224: src_off, dst_off, len + stage_seq (the fill edge, rsx_vd_seal.h) */
+ } g_vd;
+ static int ld_vd_on(void)
+ {
+@@ -3724,6 +3840,9 @@
+ static void ld_vbd_submit(void)
+ {
+     const int vd = g_vd.n_cp != 0;   /* patch 2092 */
++    if (vd && ldf_seal_check(g_vd.cp, g_vd.n_cp, g_ld_pk_seq, &g_ld_fillst) && g_ld_fillst.seal_bad <= 8)   /* patch 2224 (B1): every copy entry's staging bytes were written before this seal */
++        fprintf(stderr, "[emit-bad] vtx-dev submit at seq %llu: a copy entry's staging bytes were not written before the seal (seal_bad=%llu)\n",
++                (unsigned long long)g_ld_pk_seq, (unsigned long long)g_ld_fillst.seal_bad);
+     if (!g.vbd && !vd) return;
+     const int vb = g.vbd && g.vb_hi > g.vb_lo, ib = g.vbd && g.ib_hi > g.ib_lo;
+     if (!vb && !ib && !vd) return;
+@@ -3814,7 +3933,7 @@
+ #else
+     (void)reason;
+ #endif
+-    ld_oq_close();   /* patch 2025: a query must end in the list it began in */
++    ld_seal(reason == LD_FLUSH_MOVIE || reason == LD_FLUSH_MOVIE_PRESENT ? LDV_SEAL_MOVIE : reason == LD_FLUSH_SHUTDOWN ? LDV_SEAL_SHUTDOWN : LDV_SEAL_FLUSH);   /* patch 2025: a query must end in the list it began in; patch 2224: through the seal funnel */
+     u64 v;
+     if (!ld_submit_core("", &v)) return;   /* patch 2217 */
+     g_o5m.submit_flush++;
+@@ -3834,7 +3953,7 @@
+         { LD_FX_T0(fx); if (!ld_wait_fence_s(1 /*PRESENT_SLOT*/, g.fr[nxt].fence)) return; ld_fx_add(LD_FX_FENCE, fx); }   /* patch 2125 */
+         { LD_FX_T0(fx); ld_drain_info_queue("flush"); ld_fx_add(LD_FX_INFO, fx); }
+         { LD_FX_T0(fx); ld_fr_release_retired(nxt); ld_fx_add(LD_FX_REL, fx); }
+-        ld_fr_load(nxt);
++        ld_fr_load(nxt); ld_seal_note(LDV_SEAL_FR_LOAD);   /* patch 2224 */
+         ld_rm_clear_slot(nxt);   /* patch 2153: its last fence has passed */
+         { LD_FX_T0(fx);
+           g.alloc->lpVtbl->Reset(g.alloc);
+@@ -3847,6 +3966,7 @@
+         if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_smp_reset(&g_rsx_w0, RSX_W0_RC_PRESENT);   /* patch 2218 */
+         ld_ring_reset(RR_SITE_PRESENT, rsx_rr_site_mask(RR_SITE_PRESENT));   /* patch 2217: every ring + s7p (2204) + cbr (2148) + cd/pcb gen (2216) + srv gen (2045) */
+         ld_smpk_reset();   /* patch 2214 */
++        ld_seal_note(LDV_SEAL_CURSOR_RESET);   /* patch 2224: the ring cursors went back to 0 (2217: in ld_ring_reset) */
+         ld_rb_drain();   /* patch 2027: frame N-1 is done */
+         return;
+     }
+@@ -7282,17 +7402,19 @@
+         b[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+         b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+         b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+-        g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
++        ld_xs_begin();   /* patch 2224 */
++        ld_xs_barrier(2, b);
+         D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
+         dst.pResource = s->swin[k].tex; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+         src.pResource = s->tex;         src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+         D3D12_BOX box = { 0, 0, 0, w, h, 1 };
+-        g.list->lpVtbl->CopyTextureRegion(g.list, &dst, 0, 0, 0, &src, &box);
++        ld_xs_copy_tex(&dst, 0, 0, 0, &src, &box);
+         b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+         b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+         b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+         b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+-        g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
++        ld_xs_barrier(2, b);
++        ld_xs_end();
+         s->swin[k].wgen = s->swin_wgen;
+         if ((++g_ld_swin_copies & 0x3FFFu) == 1u)
+             fprintf(stderr, "[swin] copies=%llu frame=%u\n", (unsigned long long)g_ld_swin_copies, g_ld_frames);
+@@ -7338,13 +7460,15 @@
+     b[1].Transition.pResource = s->fb_tex;
+     b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+     b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+-    g.list->lpVtbl->ResourceBarrier(g.list, fresh ? 1 : 2, b);
+-    g.list->lpVtbl->CopyResource(g.list, s->fb_tex, s->tex);
++    ld_xs_begin();   /* patch 2224 */
++    ld_xs_barrier(fresh ? 1 : 2, b);
++    ld_xs_copy_res(s->fb_tex, s->tex);
+     b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+     b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+     b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+     b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+-    g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
++    ld_xs_barrier(2, b);
++    ld_xs_end();
+     return SRV_FEEDBACK_BASE + slot;
+ }
+ 
+@@ -7767,17 +7891,19 @@
+     }
+     b[0].Transition.pResource = s;        b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+     b[1].Transition.pResource = dst->tex; b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+-    g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
++    ld_xs_begin();   /* patch 2224 */
++    ld_xs_barrier(2, b);
+     D3D12_TEXTURE_COPY_LOCATION sl = {0}, dl = {0};
+     sl.pResource = s;        sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+     dl.pResource = dst->tex; dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+     D3D12_BOX box = { sx, sy, 0, sx + w, sy + h, 1 };
+-    g.list->lpVtbl->CopyTextureRegion(g.list, &dl, dx, dy, 0, &sl, &box);
++    ld_xs_copy_tex(&dl, dx, dy, 0, &sl, &box);
+     for (int q = 0; q < 2; q++) {
+         b[q].Transition.StateBefore = b[q].Transition.StateAfter;
+         b[q].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+     }
+-    g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
++    ld_xs_barrier(2, b);
++    ld_xs_end();
+     const rsx_ui_provenance ui_source = g.surfaces[si].ui;
+     ld_surface_note_write(slot, LD_SURFACE_WRITE_COPY);
+     ld_ui_inherit(slot, &ui_source, sx == 0 && sy == 0 && w == g.surfaces[si].w && h == g.surfaces[si].h &&
+@@ -7837,17 +7963,19 @@
+     }
+     b[0].Transition.pResource = src; b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+     b[1].Transition.pResource = dst; b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+-    g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
++    ld_xs_begin();   /* patch 2224 */
++    ld_xs_barrier(2, b);
+     D3D12_TEXTURE_COPY_LOCATION s = {0}, d = {0};
+     s.pResource = src; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+     d.pResource = dst; d.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+     D3D12_BOX box = { sx, sy, 0, sx + w, sy + h, 1 };
+-    g.list->lpVtbl->CopyTextureRegion(g.list, &d, dx, dy, 0, &s, &box);
++    ld_xs_copy_tex(&d, dx, dy, 0, &s, &box);
+     for (int k = 0; k < 2; k++) {
+         b[k].Transition.StateBefore = b[k].Transition.StateAfter;
+         b[k].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+     }
+-    g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
++    ld_xs_barrier(2, b);
++    ld_xs_end();
+     const rsx_ui_provenance ui_source = g.surfaces[si].ui;
+     ld_surface_note_write((u32)di, LD_SURFACE_WRITE_COPY);
+     ld_ui_inherit((u32)di, &ui_source, sx == 0 && sy == 0 && w == g.surfaces[si].w && h == g.surfaces[si].h &&
+@@ -8129,29 +8257,19 @@
+             D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+         nbar++;
+     }
+-    g.list->lpVtbl->ResourceBarrier(g.list, nbar, bars);
++    ld_xs_begin();   /* patch 2224: barriers, the compute pass and the closing barriers are one packet under LD_EMIT_SPLIT=1 */
++    ld_xs_barrier(nbar, bars);
+ 
+-    ID3D12DescriptorHeap* heaps[] = {g.srv_heap, g.smp_heap};
+-    g.list->lpVtbl->SetDescriptorHeaps(g.list, 2, heaps);
+-    g.list->lpVtbl->SetPipelineState(g.list, g.depth_snapshot_pso); LD_SM_INVALIDATE();   /* patch 2045 */
+-    g.list->lpVtbl->SetComputeRootSignature(
+-        g.list, g.depth_snapshot_rootsig);
+-    g.list->lpVtbl->SetComputeRootDescriptorTable(
+-        g.list, 0, source_table);
+-    g.list->lpVtbl->SetComputeRootDescriptorTable(
+-        g.list, 1, destination_table);
+     {
+         const UINT size[2] = { z->snapshot_w, z->snapshot_h };
+-        g.list->lpVtbl->SetComputeRoot32BitConstants(g.list, 2, 2, size, 0);
++        ld_xs_dispatch(g.depth_snapshot_pso, g.depth_snapshot_rootsig, source_table, destination_table, size,
++                       (z->snapshot_w + 7u) / 8u, (z->snapshot_h + 7u) / 8u, 1);
+     }
+-    g.list->lpVtbl->Dispatch(
+-        g.list, (z->snapshot_w + 7u) / 8u,
+-        (z->snapshot_h + 7u) / 8u, 1);
+ 
+     D3D12_RESOURCE_BARRIER uav_done = {0};
+     uav_done.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+     uav_done.UAV.pResource = z->snapshot;
+-    g.list->lpVtbl->ResourceBarrier(g.list, 1, &uav_done);
++    ld_xs_barrier(1, &uav_done);
+ 
+     D3D12_RESOURCE_BARRIER done[2] = {0};
+     done[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+@@ -8169,7 +8287,8 @@
+         D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+     done[1].Transition.StateAfter =
+         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+-    g.list->lpVtbl->ResourceBarrier(g.list, 2, done);
++    ld_xs_barrier(2, done);
++    ld_xs_end();
+     z->snapshot_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+     z->snapshot_valid = 1;
+     z->had_write = 0;
+@@ -8249,17 +8368,19 @@
+         b[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+         b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+         b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+-        g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
++        ld_xs_begin();   /* patch 2224 */
++        ld_xs_barrier(2, b);
+         D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
+         dst.pResource = z->win[k].tex; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+         src.pResource = z->snapshot;   src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+         D3D12_BOX box = { 0, 0, 0, w, h, 1 };
+-        g.list->lpVtbl->CopyTextureRegion(g.list, &dst, 0, 0, 0, &src, &box);
++        ld_xs_copy_tex(&dst, 0, 0, 0, &src, &box);
+         b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+         b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+         b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+         b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+-        g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
++        ld_xs_barrier(2, b);
++        ld_xs_end();
+         z->snapshot_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+         z->win[k].gen = z->snap_gen;
+         if ((++g_ld_zwin_copies & 0x3FFFu) == 1u)
+@@ -12463,6 +12584,7 @@
+     u64 sh[LD_VC_SPANS];   /* sampled hash per span (LD_VTX_CACHE_FULL=0) */
+     u32 last;          /* patch 2092: g_ld_frames at the last lookup (2-way victim choice) */
+     u32 dev_off, dev_len, dev_vb;   /* patch 2092: block in the device arena (dev_len 0 = none); ib at +dev_vb */
++    u64 busy_seq;      /* patch 2224 (M3): the seq of the op that wrote this entry's fill bytes; busy while > g_ld_fill_done */
+ } ld_vc_entry;
+ static ld_vc_entry* g_vc;
+ /* patch 2217: the vertex-cache key moved to struct ld_scratch (vc_key) */
+@@ -12646,6 +12768,7 @@
+ 
+ static void ld_vc_drop(ld_vc_entry* e)
+ {
++    ldv_wait_idle(e->busy_seq, g_ld_fill_done, &g_ld_fillst);   /* patch 2224 (M3): an entry whose fill bytes are not done is not dropped (inline: never busy) */
+     if (e->dev_len) ld_vd_free_block(e);   /* patch 2092 */
+     if (e->data) { g_vc_bytes -= (u64)e->vb_bytes + e->ib_bytes; free(e->data); e->data = NULL; }
+     if (e->src) { g_vc_bytes -= e->src_bytes; free(e->src); e->src = NULL; e->src_bytes = 0; }
+@@ -12690,6 +12813,7 @@
+     VDP_ADD(VDP_EVICT, ev_t0);
+     VDP_T0(va_t0);
+     if (e->state == 2) {
++        ldv_wait_idle(e->busy_seq, g_ld_fill_done, &g_ld_fillst);   /* patch 2224 (M3): the validation reads the source and may invalidate: not while the fill bytes are pending */
+         int bad = 0;
+         for (u32 i = 0; i < e->n_spans && !bad; i++)
+             if (ld_vc_span_written(&e->spans[i], e->frame)) bad = 1;
+@@ -12852,8 +12976,14 @@
+ }
+ /* Patch 2092: fill `e` in the device cache from this draw's ring bytes (the payload at g.vb_used, the indices
+  * written to ib_out = the ring at g.ib_used). Spans are classified (ld_vc_spans > 0). 0 = not filled. */
+-static int ld_vd_fill(ld_vc_entry* e, u32 prim, const void* vb, u32 vb_bytes, u32 ib_bytes, u32 n_tri, int indexed,
+-                      u32* ib_out)
++typedef struct {   /* patch 2224 (B2): what decide hands to bytes and commit */
++    ld_vc_entry* e; u32 off, so, len, vb_r, vb_bytes, ib_bytes, n_tri; int indexed; const void* vb; const u32* ix; u8* src; u32 src_bytes; u64 seq;
++} ld_vd_job;
++/* Decide (R): classification already done by the caller; the budget, the arena blocks, the source snapshot, the ring copy of the indices.
++ * Everything stays where it was (today's order: indices first, then the allocations and the snapshot, then the staging bytes, then the queue).
++ * 0 = not filled; 1 = `j` is complete and bytes/commit follow. */
++static int ld_vd_decide(ld_vd_job* j, ld_vc_entry* e, u32 prim, const void* vb, u32 vb_bytes, u32 ib_bytes, u32 n_tri, int indexed,
++                        u32* ib_out)
+ {
+     /* Patch 2093: the indices are built in CPU memory and copied to the ring and the staging block from there.
+      * 2092 built them in the ring and copied ring -> staging: a read of UPLOAD-heap (write-combined) memory,
+@@ -12899,19 +13029,41 @@
+         memcpy(c, p, e->cmp[i].len); c += e->cmp[i].len;
+     }
+     VDP_ADD(VDP_FSRC, fs_t0);
++    j->e = e; j->off = off; j->so = so; j->len = len; j->vb_r = vb_r; j->vb = vb; j->vb_bytes = vb_bytes; j->ix = ix; j->ib_bytes = ib_bytes;
++    j->src = src; j->src_bytes = src_bytes; j->n_tri = n_tri; j->indexed = indexed;
++    j->seq = ++g_ld_pk_seq;   /* the fill op's sequence number */
++    return 1;
++}
++/* Bytes (pure on `j`: reads vb/ix, writes the staging block the job reserved): the staging block holds payload | pad | indices, one copy; free once the
++ * next submit's copy list ran. Publishes g_ld_fill_done (inline: at once). */
++static void ld_vd_bytes(const ld_vd_job* j)
++{
+     VDP_T0(fg_t0);
+-    /* the staging block holds payload | pad | indices, one copy; free once the next submit's copy list ran */
+-    rsx_vd_stage_write(g_vd.stage_mapped + so, NULL, vb, vb_bytes, vb_r, ix, ib_bytes);   /* patch 2093 */
++    rsx_vd_stage_write(g_vd.stage_mapped + j->so, NULL, j->vb, j->vb_bytes, j->vb_r, j->ix, j->ib_bytes);   /* patch 2093 */
+     VDP_ADD(VDP_FSTAGE, fg_t0);
++    if (j->seq > g_ld_fill_done) g_ld_fill_done = j->seq;
++}
++/* Commit (R): the copy-list entry (the fill edge: only after the staging bytes), the pending free, the entry's fields. */
++static void ld_vd_commit(const ld_vd_job* j)
++{
++    ld_vc_entry* e = j->e;
+     VDP_T0(fq_t0);
+-    g_vd.cp[g_vd.n_cp].src_off = so; g_vd.cp[g_vd.n_cp].dst_off = off; g_vd.cp[g_vd.n_cp].len = len; g_vd.n_cp++;
+-    rsx_vd_free_later(&g_vd.sa, so, len, g.fence_value + 1u);
++    ldf_append(g_vd.cp, &g_vd.n_cp, LD_VD_COPIES, j->so, j->off, j->len, g_ld_fill_done >= j->seq ? j->seq : 0, &g_ld_fillst);   /* patch 2224 (B1) */
++    rsx_vd_free_later(&g_vd.sa, j->so, j->len, g.fence_value + 1u);
+     VDP_ADD(VDP_FQUEUE, fq_t0);
+-    e->src = src; e->src_bytes = src_bytes; g_vc_bytes += src_bytes;
+-    e->data = NULL; e->dev_off = off; e->dev_len = len; e->dev_vb = vb_r;
+-    e->vb_bytes = vb_bytes; e->ib_bytes = ib_bytes; e->n_tri = n_tri; e->indexed = (u8)indexed;
++    e->src = j->src; e->src_bytes = j->src_bytes; g_vc_bytes += j->src_bytes;
++    e->data = NULL; e->dev_off = j->off; e->dev_len = j->len; e->dev_vb = j->vb_r;
++    e->vb_bytes = j->vb_bytes; e->ib_bytes = j->ib_bytes; e->n_tri = j->n_tri; e->indexed = (u8)j->indexed;
+     e->n_verts = dc.n_verts; e->n_source_refs = dc.n_source_refs; e->frame = g_ld_frames; e->state = 2;
+-    g_vc_st.filled++; g_vc_st.dev_fills++; g_vc_st.dev_fill_bytes += len;
++    e->busy_seq = j->seq;   /* patch 2224 (M3) */
++    g_vc_st.filled++; g_vc_st.dev_fills++; g_vc_st.dev_fill_bytes += j->len;
++}
++static int ld_vd_fill(ld_vc_entry* e, u32 prim, const void* vb, u32 vb_bytes, u32 ib_bytes, u32 n_tri, int indexed, u32* ib_out)
++{
++    ld_vd_job j;
++    if (!ld_vd_decide(&j, e, prim, vb, vb_bytes, ib_bytes, n_tri, indexed, ib_out)) return 0;
++    ld_vd_bytes(&j);
++    ld_vd_commit(&j);
+     return 1;
+ }
+ 
+@@ -13770,7 +13922,8 @@
+     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+     b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+-    g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
++    ld_xs_begin();   /* patch 2224: the readback copy sequence */
++    ld_xs_barrier(1, &b);
+ 
+     D3D12_TEXTURE_COPY_LOCATION src = {0}, dst = {0};
+     src.pResource = rt;
+@@ -13782,11 +13935,12 @@
+     dst.PlacedFootprint.Footprint.Height = g.height;
+     dst.PlacedFootprint.Footprint.Depth = 1;
+     dst.PlacedFootprint.Footprint.RowPitch = g.movie_overlay_pitch;
+-    g.list->lpVtbl->CopyTextureRegion(g.list, &dst, 0, 0, 0, &src, NULL);
++    ld_xs_copy_tex(&dst, 0, 0, 0, &src, NULL);
+ 
+     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+     b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+-    g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
++    ld_xs_barrier(1, &b);
++    ld_xs_end();
+     ld_flush(LD_FLUSH_MOVIE);
+ 
+     const SIZE_T rb_size = (SIZE_T)g.movie_overlay_pitch * g.height;
+@@ -14867,7 +15021,8 @@
+     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+     b.Transition.StateBefore = z->snapshot_state;
+     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+-    g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
++    ld_xs_begin();   /* patch 2224: the readback copy sequence */
++    ld_xs_barrier(1, &b);
+     for (u32 k = 0; k < n; k++) {
+         D3D12_TEXTURE_COPY_LOCATION src = {0}, dst = {0};
+         src.pResource = z->snapshot; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+@@ -14881,11 +15036,12 @@
+         const u32 x = xs[k] < z->snapshot_w ? xs[k] : z->snapshot_w - 1u;
+         const u32 y = ys[k] < z->snapshot_h ? ys[k] : z->snapshot_h - 1u;
+         D3D12_BOX box = { x, y, 0, x + 1u, y + 1u, 1 };
+-        g.list->lpVtbl->CopyTextureRegion(g.list, &dst, 0, 0, 0, &src, &box);
++        ld_xs_copy_tex(&dst, 0, 0, 0, &src, &box);
+     }
+     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+     b.Transition.StateAfter = z->snapshot_state;
+-    g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
++    ld_xs_barrier(1, &b);
++    ld_xs_end();
+     ld_flush(LD_FLUSH_READBACK);
+     int ok = 0; u8* px = NULL; D3D12_RANGE rr = {0, 512u * 4u};
+     if (SUCCEEDED(rb->lpVtbl->Map(rb, 0, &rr, (void**)&px))) {
+@@ -14920,7 +15076,8 @@
+     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+     b.Transition.StateBefore = z->snapshot_state;
+     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+-    g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
++    ld_xs_begin();   /* patch 2224: the readback copy sequence */
++    ld_xs_barrier(1, &b);
+     D3D12_TEXTURE_COPY_LOCATION src = {0}, dst = {0};
+     src.pResource = z->snapshot; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+     dst.pResource = rb; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+@@ -14929,10 +15086,11 @@
+     dst.PlacedFootprint.Footprint.Height = h;
+     dst.PlacedFootprint.Footprint.Depth = 1;
+     dst.PlacedFootprint.Footprint.RowPitch = pitch;
+-    g.list->lpVtbl->CopyTextureRegion(g.list, &dst, 0, 0, 0, &src, NULL);
++    ld_xs_copy_tex(&dst, 0, 0, 0, &src, NULL);
+     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+     b.Transition.StateAfter = z->snapshot_state;
+-    g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
++    ld_xs_barrier(1, &b);
++    ld_xs_end();
+     ld_flush(LD_FLUSH_READBACK);
+     u64 below = UINT64_MAX; u8* px = NULL; D3D12_RANGE rr = {0, (SIZE_T)pitch * h};
+     if (SUCCEEDED(rb->lpVtbl->Map(rb, 0, &rr, (void**)&px))) {
+@@ -15261,6 +15419,11 @@
+     if (!ldp_oqt_end(&g_ld_oqt, g_ld_chunk) && g_ld_oqt.split <= 8)
+         fprintf(stderr, "[emit-bad] occlusion query %llu began in chunk %u, ended in chunk %u\n",
+                 (unsigned long long)g_oq.open_serial, g_ld_oqt.chunk, g_ld_chunk);
++    if (ld_emit_split_on()) {   /* patch 2224: the EndQuery goes through a one-op packet; the seal that called us records it first */
++        ldp_reset(&g_ld_pkq, ++g_ld_pk_seq, 0, g_ld_chunk, g_ld_view_gen);
++        ldp_op* qo = ldp_add(&g_ld_pkq, LDP_OP_OQ_END); if (qo) qo->a = (u32)g_oq.open_serial;
++        ld_draw_emit(&g_ld_pkq);
++    } else
+     g.list->lpVtbl->EndQuery(g.list, g_oq.heap, D3D12_QUERY_TYPE_OCCLUSION,
+                              (UINT)(g_oq.open_serial % LD_OQ_N));
+     g_oq.last_serial = g_oq.open_serial;
+@@ -15368,9 +15531,6 @@
+ #define LD_PV_RTV_N 256u
+ #define LD_PV_DSV_N 64u
+ static ldp_packet g_ld_pk, g_ld_pk2;
+-static u64 g_ld_pk_seq;
+-static ldp_emit_stats g_ld_emit_st;
+-static ldp_backend g_ld_be;
+ static ldp_vring g_ld_rtvring, g_ld_dsvring;
+ static ID3D12DescriptorHeap *g_ld_prtv_heap, *g_ld_pdsv_heap;
+ static u32 g_ld_emit_ring_fail;
+@@ -15521,6 +15681,79 @@
+     }
+ }
+ 
++static D3D12_RESOURCE_STATES ldb_state_x(int u)
++{
++    switch (u) {
++    case LDP_U_COPY_SOURCE:    return D3D12_RESOURCE_STATE_COPY_SOURCE;
++    case LDP_U_DEPTH_WRITE:    return D3D12_RESOURCE_STATE_DEPTH_WRITE;
++    case LDP_U_NON_PIXEL_READ: return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++    case LDP_U_UAV:            return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++    default:                   return ldb_state(u);
++    }
++}
++static void ldb_res_barrier(void* u, const ldp_xfer* x)
++{
++    (void)u;
++    D3D12_RESOURCE_BARRIER b[2] = {0};
++    for (uint32_t i = 0; i < x->n_bar && i < 2; i++) {
++        if (x->bar[i].uav) { b[i].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b[i].UAV.pResource = (ID3D12Resource*)(uintptr_t)x->bar[i].res; continue; }
++        b[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++        b[i].Transition.pResource = (ID3D12Resource*)(uintptr_t)x->bar[i].res;
++        b[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++        b[i].Transition.StateBefore = ldb_state_x(x->bar[i].before);
++        b[i].Transition.StateAfter = ldb_state_x(x->bar[i].after);
++    }
++    g.list->lpVtbl->ResourceBarrier(g.list, x->n_bar, b);
++}
++static void ldb_loc(D3D12_TEXTURE_COPY_LOCATION* o, const ldp_loc* l)
++{
++    memset(o, 0, sizeof *o);
++    o->pResource = (ID3D12Resource*)(uintptr_t)l->res;
++    if (l->footprint) {
++        o->Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++        o->PlacedFootprint.Offset = l->off;
++        o->PlacedFootprint.Footprint.Format = (DXGI_FORMAT)l->fmt;
++        o->PlacedFootprint.Footprint.Width = l->w; o->PlacedFootprint.Footprint.Height = l->h; o->PlacedFootprint.Footprint.Depth = l->d;
++        o->PlacedFootprint.Footprint.RowPitch = l->pitch;
++    } else { o->Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; o->SubresourceIndex = l->sub; }
++}
++static void ldb_copy_tex(void* u, const ldp_xfer* x)
++{
++    (void)u;
++    D3D12_TEXTURE_COPY_LOCATION d, s; ldb_loc(&d, &x->dst); ldb_loc(&s, &x->src);
++    D3D12_BOX box = { x->box[0], x->box[1], x->box[2], x->box[3], x->box[4], x->box[5] };
++    g.list->lpVtbl->CopyTextureRegion(g.list, &d, x->dx, x->dy, x->dz, &s, x->has_box ? &box : NULL);
++}
++static void ldb_copy_res(void* u, const ldp_xfer* x)
++{
++    (void)u;
++    g.list->lpVtbl->CopyResource(g.list, (ID3D12Resource*)(uintptr_t)x->dres, (ID3D12Resource*)(uintptr_t)x->sres);
++}
++static void ldb_copy_buf(void* u, const ldp_xfer* x)
++{
++    (void)u;
++    g.list->lpVtbl->CopyBufferRegion(g.list, (ID3D12Resource*)(uintptr_t)x->dres, x->doff, (ID3D12Resource*)(uintptr_t)x->sres, x->soff, x->n);
++}
++/* the depth-snapshot compute pass (zdepth_snapshot): one body for the legacy call and the op */
++static void ldb_dispatch_body(ID3D12PipelineState* pso, ID3D12RootSignature* rs, D3D12_GPU_DESCRIPTOR_HANDLE t0, D3D12_GPU_DESCRIPTOR_HANDLE t1,
++                              const UINT* c, UINT gx, UINT gy, UINT gz)
++{
++    ID3D12DescriptorHeap* heaps[] = {g.srv_heap, g.smp_heap};
++    g.list->lpVtbl->SetDescriptorHeaps(g.list, 2, heaps);
++    g.list->lpVtbl->SetPipelineState(g.list, pso); LD_SM_INVALIDATE();   /* patch 2045 */
++    g.list->lpVtbl->SetComputeRootSignature(g.list, rs);
++    g.list->lpVtbl->SetComputeRootDescriptorTable(g.list, 0, t0);
++    g.list->lpVtbl->SetComputeRootDescriptorTable(g.list, 1, t1);
++    g.list->lpVtbl->SetComputeRoot32BitConstants(g.list, 2, 2, c, 0);
++    g.list->lpVtbl->Dispatch(g.list, gx, gy, gz);
++}
++static void ldb_dispatch(void* u, const ldp_xfer* x)
++{
++    (void)u;
++    D3D12_GPU_DESCRIPTOR_HANDLE t0, t1; t0.ptr = x->t0; t1.ptr = x->t1;
++    ldb_dispatch_body((ID3D12PipelineState*)(uintptr_t)x->pso, (ID3D12RootSignature*)(uintptr_t)x->rootsig, t0, t1, x->c, x->gx, x->gy, x->gz);
++}
++
+ /* LD_EMIT_SPLIT: read once. 1 = on. The private view heaps are created at the first use; failing to create them keeps the serial path. */
+ static int ld_pv_ready(void)
+ {
+@@ -15544,6 +15777,8 @@
+     g_ld_be.bind_state = ldb_bind_state; g_ld_be.oq_pred_state = ldb_oq_pred_state; g_ld_be.oq_resolve = ldb_oq_resolve;
+     g_ld_be.oq_set_pred = ldb_oq_set_pred; g_ld_be.oq_begin = ldb_oq_begin; g_ld_be.draw = ldb_draw;
+     g_ld_be.oq_pred_clear = ldb_oq_pred_clear; g_ld_be.oq_end = ldb_oq_end;
++    g_ld_be.res_barrier = ldb_res_barrier; g_ld_be.copy_tex = ldb_copy_tex; g_ld_be.copy_res = ldb_copy_res;   /* patch 2224 */
++    g_ld_be.copy_buf = ldb_copy_buf; g_ld_be.dispatch = ldb_dispatch;
+     fprintf(stderr, "[emit] LD_EMIT_SPLIT=1: draws and clears go through packets (rtv ring %u, dsv ring %u, list caps db=%d pf=%d)\n",
+             LD_PV_RTV_N, LD_PV_DSV_N, g_ld_list_caps[0].depth_bounds, g_ld_list_caps[0].per_face_stencil);
+     st = 1;
+@@ -15649,6 +15884,17 @@
+             (unsigned long long)s->clears, (unsigned long long)s->oq_ops, (unsigned long long)s->stale_view_gen, (unsigned long long)s->bad_list,
+             (unsigned long long)g_ld_oqt.begins, (unsigned long long)g_ld_oqt.ends, (unsigned long long)g_ld_oqt.split,
+             g_ld_rtvring.copies, g_ld_rtvring.hits, g_ld_rtvring.wraps, g_ld_dsvring.copies, g_ld_dsvring.hits, g_ld_dsvring.wraps, g_ld_emit_ring_fail);
++    /* patch 2224: the transfer ops, the seal list, the fill edge and the busy rule. Every *_bad value must stay 0. */
++    fprintf(stderr, "[emit] xfers=%llu resbar=%llu copies=%llu dispatches=%llu bad_xf=%llu unmapped=%u | seals flush=%llu rmwrap=%llu smpwrap=%llu wbd=%llu movie=%llu shutdown=%llu frload=%llu curreset=%llu "
++            "oq_first=%llu not_first=%llu | fill appends=%llu edge_bad=%llu seals=%llu seal_bad=%llu busy_bad=%llu\n",
++            (unsigned long long)s->xfers, (unsigned long long)s->res_barriers, (unsigned long long)s->copies, (unsigned long long)s->dispatches,
++            (unsigned long long)s->bad_xf, g_ld_xs_unmapped,
++            (unsigned long long)g_ld_seal.n[LDV_SEAL_FLUSH], (unsigned long long)g_ld_seal.n[LDV_SEAL_RM_WRAP], (unsigned long long)g_ld_seal.n[LDV_SEAL_SMP_WRAP],
++            (unsigned long long)g_ld_seal.n[LDV_SEAL_WBD_CHUNK],
++            (unsigned long long)g_ld_seal.n[LDV_SEAL_MOVIE], (unsigned long long)g_ld_seal.n[LDV_SEAL_SHUTDOWN], (unsigned long long)g_ld_seal.n[LDV_SEAL_FR_LOAD],
++            (unsigned long long)g_ld_seal.n[LDV_SEAL_CURSOR_RESET], (unsigned long long)g_ld_seal.closes_first, (unsigned long long)g_ld_seal.not_first,
++            (unsigned long long)g_ld_fillst.appends, (unsigned long long)g_ld_fillst.edge_bad, (unsigned long long)g_ld_fillst.seals,
++            (unsigned long long)g_ld_fillst.seal_bad, (unsigned long long)g_ld_fillst.busy_bad);
+ }
+ 
+ void rsx_live_draw_debug_cond_render_stats(u64 out[6])
+@@ -20307,7 +20553,7 @@
+ /* One chunk of recorded copies (rec[k] into slots[k]): submit without a wait, queue one entry per surface. */
+ static u32 ld_wbd_chunk(const u32* rec, const int* slots, u32 nrec, u32 for_off, u32 for_size)
+ {
+-    ld_oq_close();   /* as ld_flush does: a query ends in the list it began in */
++    ld_seal(LDV_SEAL_WBD_CHUNK);   /* as ld_flush does: a query ends in the list it began in; patch 2224: through the seal funnel */
+     g_ld_unsubmitted = 1;
+     const u64 f0 = g.fence_value;
+     ld_submit_nowait();
+
+diff --git a/libs/video/rsx_vd_seal.h b/libs/video/rsx_vd_seal.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_vd_seal.h
+@@ -0,0 +1,104 @@
++/* rsx_vd_seal.h - the seal list, the B1 fill edge and the B2 busy rule (KZ3 patch 2224).
++ * The busy rule is the "vc split (B2)" of the draw-packet work.
++ *
++ * Pure C11, header-only, no D3D12: the live renderer (rsx_live_draw.c) and the host tests (tools/smoke/test_vd_seal.sh, test_vc_busy.sh) include it.
++ * Every effect here is a count or an assert: nothing changes what the renderer does. With everything inline each check passes by
++ * construction; they are what a later round that moves fills to a worker (O8) or the chunk to another thread (O9) has to keep true.
++ *
++ *   seal list   the points where the open command list is cut: the flush, the ring-wrap submit, the write-back chunk submit, the sampler-only
++ *               wrap submit (patch 2213, LD_SMP_RING_NODRAIN), and the points that
++ *               end in one of those (frame load and slot swap, a cursor reset, movie-mode entry, shutdown, FIFO capture start, an SRV-source
++ *               rewrite). ldv_seal records the kind and always starts with oq_close: a query must end in the chunk it began in (PRR M8).
++ *   fill edge   a device-cache copy entry (g_vd.cp[]) may be appended only after its staging bytes are written (B1). ldf_append counts an append whose
++ *               staging bytes carry no sequence number; ldf_seal_check, called by ld_vbd_submit before it reads n_cp, counts an entry whose bytes were
++ *               written after the seal (or never): the submit would copy staging bytes that are not there yet.
++ *   busy rule   a cache entry whose fill bytes are not done (busy_seq > done_seq) is neither dropped nor invalidated (M3): ldv_wait_idle is the hook at
++ *               ld_vc_drop and at the top of the lookup's state==2 branch. Inline it never finds a busy entry; it counts when it does.
++ */
++#ifndef RSX_VD_SEAL_H
++#define RSX_VD_SEAL_H
++
++#include <stdint.h>
++#include <string.h>
++
++/* ---- seal list ------------------------------------------------------------------------------------------------------------------ */
++enum { LDV_SEAL_FLUSH = 0, LDV_SEAL_RM_WRAP, LDV_SEAL_WBD_CHUNK, LDV_SEAL_FR_LOAD, LDV_SEAL_CURSOR_RESET, LDV_SEAL_MOVIE, LDV_SEAL_SHUTDOWN,
++       LDV_SEAL_FIFO_CAPTURE, LDV_SEAL_SRV_REWRITE, LDV_SEAL_SMP_WRAP /* patch 2213's sampler-only wrap submit */, LDV_SEAL_KINDS };
++
++typedef struct ldv_seal_log {
++    uint64_t n[LDV_SEAL_KINDS];
++    uint64_t closes_first;      /* seals whose first step was oq_close */
++    uint64_t not_first;         /* seals that did something else before oq_close (must stay 0) */
++    uint32_t step, first_step_of_last;
++} ldv_seal_log;
++
++/* the steps of a seal, in order. The caller reports each step it performs; oq_close has to be the first. */
++enum { LDV_STEP_OQ_CLOSE = 1, LDV_STEP_FILL_CHECK = 2, LDV_STEP_CLOSE = 3, LDV_STEP_OTHER = 9 };
++
++static inline void ldv_seal_begin(ldv_seal_log* l, int kind)
++{
++    if (kind >= 0 && kind < LDV_SEAL_KINDS) l->n[kind]++;
++    l->step = 0;
++}
++static inline void ldv_seal_step(ldv_seal_log* l, int step)
++{
++    if (l->step == 0) {
++        l->first_step_of_last = (uint32_t)step;
++#ifndef LDV_MUTANT_SEAL_NO_ORDER   /* host-test control: the order is not checked */
++        if (step == LDV_STEP_OQ_CLOSE) l->closes_first++; else l->not_first++;
++#else
++        l->closes_first++;
++#endif
++    }
++    l->step++;
++}
++
++/* ---- B1: the fill edge ---------------------------------------------------------------------------------------------------------- */
++typedef struct ldf_entry { uint32_t src_off, dst_off, len; uint64_t stage_seq; } ldf_entry;   /* stage_seq: the seq of the op that wrote the staging bytes */
++typedef struct ldf_stats {
++    uint64_t appends, edge_bad;     /* appends; appends whose staging bytes had no sequence number yet */
++    uint64_t seals, seal_bad;       /* seal checks; entries found unstaged or staged after the seal */
++    uint64_t busy_waits, busy_bad;  /* ldv_wait_idle calls that found the entry busy (inline: must stay 0) */
++} ldf_stats;
++
++/* Appends one entry. `stage_seq` is 0 when the staging bytes are not written yet: counted (edge_bad) and the entry is still appended (the product
++ * keeps running; the [emit-bad] line shows it). Returns 0 when the table is full. */
++static inline int ldf_append(ldf_entry* cp, uint32_t* n, uint32_t cap, uint32_t src, uint32_t dst, uint32_t len, uint64_t stage_seq, ldf_stats* st)
++{
++    if (*n >= cap) return 0;
++#ifndef LDF_MUTANT_NO_EDGE   /* host-test control: an append before its fill goes unnoticed */
++    if (!stage_seq) st->edge_bad++;
++#endif
++    cp[*n].src_off = src; cp[*n].dst_off = dst; cp[*n].len = len; cp[*n].stage_seq = stage_seq;
++    (*n)++; st->appends++;
++    return 1;
++}
++/* Called by the submit before it reads n_cp, with the seq of the seal. Returns the number of bad entries. */
++static inline uint32_t ldf_seal_check(const ldf_entry* cp, uint32_t n, uint64_t seal_seq, ldf_stats* st)
++{
++    uint32_t bad = 0;
++    st->seals++;
++#ifndef LDF_MUTANT_NO_SEAL_CHECK   /* host-test control: the submit does not look at the staging sequence */
++    for (uint32_t i = 0; i < n; i++)
++        if (!cp[i].stage_seq || cp[i].stage_seq > seal_seq) bad++;
++#else
++    (void)cp; (void)n; (void)seal_seq;
++#endif
++    st->seal_bad += bad;
++    return bad;
++}
++
++/* ---- B2/M3: the busy rule ------------------------------------------------------------------------------------------------------- */
++/* `busy_seq` is the seq of the op that writes the entry's fill bytes (0 = none); `done_seq` is the highest seq whose bytes are written.
++ * Returns 1 when the entry is busy: a worker would wait here; inline the caller must not see it, so it is counted as busy_bad. */
++static inline int ldv_wait_idle(uint64_t busy_seq, uint64_t done_seq, ldf_stats* st)
++{
++#ifndef LDV_MUTANT_NO_BUSY_CHECK   /* host-test control: a drop or an invalidation of a busy entry goes unnoticed */
++    if (busy_seq && busy_seq > done_seq) { st->busy_waits++; st->busy_bad++; return 1; }
++#else
++    (void)busy_seq; (void)done_seq; (void)st;
++#endif
++    return 0;
++}
++
++#endif /* RSX_VD_SEAL_H */

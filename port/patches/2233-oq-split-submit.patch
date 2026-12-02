@@ -1,0 +1,1295 @@
+KZ3 patch 2233 (walker-plan thread-map item 2): KZ3_OQ_SPLIT=1 (default 1 = on: +1.97 fps window, 3/3 pairs; 0 = off; 2 = verify) keeps the GPU fed while a ZPASS occlusion query is open, and sums multi-segment ZPASS reports on the GPU (N-Q1). KZ3_OQ_PROBE=1 (default off) prints [oq-probe] once per second.
+
+Cause (read from the code and the s124 logs, NOT run in the game): patch 2029's no-wait submit (ld_submit_nowait_body) returns while g_oq.open, because a query split over two lists counted as two segments, which patch 2025 reports as ALWAYS. In the baseline's [top] block sink_end_impl:15829 tries 223-661 times per flip against 3.7-7.7 real chunk submits: the call site increments g_ld_unsubmitted past LD_SUBMIT_CHUNK just before the call, so the only live refusal cause there is the open query, and since the guard is retried per draw, n is the number of draws recorded late each flip (25-42 % of the groups). In KZ3 every report is CLEAR -> one proxy draw -> GET_REPORT with ZPASS counting on for the whole frame (the RE notes 1866-1870): sink_report closes the query at GET_REPORT, the next scene draw opens a new segment that stays open across hundreds of draws until the next CLEAR throws it away (segs = 0). Every query open at a chunk cut is therefore one whose count nobody reads, and a cut never falls inside a live window (the cut runs before the proxy draw records; CLEAR already closed the query). The withheld draws reach the GPU only at the next sync point (write-back, present), where the walker then waits for them.
+
+Change: rsx_oq_seg.h (new, pure) holds the segment state machine that g_oq used inline (serial, open, open_serial, segs, last_serial, plus first_serial and the mode-2 witness) and calls a backend vtable; rsx_live_draw.c supplies the D3D12 backend (BeginQuery on g.list, a one-op packet under LD_EMIT_SPLIT=1, or LDP_OP_OQ_BEGIN in the draw packet; End keeps 2223/2224's path and the ldp_oqt chunk check). Every segment begins through ld_oq_open_seg (draw path, packet path, the reopen).
+ - ld_submit_nowait_body: with a segment open, ld_oqs_split_decide -> rsx_oqs_split. Mode 0 refuses as before. Mode 1 ends the segment (cause SPLIT), sets g_oqs.reopen_pending and submits; the list reset's ld_gt_begin (after Reset and g_ld_chunk++) begins the next one at once through ld_oqs_list_start (the hook sits in ld_gt_begin so that patch 2230's ld_submit_nowait_body hunk still reverses for test_tracy_off part A) (eager: only End, Close, Execute, Reset sit between, so the host-recorded draws are covered exactly as by an unsplit query; ldp_oqt sees the Begin in the new chunk). This also unblocks the idle/park submit (rsx_live_draw_submit_pending). Mode 2 ends and begins in the same list, no submit, and leaves g_ld_unsubmitted as it is (the draws are still in the list, so a later idle submit with no segment open sends them as mode 0 would); g_oq.sg.inlist_mark notes the count and every list reset clears it (rsx_oqs_list_reset in ld_oqs_list_start). Mode 2's cadence matches mode 1's through rsx_oqs_inlist_due: the chunk cut acts only when the draws since the mark exceed LD_SUBMIT_CHUNK (segment open or not), the idle / write-back submit with a segment open splits only after new draws; otherwise it refuses as mode 0. The host test runs modes 1 and 2 on one seed and requires the same segments and report classes.
+ - Review fixes (same patch): MULTI (N-Q1) only for a window whose extra segments all came from splits (rsx_oqs_seg.win_splits == segs - 1); several segments for any other reason (a write-back / flush / ring seal, ZPASS off and on, a draw after an earlier report) stay ALWAYS as in mode 0, so a split is the only thing that changes a report's class. A failed sum pipeline (D3DCompile / root signature / PSO) drops KZ3_OQ_SPLIT to 0 at create (a split window would otherwise turn ALWAYS where mode 0 gave SINGLE). A failed mode-2 witness heap or verify readback releases both and ldq_wbegin / ldq_wend record nothing (no BeginQuery on a NULL heap).
+ - sink_report: rsx_oqs_report closes and classifies. Type 1 with more than one segment since the CLEAR (mode != 0, oldest index not reused) is MULTI: ResolveQueryData of [first, first + n) into g_oqs.segbuf (64 KB DEFAULT buffer indexed like the heap; two resolves when the range wraps), a one-thread cs_5_0 compute (root SRV segbuf, root UAV pred, 4 root constants) adds the 64-bit counts with carry into pred[slot], pred goes UAV -> COPY_SOURCE, patch 2027's readback ring copies pred[slot] (one entry per report, n_dropped policy unchanged), pred goes back to COPY_DEST (pred_copy_dest = 1, so 2025's two-state model holds). The slot state is the new OQ_PENDING_MULTI: ld_oq_before_draw / ld_oq_prepare_draw treat it as resolved (barrier to PREDICATION, then OQ_RESOLVED), rsx_live_draw_report_value and the 2172 class treat it as PENDING. The compute runs in sink_report, not at the draw: ld_oq_before_draw runs after the draw's PSO is bound. LD_SM_INVALIDATE after SetPipelineState; no heap switch; predication is not active there (cleared after each predicated draw). ALWAYS stays for other report types, a reused query index (always_reuse) and sum_fail (kept as a counter; a failed pipeline now means mode 0).
+ - Mode 2 (verify): a witness occlusion query in its own heap (1024) opens with the first segment after a CLEAR and ends at GET_REPORT, CLEAR, ZPASS off or a real submit (cut: w_cut, not compared). At each report whose witness ended whole, segbuf is copied to a verify readback buffer, the witness resolved next to it and (MULTI) pred[slot] copied; the drain (ld_rb_drain) compares CPU-summed segments, witness and GPU sum: [oq-split] mm_witness / mm_gpusum, first 8 mismatches printed.
+ - Mode != 0: pred is created with ALLOW_UNORDERED_ACCESS, plus segbuf and the sum root signature / PSO (mode 2: the witness heap and verify readback). Mode 0 creates exactly what it created before and records the same list calls.
+ - [oq-split] (info level) every 128 presents and at exit (mode != 0 only): segments, splits by site (chunk / idle / wbd / other), inlist, reopen, max_segments, multi_reports, gpu_sums, class pred/skip/always (type/reuse/multi/sum_fail), resolves, reports, verify n/mm_witness/mm_gpusum/w_cut.
+ - [oq-probe] (KZ3_OQ_PROBE=1): refusals of the no-wait submit by cause (open query / nothing unsubmitted / not ready) and site (chunk cut / other); lists per flip by kind (chunk / idle / wbd / other / flush / present) with their draw count avg/max (the withheld work); the segment span by close cause (report / clear / zpoff / flush / wbd / ring / split / other: n, draws avg/max, us avg/max); dead segments and draws (closed after the last report, thrown away by CLEAR); per-list GPU time from two TIMESTAMP queries per list (own heap, resolved at the list end, read when the list's fence passed): busy and idle ms per flip, queue latency through GetClockCalibration, the write-back list's GPU ms and the list before it. The walker's wait at the write-back fence is not repeated here ([perf-split-w] has it).
+
+Expected effect (ESTIMATE, rests on premise P2 below): withheld work 223-661 draws/flip x 8.5-10 us/draw = 2-6.6 GPU ms reaching the GPU late; the write-back wait (5.7 ms, baseline run) and gpuwait (5-6.5 ms/flip, baseline run) should shrink towards one chunk's GPU time (~1.1-1.3 ms): walker -4 to -5 ms/flip, about +2 to +3 fps from 24.4, capped by the 26-33 ms game-side floor. Guest-visible values should not change for KZ3 (the split segments are dead ones), and by construction a window no split touched gets mode 0's class and value.
+
+NOT verified: nothing here ran in the game, under Proton or on a GPU. Only host-side: rsx_oq_seg.h against a mock GPU and the RSX counter oracle (tools/smoke/test_oq_split.sh, 6 negative controls, source check) and a MinGW -fsyntax-only compile of rsx_live_draw.c with no new warnings. Open: premise gates P1 (ref_oq >= 95 % of chunk-site refusals), P2 (the write-back list holds >= 300 draws and >= 3 GPU ms; if not, the wait is GPU throughput and this item gains nothing) and P3 (long spans close by clear / wbd / flush, live report windows <= 2 draws) from one KZ3_OQ_PROBE=1 run; then one KZ3_OQ_SPLIT=2 gate run (mm_witness = mm_gpusum = 0; ASSUMPTION: D3D12 allows two overlapping occlusion queries in separate heaps and vkd3d-proton honours it: if mm_witness is systematic with mm_gpusum = 0, repeat mode 2 on native Windows); then 3 alternated A/B pairs KZ3_OQ_SPLIT=0 vs 1, probes off; pred/skip/always ratios and multi_reports must match mode 0 class for class, and LD_WB_HASH / report values must match the serial path. Mode 2 cannot test the real cross-submit split (one query cannot span two lists); the host test covers it. tools/smoke/test_cond_render.c (Proton) not run.
+
+Follow-up (same patch, amended in place): the split-witness mismatch of series 1124h. Run s124h-oq (KZ3_OQ_SPLIT=2, KZ3_OQ_PROBE=1) gave [oq-split] verify n=117643 mm_witness=586 mm_gpusum=0 with multi_reports=1724. All 8 printed mismatches are 2-segment windows of about 517k samples, about one per frame; the segment sum is above the whole witness by 49-426 samples every time, and the GPU sum equals the CPU sum. The probe's report-closed spans reach 118-129 draws, so premise P3 (live windows <= 2 draws) is false: K4 has long live windows that a chunk cut splits. mm_witness counted every compared report, single-segment windows included, so "singles are exact" was not established either.
+
+Cause reading (from vkd3d-proton libs/vkd3d/command.c at master, read on GitHub, NOT the version in the Proton build used): a D3D12 occlusion query is a "virtual" query. BeginQuery only marks it (d3d12_command_list_enable_query); the real vkCmdBeginQuery comes lazily at the next draw or render-pass begin (handle_active_queries); every render-pass end ends all active queries and the next begin takes a new Vulkan query; gather_pending_queries sums the parts at list end or resolve. Every D3D12 occlusion query is therefore already a sum of Vulkan sub-queries cut at render-pass boundaries, mode 0's single segments included. Nothing serialises overlapping queries: the whole witness and the segment query are two Vulkan occlusion queries active at once in one command buffer, which Vulkan forbids (VUID-vkCmdBeginQuery-queryPool-01922), so under Proton the witness value is undefined by spec. ASSUMPTION: the NVIDIA driver's values for two overlapping occlusion queries are close (within 0.08 % in s124h) but nothing defines them.
+
+Two flaws in the earlier decision rule: (1) a witness chained at the segment boundaries begins and ends exactly where the segments do, so a boundary that over-counts (counted into both neighbours) over-counts the chained twin by the same amount: chained == sum != whole reads as "the whole witness is wrong" in both cases; the twin also overlaps the segment query (invalid usage again). (2) Mode 2's boundary is End and Begin in one list; mode 1's is End, Close, Execute, Reset and a lazy Begin in a new command buffer with the render pass ended between. A mode-2 result cannot prove mode 1 exact, and mode 1 never has two queries open, so an overlap artefact cannot occur there.
+
+Change: verify witnesses chosen by letters after KZ3_OQ_SPLIT's digit (ld_oqs_wit_env): w the whole witness (2 alone = 2w, the s124h condition), c a chained twin per segment in its own heap (LD_OQ_N, indexed like g_oq.heap) begun right after and ended right before the segment's own BeginQuery / EndQuery inside the D3D12 primitives (ldq_begin / ldq_end direct branch, ldb_oq_begin / ldb_oq_end for the one-op and draw packets) so it follows every path, n a zero-draw null probe (Begin, End, nothing between, own heap of 1024) at every split boundary with no other query open: mode 2 in the list after End(Q_i) and before Begin(Q_i+1) (rsx_oqs_split), mode 1 in the new list after Reset, before the reopen (rsx_oqs_reopen), the real cross-list boundary. n with w or c is dropped with a log line (not a valid-usage test with a witness open); mode 1 takes only n. rsx_oq_seg.h: rsx_oqs_seg.wit (RSX_OQS_W_WHOLE / W_CHAIN / W_NULL; rsx_oqs_init gives W_WHOLE for mode 2), n_serial, nprobes, the backend's nprobe; rsx_oqs_open opens the whole witness only with W_WHOLE; rsx_oqs_tally (eq / over / under / zero-nonzero flip / max_abs / max_ppm / over and under histograms by bit length of the 64-bit difference) and rsx_oqs_verdict (the rule below). rsx_live_draw.c: a verify entry is pushed when the witness ended whole or a chained heap exists (so chained comparisons also cover windows whose witness was cut), with the report offset; the twins [first, first + n) are resolved into a chained region of the verify readback; ld_oqs_null_resolve resolves each list's probes in phase 0 of ld_oqs_submit_hook (before Close) into a null region and queues (fence, first, n) in a ring of 256 lists; ld_oqs_vdrain feeds sum/whole (sw), sum/chained (sc) and chained/whole (cw) tallies, single and multi-segment windows apart, keeps the GPU-sum check, drains the null ring, and prints up to 32 mismatches with off=, n, up to 4 per-segment values, chained= and d=. The verify readback grows to N + WN + VQ + N + NN u64 (about 74 KB more); every new heap is NULL-guarded and a failed creation releases all of them (no verify). New info-level line [oq-verify] every 128 presents and at exit: wit, the three tallies (s=eq/over/under, m=eq/over/under, max_abs, max_ppm, flip, h+ / h- histograms), gpu n / mm, null n / nz / sum / max / probes / full / stale, stale / full, verdict. [oq-split] is unchanged.
+
+Decision rule (rsx_oqs_verdict; the maintainer combines runs the same way): Proton 2n / 1n: nz > 0 is LEAK (an empty query read samples: mode 1 stays off; the End / Begin ordering is the root cause to chase); nz = 0 only rules out in-flight samples reaching a query recorded at the D3D12 boundary (necessary for the KZ3_OQ_SPLIT=0 vs 1 A/B, not sufficient: see the vkd3d reading below). Proton 2c: chained != sum is OVERLAP_UNRELIABLE (every witness figure from Proton is void). Proton 2wc: chained == sum != whole is AMBIGUOUS_NEED_NATIVE whatever the null runs say (a wrong whole witness and a segment over-count entering at vkd3d's lazy Begin give the same tallies with a clean null run); chained == whole != sum is SEG_PATH_BUG (our resolve, copy or staleness, not the driver). Native Windows 2w (overlapping queries in separate heaps are legal in D3D12): mm = 0 means the Proton mismatch is a vkd3d / Vulkan invalid-usage artefact. The guest-side check is flip = 0 in every tally: the predicate reads only zero vs nonzero.
+
+Expected effect: 0 ms (a gate, every new object is created only with the letters). Mode 1, once the switch is on, stays an ESTIMATE of about -3 to -4 ms/flip (+1.5 to +2.5 fps from 24.4, capped by the game-side floor), resting on s124h-oq's [oq-probe] line: chunk lists hold 650-760 draws on average (max 902) against the 128-draw target, the write-back list is 257-288 draws at 3.3-3.7 ms GPU, the list before it 8.1-9.1 ms GPU with 7.6-8.9 ms queue latency (P2 failed on draws, passed on ms).
+
+NOT verified (follow-up): nothing of it ran in the game, under Proton or on a GPU; only tools/smoke/test_oq_split.sh (runs 0, 1, 1n, 2w, 2c, 2wc, 2n on the mock with the Vulkan one-active-query rule in the runs without w / c, the CTL_BOUNDARY_OVER and CTL_WHOLE_UNDER model controls, 5 more header controls, the source check with 2 more mutated copies) and a MinGW -fsyntax-only compile of rsx_live_draw.c. The vkd3d reading is master, not the Proton build's version. vkd3d reading of the null probe (master, read 2026-11-24): EndQuery on a query still in the reset state (d3d12_command_list_disable_query) records vkCmdBeginQuery and vkCmdEndQuery at once, so the probe is a real empty Vulkan query at the D3D12 boundary, not zero by construction; but the next segment's own vkCmdBeginQuery is lazy (handle_active_queries: its first draw or render-pass begin), a later place in the command buffer, so a clean null run does not test the boundary the segment really begins at. rsx_oqs_verdict therefore never turns a 2wc mismatch into a whole-witness blame on a clean null run (AMBIGUOUS_NEED_NATIVE; the host test's CTL_LAZY_OVER control models exactly this case and must read AMBIGUOUS_NEED_NATIVE, as CTL_WHOLE_UNDER does). Native Windows 2w decides; the Proton build's vkd3d version was not checked against master. 2wc runs three overlapping Vulkan occlusion queries (further out of spec than s124h's two); a twin Begin on an index with an in-list resolve pending ends vkd3d's render pass (timing, not sums). The direct ldq_wbegin under LD_EMIT_SPLIT=1 was not checked. None of the new queries feed pred or the guest readback ring.
+
+Follow-up review fixes (same patch): the drain's tally feed (rsx_oqs_vfeed), the null-probe count (rsx_oqs_null_add, rsx_oqs_nullstat g_oqs.null) and the letter parsing (rsx_oqs_wit_parse) moved into rsx_oq_seg.h so the host test runs the code the runtime runs (the source check only matched the tally_add count, so a swapped or dropped feed, an uncounted nonzero probe or a lost 2 = 2w passed); a letter other than w / c / n now turns verify off with a log line (KZ3_OQ_SPLIT=2W or "2 " silently ran without the whole witness before); the verdict WHOLE_WRONG_REF and AMBIGUOUS_NEED_NULL are replaced by AMBIGUOUS_NEED_NATIVE (above).
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -2917,6 +2917,7 @@
+ static int ld_wait_fence(u64 v);
+ static int ld_wait_fence_s(int site, u64 v);   /* patch 2211: ld_wait_fence + the per-site time counter */
+ static void ld_oq_close(void);
++static void ld_oqs_seal_cause(int kind);   /* patch 2233: the close cause of the seal's ld_oq_close ([oq-probe]) */
+ /* Patch 2218 (RSX_W0_PROBES): every ld_submit_nowait() call goes through ld_submit_nowait_at, the chunk-seal probe by call site
+  * (submitted or not); off it is a plain call of the body. */
+ static void ld_submit_nowait_body(void);
+@@ -2948,6 +2949,7 @@
+ {
+     ldv_seal_begin(&g_ld_seal, kind);
+     ldv_seal_step(&g_ld_seal, LDV_STEP_OQ_CLOSE);
++    ld_oqs_seal_cause(kind);   /* patch 2233 */
+     ld_oq_close();
+ }
+ static void ld_seal_note(int kind) { g_ld_seal.n[kind]++; }   /* a seal point that always sits inside a flush: counted only */
+@@ -3563,6 +3565,10 @@
+ 
+ static void ld_oq_close(void);   /* patch 2025 */
+ static void ld_rb_stamp(u64 v);   /* patch 2027 */
++static void ld_oqs_submit_hook(int phase, u64 v);   /* patch 2233 */
++static void ld_oqs_list_start(void);   /* patch 2233 */
++static int ld_submit_chunk(void);   /* patch 2233: ld_oqs_split_decide (mode 2 cadence) */
++static int g_oqp_next_kind = -1;   /* patch 2233: the [oq-probe] kind of the list ld_flush_body submits (4 flush, 5 present) */
+ static void ld_rb_drain(void);
+ /* Patch 2029: walker split timers (RSX_PERF=1 + RSX_PERF_PROF=A,B window). */
+ #define LDW_T0(name) const long long name = rsx_perf_walk_on() ? rsx_perf_now() : 0
+@@ -3629,6 +3635,7 @@
+ }
+ static void ld_gt_begin(void)
+ {
++    ld_oqs_list_start();   /* patch 2233: KZ3_OQ_SPLIT=1's reopen after a split submit; KZ3_OQ_PROBE's list-start stamp */
+     if (g_gt.on <= 0 || g_gt.open) return;
+     if (g_gt.head + LD_GT_LIST_MAX + 2 > LD_GT_RING) g_gt.head = 0;
+     g_gt.first = g_gt.head; g_gt.n = 0; g_gt.open = 1;
+@@ -4121,6 +4128,7 @@
+  * [d3d-fail] text of each caller byte for byte ("" = flush, " (chunk)" = no-wait submit). 0 after a D3D12 failure (g.ready = 0). */
+ static int ld_submit_core(const char* sfx, u64* out_v)
+ {
++    ld_oqs_submit_hook(0, 0);   /* patch 2233: a mode-2 witness ends in its list; the probe's list-end stamp */
+     ld_gt_close();   /* patch 2052 */
+     const HRESULT close_hr = g.list->lpVtbl->Close(g.list);
+     if (FAILED(close_hr)) {
+@@ -4146,6 +4154,7 @@
+         return 0;
+     }
+     ld_rb_stamp(v);   /* patch 2027: queued report copies complete with this fence */
++    ld_oqs_submit_hook(1, v);   /* patch 2233 */
+     *out_v = v;
+     return 1;
+ }
+@@ -4155,6 +4164,7 @@
+     if (g_rsx_s7p.on) rsx_s7p_barrier(&g_rsx_s7p, RSX_S7P_CLS_CHUNK, -1);   /* patch 2204: a full flush cuts the fill stream */
+     LDW_T0(submit_t0);
+     LDS_PUSH(s_sub, RSX_SB_SUBMIT);   /* patch 2188 */
++    g_oqp_next_kind = reason == LD_FLUSH_PRESENT ? 5 : 4;   /* patch 2233: [oq-probe] list kind */
+ #if defined(YZ_PERF_PROFILE)
+     const LONGLONG flush_begin = ld_profile_qpc();
+     g_ld_profile.total.flush_reason[reason]++;
+@@ -15585,19 +15595,17 @@
+  * The CPU-visible report value in guest memory is unchanged (cellGcmSys writes
+  * "visible"). LD_COND_RENDER=0 turns the whole path off (old behaviour).
+  * ------------------------------------------------------------------------- */
++#include "rsx_oq_seg.h"   /* patch 2233 */
+ #define LD_OQ_N     8192u
+ #define LD_OQ_SLOTS 1024u
+-enum { OQ_FREE = 0, OQ_ALWAYS, OQ_NEVER, OQ_PENDING, OQ_RESOLVED };
++enum { OQ_FREE = 0, OQ_ALWAYS, OQ_NEVER, OQ_PENDING, OQ_RESOLVED, OQ_PENDING_MULTI /* patch 2233: summed into pred[slot] at the report */ };
+ static struct {
+     int on;                       /* -1 = not decided yet */
+     ID3D12QueryHeap* heap;
+     ID3D12Resource* pred;         /* LD_OQ_SLOTS x u64 */
+     int pred_copy_dest;           /* current state: 1 COPY_DEST, 0 PREDICATION */
+-    u64 serial;                   /* queries handed out */
+-    int open;                     /* a query is open in the current list */
+-    u64 open_serial;
+-    u32 segs;                     /* segments since CLEAR_REPORT_VALUE(ZPASS) */
+-    u64 last_serial;              /* the newest closed segment */
++    rsx_oqs_seg sg;               /* patch 2233: serial (queries handed out), open, open_serial, segs since CLEAR_REPORT_VALUE(ZPASS),
++                                     last_serial (newest closed segment), first_serial; rsx_oq_seg.h */
+     struct { u32 off; u8 used, state, has_val; u32 val; u64 serial, rb; } slot[LD_OQ_SLOTS];   /* val/has_val/rb: patch 2027 */
+     u64 n_pred, n_skip, n_always, n_resolve, n_reports, n_segments;
+ } g_oq = { .on = -1 };
+@@ -15658,11 +15666,341 @@
+     for (; g_rb.unsubmitted < g_rb.head; g_rb.unsubmitted++) g_rb.e[g_rb.unsubmitted % LD_RB_N].fence = v;
+ }
+ 
++/* ===========================================================================================================================
++ * KZ3 patch 2233 (walker-plan thread-map item 2): KZ3_OQ_SPLIT, keep the GPU fed while an occlusion query is open.
++ *
++ * Patch 2029's no-wait submit refused while a ZPASS query was open (a split query counted as two segments, which 2025 reported as
++ * ALWAYS). In KZ3 the open query at a chunk cut is the dead segment a scene draw opens after GET_REPORT and the next CLEAR throws away,
++ * so the cut is refused on every draw until that CLEAR and the withheld draws reach the GPU only at the next sync point.
++ * KZ3_OQ_SPLIT=1 closes the segment, submits, and opens the next one right after the list reset (rsx_oq_seg.h); a type-1 report over
++ * several segments (N-Q1: also produced today by the flush / write-back / ring-wrap cuts) is summed on the GPU into the predication
++ * slot: ResolveQueryData of [first, first + n) into g_oqs.segbuf, a one-thread compute adds the 64-bit counts into pred[slot], and the
++ * readback ring copies pred[slot] for the guest value. =2 verifies: the split happens inside the list (End + Begin, no submit) and a
++ * witness query in its own heap spans the whole CLEAR..GET_REPORT window; the drain compares the CPU-summed segments, the witness and
++ * the GPU sum ([oq-split] mm_witness / mm_gpusum). =0 is the old path: nothing is created and no list call changes. Default 1.
++ * Verify witnesses (letters after the digit): 2 = 2w (the whole witness above); c = a chained twin per segment in its own heap, begun and
++ * ended inside the segment's own Begin / End (ldq_begin / ldq_end / ldb_oq_begin / ldb_oq_end); n = a zero-draw null probe at every split
++ * boundary with no other query open (2n: in the list; 1n: in the new list after the reset), the only valid-usage test under vkd3d-proton,
++ * where the whole witness and the twin are a second active Vulkan occlusion query (VUID-vkCmdBeginQuery-queryPool-01922). [oq-verify]
++ * prints the sum/whole (sw), sum/chained (sc) and chained/whole (cw) tallies, the null probes and rsx_oqs_verdict.
++ * KZ3_OQ_PROBE=1 (default off): [oq-probe] once per second, the refusal cause by site, draws per list by kind (the withheld work), the
++ * segment span by close cause, dead segments, and per-list GPU time from two TIMESTAMP queries per list (busy, idle gaps, the write-back
++ * list and the list before it, queue latency through GetClockCalibration).
++ * ======================================================================================================================== */
++enum { OQS_SITE_CHUNK, OQS_SITE_IDLE, OQS_SITE_WBD, OQS_SITE_OTHER, OQS_SITES };
++enum { OQP_K_CHUNK, OQP_K_IDLE, OQP_K_WBD, OQP_K_OTHER, OQP_K_FLUSH, OQP_K_PRESENT, OQP_K_N };
++#define LD_OQS_WN 1024u    /* witness queries (mode 2) */
++#define LD_OQS_VQ 256u     /* verify entries in flight (mode 2) */
++#define LD_OQS_NN 1024u    /* null-probe queries (W_NULL) */
++#define LD_OQS_NL 256u     /* lists with null probes in flight (W_NULL) */
++/* vrb layout (u64 entries): segments by query index, witness by its index, GPU sums by verify entry, chained twins by query index,
++ * null probes by their index */
++#define LD_OQS_V_WIT   (LD_OQ_N)
++#define LD_OQS_V_GSUM  (LD_OQ_N + LD_OQS_WN)
++#define LD_OQS_V_CHAIN (LD_OQ_N + LD_OQS_WN + LD_OQS_VQ)
++#define LD_OQS_V_NULL  (LD_OQ_N + LD_OQS_WN + LD_OQS_VQ + LD_OQ_N)
++#define LD_OQS_V_END   (LD_OQ_N + LD_OQS_WN + LD_OQS_VQ + LD_OQ_N + LD_OQS_NN)
++#define LDQP_L    512u     /* timestamped lists in flight (probe) */
++static struct {
++    int mode, probe, reopen_pending;
++    const char* fn;                         /* the ld_submit_nowait() call site of the running body (ld_submit_nowait_at) */
++    int seal_cause;                         /* close cause of the next ld_oq_close() (ld_seal) */
++    ID3D12Resource* segbuf; int segbuf_read;   /* LD_OQ_N x u64 by query index; 1 = NON_PIXEL_SHADER_RESOURCE | COPY_SOURCE */
++    ID3D12RootSignature* sum_rs; ID3D12PipelineState* sum_pso;
++    unsigned long long split_site[OQS_SITES], max_segments, multi_reports, gpu_sums, always_type, always_reuse, always_multi, sum_fail;
++    unsigned presents;
++    /* mode 2 */
++    ID3D12QueryHeap* wheap; ID3D12Resource* vrb; const volatile u64* vmap;   /* vrb: LD_OQS_V_* layout above */
++    struct { u64 fence, first, wser; u32 n, off; int gq, has_w, has_c; } vq[LD_OQS_VQ];
++    u64 vhead, vtail, vunsub;
++    unsigned long long vn, mm_witness, mm_gpusum, v_full, v_stale, v_printed;
++    /* verify witnesses (KZ3_OQ_SPLIT=2[w|c|n] / 1n): cheap = the chained twin per segment (indexed like g_oq.heap), nheap = null probes */
++    ID3D12QueryHeap* cheap; ID3D12QueryHeap* nheap;
++    rsx_oqs_tally t_sw[3], t_sc[3], t_cw[3];   /* [0] single-segment windows, [1] multi, [2] all */
++    struct { u64 fence, first; u32 n; } nl[LD_OQS_NL];   /* the null probes [first, first + n) of one list, resolved before its Close */
++    u64 nl_head, nl_tail, nl_unsub, nfirst_list;
++    rsx_oqs_nullstat null;   /* rsx_oqs_null_add: n / nz / sum / max of the null probes read back */
++    unsigned long long null_full, null_stale, verify_prints;
++} g_oqs;
++static struct {
++    /* refusals of the no-wait submit: [oq / none / notready][chunk site / other] */
++    unsigned long long ref[3][2];
++    /* lists by kind: count, draws sum, draws max (the work a list holds when it reaches the queue) */
++    int kind; u32 list_draws;
++    unsigned long long lists[OQP_K_N], ldraws[OQP_K_N], ldraws_max[OQP_K_N];
++    /* segment span by close cause */
++    long long seg_t0;
++    unsigned long long sp_n[RSX_OQS_C_N], sp_draws[RSX_OQS_C_N], sp_draws_max[RSX_OQS_C_N], sp_us[RSX_OQS_C_N], sp_us_max[RSX_OQS_C_N];
++    unsigned long long pend_segs, pend_draws, dead_segs, dead_draws;
++    /* per-list GPU time */
++    ID3D12QueryHeap* th; ID3D12Resource* trb; const volatile u64* tmap; u64 gfreq;
++    int lopen; u64 lhead, ltail, lunsub;
++    struct { u64 fence; long long exec; u32 draws; u8 kind; } L[LDQP_L];
++    u64 prev_end; double last_ms; u64 cal_gpu; long long cal_cpu; double qpc_per_tick, qpc_ms;
++    double busy_ms, idle_ms, wbd_ms, wbd_ms_max, wbd_prev_ms, lat_ms, wbd_lat_ms; unsigned long long gl, wbd_n, dropped;
++    long long t_last; u32 f_last;
++} g_oqp;
++static const rsx_oqs_be* ld_oqbe(void* u);   /* the D3D12 backend of rsx_oq_seg.h (after ld_oq_close's tracker) */
++
++static int ld_oqs_site(const char* fn)
++{
++    if (!fn) return OQS_SITE_OTHER;
++    if (!strcmp(fn, "sink_end_impl")) return OQS_SITE_CHUNK;
++    if (!strcmp(fn, "rsx_live_draw_submit_pending")) return OQS_SITE_IDLE;
++    if (!strcmp(fn, "ld_wbd_chunk")) return OQS_SITE_WBD;
++    return OQS_SITE_OTHER;
++}
++/* ld_seal's kind as a close cause */
++static void ld_oqs_seal_cause(int kind)
++{
++    g_oqs.seal_cause = kind == LDV_SEAL_WBD_CHUNK ? RSX_OQS_C_WBD
++                     : (kind == LDV_SEAL_RM_WRAP || kind == LDV_SEAL_SMP_WRAP) ? RSX_OQS_C_RING : RSX_OQS_C_FLUSH;
++}
++/* [oq-probe]: the no-wait submit returned without submitting. cause 0 open query, 1 nothing unsubmitted, 2 not ready */
++static void ld_oqp_refuse(int cause) { g_oqp.ref[cause][ld_oqs_site(g_oqs.fn) == OQS_SITE_CHUNK ? 0 : 1]++; }
++
++/* Mode 2: the verify entries complete with the fence of the next submit; compare when it passed. Never waits. Each entry compares the
++ * CPU-summed segments with the whole witness (has_w), the chained twins (has_c) and the GPU sum (gq); the tallies split single (n == 1)
++ * and multi-segment windows. Then the null probes of the lists whose fence passed (W_NULL; mode 2 in the list, mode 1 across lists). */
++static void ld_oqs_vdrain(void)
++{
++    if (!g_oqs.vmap) return;
++    if (g_oqs.vtail == g_oqs.vunsub && g_oqs.nl_tail == g_oqs.nl_unsub) return;
++    const u64 done = g.fence->lpVtbl->GetCompletedValue(g.fence);
++    while (g_oqs.vtail < g_oqs.vunsub) {
++        const u32 k = (u32)(g_oqs.vtail % LD_OQS_VQ);
++        if (g_oqs.vq[k].fence > done) break;
++        g_oqs.vtail++;
++        const int hw = g_oqs.vq[k].has_w, hc = g_oqs.vq[k].has_c;
++        if (g_oq.sg.serial - g_oqs.vq[k].first > LD_OQ_N || (hw && g_oq.sg.w_serial - g_oqs.vq[k].wser > LD_OQS_WN)) { g_oqs.v_stale++; continue; }   /* copies overwritten since (segments and chained twins share the index) */
++        u64 cpu = 0, ch = 0;
++        for (u32 j = 0; j < g_oqs.vq[k].n; j++) {
++            cpu += g_oqs.vmap[(g_oqs.vq[k].first + j) % LD_OQ_N];
++            if (hc) ch += g_oqs.vmap[LD_OQS_V_CHAIN + (g_oqs.vq[k].first + j) % LD_OQ_N];
++        }
++        const u64 w = hw ? g_oqs.vmap[LD_OQS_V_WIT + g_oqs.vq[k].wser % LD_OQS_WN] : cpu;
++        const u64 gs = g_oqs.vq[k].gq ? g_oqs.vmap[LD_OQS_V_GSUM + k] : cpu;
++        const int m = g_oqs.vq[k].n > 1u;
++        g_oqs.vn++;
++        rsx_oqs_vfeed(g_oqs.t_sw, g_oqs.t_sc, g_oqs.t_cw, m, hw, hc, cpu, ch, w);   /* rsx_oq_seg.h: the feed the host test runs */
++        const int bad_w = hw && w != cpu, bad_c = hc && ch != cpu, bad_g = gs != cpu;
++        g_oqs.mm_witness += (unsigned long long)bad_w; g_oqs.mm_gpusum += (unsigned long long)bad_g;
++        if ((bad_w || bad_c || bad_g) && g_oqs.v_printed++ < 32) {   /* off: the game's report (the RE notes: what it does with the value) */
++            char sv[96]; int o = 0; sv[0] = 0;
++            for (u32 j = 0; j < g_oqs.vq[k].n && j < 4u && o < (int)sizeof sv; j++)
++                o += snprintf(sv + o, sizeof sv - (size_t)o, "%s%llu", j ? "," : "", (unsigned long long)g_oqs.vmap[(g_oqs.vq[k].first + j) % LD_OQ_N]);
++            const long long d = (long long)(cpu - (hw ? w : hc ? ch : gs));
++            fprintf(stderr, "[oq-split] verify mismatch: off=0x%06x segments %llu+%u [%s%s] sum=%llu witness=%s%llu chained=%s%llu gpu_sum=%llu d=%lld%s\n",
++                    g_oqs.vq[k].off, (unsigned long long)g_oqs.vq[k].first, g_oqs.vq[k].n, sv, g_oqs.vq[k].n > 4u ? ",..." : "",
++                    (unsigned long long)cpu, hw ? "" : "-", (unsigned long long)(hw ? w : 0u), hc ? "" : "-", (unsigned long long)(hc ? ch : 0u),
++                    (unsigned long long)gs, d, g_oqs.vq[k].gq ? "" : " (single: no gpu sum)");
++        }
++    }
++    while (g_oqs.nl_tail < g_oqs.nl_unsub) {   /* W_NULL: every probe should read exactly 0 */
++        const u32 k = (u32)(g_oqs.nl_tail % LD_OQS_NL);
++        if (g_oqs.nl[k].fence > done) break;
++        g_oqs.nl_tail++;
++        if (g_oq.sg.n_serial - g_oqs.nl[k].first > LD_OQS_NN) { g_oqs.null_stale += g_oqs.nl[k].n; continue; }   /* resolved copies overwritten since */
++        for (u32 j = 0; j < g_oqs.nl[k].n; j++) {
++            const u64 x = g_oqs.vmap[LD_OQS_V_NULL + (g_oqs.nl[k].first + j) % LD_OQS_NN];
++            rsx_oqs_null_add(&g_oqs.null, x);
++        }
++    }
++}
++
++/* W_NULL: resolve the null probes recorded in this list, [nfirst_list, n_serial), into vrb (two resolves when the range wraps the heap)
++ * and queue one entry stamped with the list's fence. A full ring or more probes than the heap holds are counted, never waited for. */
++static void ld_oqs_null_resolve(void)
++{
++    if (!g_oqs.nheap || !g_oqs.vmap) return;
++    u64 first = g_oqs.nfirst_list; const u64 end = g_oq.sg.n_serial;
++    g_oqs.nfirst_list = end;
++    if (end == first) return;
++    if (end - first > LD_OQS_NN) { g_oqs.null_stale += end - first - LD_OQS_NN; first = end - LD_OQS_NN; }   /* overwritten in this list */
++    if (g_oqs.nl_head - g_oqs.nl_tail >= LD_OQS_NL) { g_oqs.null_full += end - first; return; }
++    const u32 n = (u32)(end - first), a = (u32)(first % LD_OQS_NN), n1 = n <= LD_OQS_NN - a ? n : LD_OQS_NN - a;
++    g.list->lpVtbl->ResolveQueryData(g.list, g_oqs.nheap, D3D12_QUERY_TYPE_OCCLUSION, a, n1, g_oqs.vrb, (UINT64)(LD_OQS_V_NULL + a) * 8u);
++    if (n1 < n) g.list->lpVtbl->ResolveQueryData(g.list, g_oqs.nheap, D3D12_QUERY_TYPE_OCCLUSION, 0, n - n1, g_oqs.vrb, (UINT64)LD_OQS_V_NULL * 8u);
++    const u32 k = (u32)(g_oqs.nl_head++ % LD_OQS_NL);
++    g_oqs.nl[k].fence = ~0ull; g_oqs.nl[k].first = first; g_oqs.nl[k].n = n;
++}
++
++/* ld_submit_core: phase 0 before the timestamp close and Close (a witness still open is cut: a query ends in its list; the probe's
++ * list-end stamp), phase 1 after Signal(v) (stamps). */
++static void ld_oqs_submit_hook(int phase, u64 v)
++{
++    if (!g_oqs.mode && !g_oqs.probe) return;
++    if (phase == 0) {
++        if (g_oq.sg.w_open) rsx_oqs_close(&g_oq.sg, ld_oqbe(NULL), RSX_OQS_C_OTHER);
++        ld_oqs_null_resolve();   /* W_NULL: this list's probes into vrb, before Close */
++        if (!g_oqs.probe) return;
++        const int kd = g_oqp_next_kind >= 0 ? g_oqp_next_kind : g_oqp.kind; g_oqp_next_kind = -1;
++        g_oqp.lists[kd]++; g_oqp.ldraws[kd] += g_oqp.list_draws;
++        if (g_oqp.list_draws > g_oqp.ldraws_max[kd]) g_oqp.ldraws_max[kd] = g_oqp.list_draws;
++        if (g_oqp.th && g_oqp.lopen) {
++            const u32 k = (u32)(g_oqp.lhead % LDQP_L);
++            g.list->lpVtbl->EndQuery(g.list, g_oqp.th, D3D12_QUERY_TYPE_TIMESTAMP, k * 2u + 1u);
++            g.list->lpVtbl->ResolveQueryData(g.list, g_oqp.th, D3D12_QUERY_TYPE_TIMESTAMP, k * 2u, 2, g_oqp.trb, (u64)k * 16u);
++            g_oqp.L[k].draws = g_oqp.list_draws; g_oqp.L[k].kind = (u8)kd; g_oqp.L[k].fence = 0;
++            g_oqp.lhead++; g_oqp.lopen = 0;
++        }
++        g_oqp.list_draws = 0; g_oqp.kind = OQP_K_OTHER;
++        return;
++    }
++    for (; g_oqs.vunsub < g_oqs.vhead; g_oqs.vunsub++) g_oqs.vq[g_oqs.vunsub % LD_OQS_VQ].fence = v;
++    for (; g_oqs.nl_unsub < g_oqs.nl_head; g_oqs.nl_unsub++) g_oqs.nl[g_oqs.nl_unsub % LD_OQS_NL].fence = v;   /* W_NULL */
++    if (g_oqp.th) {
++        const long long now = rsx_perf_now();
++        for (; g_oqp.lunsub < g_oqp.lhead; g_oqp.lunsub++) { g_oqp.L[g_oqp.lunsub % LDQP_L].fence = v; g_oqp.L[g_oqp.lunsub % LDQP_L].exec = now; }
++    }
++}
++static void ld_oqs_reopen(void);
++/* the probe's list-start stamp */
++static void ld_oqp_list_begin(void)
++{
++    if (!g_oqp.th || g_oqp.lopen) return;
++    if (g_oqp.lhead - g_oqp.ltail >= LDQP_L) { g_oqp.dropped++; return; }
++    g.list->lpVtbl->EndQuery(g.list, g_oqp.th, D3D12_QUERY_TYPE_TIMESTAMP, (u32)(g_oqp.lhead % LDQP_L) * 2u);
++    g_oqp.lopen = 1;
++}
++/* ld_gt_begin (every list reset calls it, right after g_ld_chunk++): the probe's start stamp, then mode 1's pending reopen */
++static void ld_oqs_list_start(void)
++{
++    if (__builtin_expect(!g_oqs.mode && !g_oqs.probe, 1)) return;
++    ld_oqp_list_begin();
++    rsx_oqs_list_reset(&g_oq.sg);   /* mode 2: nothing unsubmitted since an in-list split any more */
++    if (g_oqs.reopen_pending) { g_oqs.reopen_pending = 0; ld_oqs_reopen(); }
++}
++static void ld_oqp_gpu_drain(void)
++{
++    if (!g_oqp.th || g_oqp.ltail == g_oqp.lunsub) return;
++    const u64 done = g.fence->lpVtbl->GetCompletedValue(g.fence);
++    while (g_oqp.ltail < g_oqp.lunsub) {
++        const u32 k = (u32)(g_oqp.ltail % LDQP_L);
++        if (g_oqp.L[k].fence > done) break;
++        g_oqp.ltail++;
++        const u64 s = g_oqp.tmap[k * 2u], e = g_oqp.tmap[k * 2u + 1u];
++        if (e < s) continue;
++        const double ms = (double)(e - s) * 1000.0 / (double)g_oqp.gfreq;
++        g_oqp.busy_ms += ms; g_oqp.gl++;
++        if (g_oqp.prev_end && s > g_oqp.prev_end) g_oqp.idle_ms += (double)(s - g_oqp.prev_end) * 1000.0 / (double)g_oqp.gfreq;
++        g_oqp.prev_end = e;
++        double lat = 0.0;
++        if (g_oqp.cal_gpu) {   /* GPU start on the QPC clock minus the CPU Execute time */
++            const double start_qpc = (double)g_oqp.cal_cpu + ((double)s - (double)g_oqp.cal_gpu) * g_oqp.qpc_per_tick;
++            lat = (start_qpc - (double)g_oqp.L[k].exec) * g_oqp.qpc_ms;
++            g_oqp.lat_ms += lat;
++        }
++        if (g_oqp.L[k].kind == OQP_K_WBD) {
++            g_oqp.wbd_n++; g_oqp.wbd_ms += ms; if (ms > g_oqp.wbd_ms_max) g_oqp.wbd_ms_max = ms;
++            g_oqp.wbd_prev_ms += g_oqp.last_ms; g_oqp.wbd_lat_ms += lat;
++        }
++        g_oqp.last_ms = ms;
++    }
++}
++static void ld_oqs_print_split(const char* when)
++{
++    const rsx_oqs_seg* s = &g_oq.sg;
++    fprintf(stderr, "[oq-split] %smode=%d segments=%llu splits=%llu (chunk=%llu idle=%llu wbd=%llu other=%llu) inlist=%llu reopen=%llu max_segments=%llu "
++            "multi_reports=%llu gpu_sums=%llu | class pred=%llu skip=%llu always=%llu (type=%llu reuse=%llu multi=%llu sum_fail=%llu) resolves=%llu "
++            "reports=%llu | verify n=%llu mm_witness=%llu mm_gpusum=%llu w_cut=%llu full=%llu stale=%llu\n", when, s->mode,
++            (unsigned long long)s->n_segments, (unsigned long long)s->splits, g_oqs.split_site[OQS_SITE_CHUNK], g_oqs.split_site[OQS_SITE_IDLE],
++            g_oqs.split_site[OQS_SITE_WBD], g_oqs.split_site[OQS_SITE_OTHER], (unsigned long long)s->inlist, (unsigned long long)s->reopen,
++            g_oqs.max_segments, g_oqs.multi_reports, g_oqs.gpu_sums, (unsigned long long)g_oq.n_pred, (unsigned long long)g_oq.n_skip,
++            (unsigned long long)g_oq.n_always, g_oqs.always_type, g_oqs.always_reuse, g_oqs.always_multi, g_oqs.sum_fail,
++            (unsigned long long)g_oq.n_resolve, (unsigned long long)g_oq.n_reports, g_oqs.vn, g_oqs.mm_witness, g_oqs.mm_gpusum,
++            (unsigned long long)s->w_cut, g_oqs.v_full, g_oqs.v_stale);
++}
++/* [oq-verify] (KZ3_OQ_SPLIT=2[w|c|n] / 1n): the tallies and the decision rule's verdict (rsx_oqs_verdict) */
++static int ld_oqs_tally_str(char* b, size_t cap, const char* name, const rsx_oqs_tally* t)
++{
++    int o = snprintf(b, cap, " | %s s=%llu/%llu/%llu m=%llu/%llu/%llu max_abs=%llu max_ppm=%llu flip=%llu", name,
++                     (unsigned long long)t[0].eq, (unsigned long long)t[0].over, (unsigned long long)t[0].under,
++                     (unsigned long long)t[1].eq, (unsigned long long)t[1].over, (unsigned long long)t[1].under,
++                     (unsigned long long)t[2].max_abs, (unsigned long long)t[2].max_ppm, (unsigned long long)t[2].flip);
++    for (int h = 0; h < 2 && o < (int)cap; h++) {
++        o += snprintf(b + o, cap - (size_t)o, " h%c=[", h ? '-' : '+');
++        for (int k = 1; k < RSX_OQS_HB && o < (int)cap; k++) o += snprintf(b + o, cap - (size_t)o, "%s%llu", k > 1 ? "," : "", (unsigned long long)t[2].hist[h][k]);
++        if (o < (int)cap) o += snprintf(b + o, cap - (size_t)o, "]");
++    }
++    return o < (int)cap ? o : (int)cap - 1;
++}
++static void ld_oqs_print_verify(const char* when)
++{
++    const int wt = g_oq.sg.wit;
++    char b[1536]; int o = 0;
++    o += ld_oqs_tally_str(b + o, sizeof b - (size_t)o, "sw", g_oqs.t_sw);
++    o += ld_oqs_tally_str(b + o, sizeof b - (size_t)o, "sc", g_oqs.t_sc);
++    o += ld_oqs_tally_str(b + o, sizeof b - (size_t)o, "cw", g_oqs.t_cw);
++    (void)o;
++    const int v = rsx_oqs_verdict(&g_oqs.t_sw[2], &g_oqs.t_sc[2], &g_oqs.t_cw[2], g_oqs.null.n, g_oqs.null.nz);
++    fprintf(stderr, "[oq-verify] %smode=%d wit=%s%s%s%s%s | gpu n=%llu mm=%llu | null n=%llu nz=%llu sum=%llu max=%llu probes=%llu full=%llu stale=%llu "
++            "| stale=%llu full=%llu | verdict=%s\n", when, g_oq.sg.mode, wt & RSX_OQS_W_WHOLE ? "w" : "", wt & RSX_OQS_W_CHAIN ? "c" : "",
++            wt & RSX_OQS_W_NULL ? "n" : "", wt ? "" : "-", b, g_oqs.vn, g_oqs.mm_gpusum, (unsigned long long)g_oqs.null.n,
++            (unsigned long long)g_oqs.null.nz, (unsigned long long)g_oqs.null.sum, (unsigned long long)g_oqs.null.max, (unsigned long long)g_oq.sg.nprobes, g_oqs.null_full, g_oqs.null_stale, g_oqs.v_stale, g_oqs.v_full,
++            rsx_oqs_verdict_name(v));
++}
++static void ld_oqp_print(long long now)
++{
++    static const char* cn[RSX_OQS_C_N] = { "report", "clear", "zpoff", "flush", "wbd", "ring", "split", "other" };
++    static const char* kn[OQP_K_N] = { "chunk", "idle", "wbd", "other", "flush", "present" };
++    const u32 fl = g_ld_frames - g_oqp.f_last; const double f = fl ? (double)fl : 1.0;
++    char sp[768]; int o = 0;
++    for (int c = 0; c < RSX_OQS_C_N; c++) {
++        if (!g_oqp.sp_n[c]) continue;
++        const double n = (double)g_oqp.sp_n[c];
++        o += snprintf(sp + o, sizeof sp - (size_t)o, " %s=%.1f/%.1f/%llu/%.0f/%llu", cn[c], n / f, (double)g_oqp.sp_draws[c] / n,
++                      g_oqp.sp_draws_max[c], (double)g_oqp.sp_us[c] / n, g_oqp.sp_us_max[c]);
++        if (o >= (int)sizeof sp) { o = (int)sizeof sp - 1; break; }
++    }
++    sp[o] = 0;
++    char ls[512]; int q = 0;
++    for (int k = 0; k < OQP_K_N; k++) {
++        if (!g_oqp.lists[k]) continue;
++        q += snprintf(ls + q, sizeof ls - (size_t)q, " %s=%.1f/%.0f/%llu", kn[k], (double)g_oqp.lists[k] / f,
++                      (double)g_oqp.ldraws[k] / (double)g_oqp.lists[k], g_oqp.ldraws_max[k]);
++        if (q >= (int)sizeof ls) { q = (int)sizeof ls - 1; break; }
++    }
++    ls[q] = 0;
++    fprintf(stderr, "[oq-probe] flips=%u | refuse/flip oq chunk=%.1f other=%.1f none chunk=%.1f other=%.1f notready=%.1f | lists/flip/draws_avg/draws_max%s "
++            "| span cause=n/flip/draws_avg/draws_max/us_avg/us_max%s | dead segs/flip=%.1f draws/flip=%.1f "
++            "| gpu lists=%llu busy_ms/flip=%.2f idle_ms/flip=%.2f lat_ms_avg=%.2f wbd n/flip=%.1f ms_avg=%.2f ms_max=%.2f prev_ms_avg=%.2f lat_ms_avg=%.2f dropped=%llu\n",
++            fl, (double)g_oqp.ref[0][0] / f, (double)g_oqp.ref[0][1] / f, (double)g_oqp.ref[1][0] / f, (double)g_oqp.ref[1][1] / f,
++            (double)(g_oqp.ref[2][0] + g_oqp.ref[2][1]) / f, ls, sp, (double)g_oqp.dead_segs / f, (double)g_oqp.dead_draws / f,
++            g_oqp.gl, g_oqp.busy_ms / f, g_oqp.idle_ms / f, g_oqp.gl ? g_oqp.lat_ms / (double)g_oqp.gl : 0.0, (double)g_oqp.wbd_n / f,
++            g_oqp.wbd_n ? g_oqp.wbd_ms / (double)g_oqp.wbd_n : 0.0, g_oqp.wbd_ms_max, g_oqp.wbd_n ? g_oqp.wbd_prev_ms / (double)g_oqp.wbd_n : 0.0,
++            g_oqp.wbd_n ? g_oqp.wbd_lat_ms / (double)g_oqp.wbd_n : 0.0, g_oqp.dropped);
++    memset(g_oqp.ref, 0, sizeof g_oqp.ref);
++    memset(g_oqp.lists, 0, sizeof g_oqp.lists); memset(g_oqp.ldraws, 0, sizeof g_oqp.ldraws); memset(g_oqp.ldraws_max, 0, sizeof g_oqp.ldraws_max);
++    memset(g_oqp.sp_n, 0, sizeof g_oqp.sp_n); memset(g_oqp.sp_draws, 0, sizeof g_oqp.sp_draws); memset(g_oqp.sp_draws_max, 0, sizeof g_oqp.sp_draws_max);
++    memset(g_oqp.sp_us, 0, sizeof g_oqp.sp_us); memset(g_oqp.sp_us_max, 0, sizeof g_oqp.sp_us_max);
++    g_oqp.dead_segs = g_oqp.dead_draws = 0;
++    g_oqp.busy_ms = g_oqp.idle_ms = g_oqp.wbd_ms = g_oqp.wbd_ms_max = g_oqp.wbd_prev_ms = g_oqp.lat_ms = g_oqp.wbd_lat_ms = 0.0;
++    g_oqp.gl = g_oqp.wbd_n = 0;
++    g_oqp.t_last = now; g_oqp.f_last = g_ld_frames;
++    if (g_oqp.th) {   /* GPU ticks -> QPC for the next window's latencies */
++        UINT64 gt = 0, ct = 0;
++        if (SUCCEEDED(g.queue->lpVtbl->GetClockCalibration(g.queue, &gt, &ct))) { g_oqp.cal_gpu = gt; g_oqp.cal_cpu = (long long)ct; }
++    }
++}
++/* ld_present_body: [oq-split] every 128 presents (mode != 0), [oq-probe] once per second (probe on). */
++static void ld_oqs_present_tick(void)
++{
++    if (__builtin_expect(!g_oqs.mode && !g_oqs.probe, 1)) return;
++    if (g_oqs.mode && (++g_oqs.presents % 128u) == 0) { ld_oqs_print_split(""); if (g_oq.sg.wit) ld_oqs_print_verify(""); }
++    if (!g_oqs.probe) return;
++    ld_oqp_gpu_drain();
++    const long long now = rsx_perf_now();
++    if (!g_oqp.t_last) { g_oqp.t_last = now; g_oqp.f_last = g_ld_frames; return; }
++    if ((double)(now - g_oqp.t_last) * g_oqp.qpc_ms >= 1000.0) ld_oqp_print(now);
++}
++
+ static int ld_oq_slot(u32 off, int create);
+ static const u8* guest_ptr(u32 location, u32 offset, u32 min_bytes);
+ /* Copy finished counts into the guest reports. Never waits. */
+ static void ld_rb_drain(void)
+ {
++    ld_oqs_vdrain();   /* patch 2233: mode 2 verify entries */
+     if (g_rb.on != 1 || g_rb.tail == g_rb.unsubmitted) return;
+     const u64 done = g.fence->lpVtbl->GetCompletedValue(g.fence);
+     while (g_rb.tail < g_rb.unsubmitted) {
+@@ -15691,12 +16029,13 @@
+     const int i = ld_oq_slot(off & 0xFFFFFFu, 0);
+     if (__builtin_expect(g_rsx_fp_on, 0)) {   /* patch 2172: class + the state-lag model, see rsx_front_probe.h */
+         const int cls = i < 0 ? RSX_FP_RC_DFLT : g_oq.slot[i].state == OQ_NEVER ? RSX_FP_RC_NEVER
+-                      : g_oq.slot[i].state != OQ_PENDING ? RSX_FP_RC_DFLT : g_oq.slot[i].has_val ? RSX_FP_RC_VAL : RSX_FP_RC_NOVAL;
++                      : (g_oq.slot[i].state != OQ_PENDING && g_oq.slot[i].state != OQ_PENDING_MULTI) ? RSX_FP_RC_DFLT   /* 2233 */
++                      : g_oq.slot[i].has_val ? RSX_FP_RC_VAL : RSX_FP_RC_NOVAL;
+         rsx_fp_report(g_rsx_fp, cls, i, off & 0xFFFFFFu, i < 0 ? 0 : g_oq.slot[i].state, i < 0 ? 0 : g_oq.slot[i].has_val);
+     }
+     if (i < 0) return dflt;
+     if (g_oq.slot[i].state == OQ_NEVER) { g_rb.n_never++; return 0u; }
+-    if (g_oq.slot[i].state != OQ_PENDING) return dflt;
++    if (g_oq.slot[i].state != OQ_PENDING && g_oq.slot[i].state != OQ_PENDING_MULTI) return dflt;   /* patch 2233: a summed report too */
+     if (g_oq.slot[i].rb) { g_rb.e[(g_oq.slot[i].rb - 1u) % LD_RB_N].guest = 1; g_oq.slot[i].rb = 0; }
+     if (!g_oq.slot[i].has_val) return dflt;
+     g_rb.n_walk_last++;
+@@ -15709,6 +16048,139 @@
+     out[3] = g_rb.n_dropped; out[4] = g_rb.n_never; out[5] = g_rb.n_walk_last;
+ }
+ 
++/* Patch 2233: KZ3_OQ_SPLIT (0 off, 1 split, 2 verify). Default 1 (unset = split on; =0 turns it off): default-on per the
++ * 2026-11-24 A/B (1124l: +1.97 fps window, 3/3 pairs). */
++static int ld_oqs_mode_env(void)
++{
++    const char* e = getenv("KZ3_OQ_SPLIT");
++    if (!e) return 1;
++    return (e[0] == '0') ? 0 : (e[0] == '2') ? 2 : 1;   /* "" and unknown values keep the default (1), like LD_TEX_CLEAN */
++}
++/* Patch 2233: the verify witnesses, the letters after KZ3_OQ_SPLIT's digit (rsx_oqs_wit_parse: w whole, c chained, n null; 2 alone =
++ * 2w; mode 1 takes n only; n with w / c dropped; any other letter: no verify). This only logs what the parser dropped. */
++static int ld_oqs_wit_env(int mode)
++{
++    const char* e = getenv("KZ3_OQ_SPLIT");
++    int note = 0;
++    const int wt = rsx_oqs_wit_parse(mode, e, &note);
++    if (note & RSX_OQS_WN_BAD)
++        fprintf(stderr, "[oq-split] KZ3_OQ_SPLIT=%s: unknown witness letter (only w, c, n after the digit): verify OFF for this run\n", e);
++    if (note & RSX_OQS_WN_MODE1)
++        fprintf(stderr, "[oq-split] KZ3_OQ_SPLIT=%s: mode 1 takes only 'n' (a witness cannot span a submit); w / c dropped\n", e);
++    if (note & RSX_OQS_WN_NDROP)
++        fprintf(stderr, "[oq-split] KZ3_OQ_SPLIT=%s: 'n' dropped: a null probe with a witness open is not a valid-usage test (run 2n / 1n on its own)\n", e);
++    return wt;
++}
++/* Patch 2233: what mode 1/2 and the probe need; mode 0 without the probe creates nothing. Failures are logged and fall back (no sum
++ * pipeline: a multi-segment report stays ALWAYS, counted sum_fail; no witness heap: no verify; no timestamp heap: no GPU figures). */
++static void ld_oqs_create(int mode)
++{
++    g_oqs.mode = mode;
++    { const char* e = getenv("KZ3_OQ_PROBE"); g_oqs.probe = e && e[0] == '1'; }
++    if (mode) {
++        D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
++        D3D12_RESOURCE_DESC bd = {0};
++        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = (UINT64)LD_OQ_N * 8u;
++        bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
++        bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
++        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++        static const char src[] =
++            "ByteAddressBuffer segs : register(t0);\n"
++            "RWByteAddressBuffer pred : register(u0);\n"
++            "cbuffer c : register(b0) { uint first; uint n; uint nq; uint slot; };\n"
++            "[numthreads(1, 1, 1)]\n"
++            "void main() {\n"
++            "    uint lo = 0, hi = 0;\n"
++            "    for (uint k = 0; k < n; k++) {\n"
++            "        uint2 v = segs.Load2(((first + k) % nq) * 8);\n"
++            "        uint s = lo + v.x;\n"
++            "        hi += v.y + (s < lo ? 1u : 0u);\n"
++            "        lo = s;\n"
++            "    }\n"
++            "    pred.Store2(slot * 8, uint2(lo, hi));\n"
++            "}\n";
++        D3D12_ROOT_PARAMETER rp[3]; memset(rp, 0, sizeof rp);
++        rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; rp[0].Descriptor.ShaderRegister = 0;
++        rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; rp[1].Descriptor.ShaderRegister = 0;
++        rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; rp[2].Constants.ShaderRegister = 0; rp[2].Constants.Num32BitValues = 4;
++        for (int k = 0; k < 3; k++) rp[k].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++        D3D12_ROOT_SIGNATURE_DESC rd = {0}; rd.NumParameters = 3; rd.pParameters = rp;
++        ID3DBlob* sig = NULL; ID3DBlob* err = NULL; ID3DBlob* cs = NULL;
++        HRESULT hr = g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
++                                                            &IID_ID3D12Resource, (void**)&g_oqs.segbuf);
++        if (SUCCEEDED(hr)) hr = D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
++        if (SUCCEEDED(hr)) hr = g.dev->lpVtbl->CreateRootSignature(g.dev, 0, sig->lpVtbl->GetBufferPointer(sig), sig->lpVtbl->GetBufferSize(sig),
++                                                                    &IID_ID3D12RootSignature, (void**)&g_oqs.sum_rs);
++        if (err) { err->lpVtbl->Release(err); err = NULL; }
++        if (SUCCEEDED(hr)) hr = D3DCompile(src, sizeof(src) - 1u, "oq_seg_sum", NULL, NULL, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err);
++        if (SUCCEEDED(hr)) {
++            D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {0};
++            pd.pRootSignature = g_oqs.sum_rs;
++            pd.CS.pShaderBytecode = cs->lpVtbl->GetBufferPointer(cs); pd.CS.BytecodeLength = cs->lpVtbl->GetBufferSize(cs);
++            hr = g.dev->lpVtbl->CreateComputePipelineState(g.dev, &pd, &IID_ID3D12PipelineState, (void**)&g_oqs.sum_pso);
++        }
++        if (FAILED(hr)) {
++            fprintf(stderr, "[oq-split] sum pipeline failed hr=0x%08lX%s%s: KZ3_OQ_SPLIT=%d falls back to 0 (a split window would turn ALWAYS)\n",
++                    (unsigned long)hr, err ? ": " : "", err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "", mode);
++            g_oqs.sum_pso = NULL;
++            mode = 0; g_oqs.mode = 0; g_oq.sg.mode = 0;   /* without the sum a split changes output: no split at all (mode 0, as before 2233) */
++        }
++        if (err) err->lpVtbl->Release(err);
++        if (sig) sig->lpVtbl->Release(sig);
++        if (cs) cs->lpVtbl->Release(cs);
++        const int wt = mode ? ld_oqs_wit_env(mode) : 0;   /* verify witnesses (2 alone = 2w) */
++        if (wt) {
++            D3D12_QUERY_HEAP_DESC qd = {0}; qd.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
++            D3D12_HEAP_PROPERTIES rh = {0}; rh.Type = D3D12_HEAP_TYPE_READBACK;
++            bd.Width = (UINT64)LD_OQS_V_END * 8u;   /* every region, whichever witnesses are on (~145 KB) */
++            void* m = NULL;
++            HRESULT vh = S_OK;
++            if (wt & RSX_OQS_W_WHOLE) { qd.Count = LD_OQS_WN; vh = g.dev->lpVtbl->CreateQueryHeap(g.dev, &qd, &IID_ID3D12QueryHeap, (void**)&g_oqs.wheap); }
++            if (SUCCEEDED(vh) && (wt & RSX_OQS_W_CHAIN)) { qd.Count = LD_OQ_N; vh = g.dev->lpVtbl->CreateQueryHeap(g.dev, &qd, &IID_ID3D12QueryHeap, (void**)&g_oqs.cheap); }
++            if (SUCCEEDED(vh) && (wt & RSX_OQS_W_NULL)) { qd.Count = LD_OQS_NN; vh = g.dev->lpVtbl->CreateQueryHeap(g.dev, &qd, &IID_ID3D12QueryHeap, (void**)&g_oqs.nheap); }
++            if (FAILED(vh) ||
++                FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &rh, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
++                                                              &IID_ID3D12Resource, (void**)&g_oqs.vrb)) ||
++                FAILED(g_oqs.vrb->lpVtbl->Map(g_oqs.vrb, 0, NULL, &m)) || !m) {
++                fprintf(stderr, "[oq-split] witness heaps / verify readback failed: mode %d splits without verifying\n", mode);
++                if (g_oqs.vrb) { g_oqs.vrb->lpVtbl->Release(g_oqs.vrb); g_oqs.vrb = NULL; }
++                /* ldq_wbegin / ldq_wend, the chained twin and ldq_nprobe check their heap: nothing recorded */
++                if (g_oqs.wheap) { g_oqs.wheap->lpVtbl->Release(g_oqs.wheap); g_oqs.wheap = NULL; }
++                if (g_oqs.cheap) { g_oqs.cheap->lpVtbl->Release(g_oqs.cheap); g_oqs.cheap = NULL; }
++                if (g_oqs.nheap) { g_oqs.nheap->lpVtbl->Release(g_oqs.nheap); g_oqs.nheap = NULL; }
++            } else { g_oqs.vmap = (const volatile u64*)m; g_oq.sg.wit = wt; }
++        }
++        if (!g_oqs.vmap) g_oq.sg.wit = 0;   /* no witness heap: no witness bookkeeping either (2 = 2w by rsx_oqs_init otherwise) */
++        if (mode) fprintf(stderr, "[oq-split] mode=%d (KZ3_OQ_SPLIT; patch 2233): %s; gpu sum %s; verify %s%s%s%s\n", mode,
++                mode == 1 ? "an open query is closed for a no-wait submit and reopened" : "verify: split inside the list",
++                g_oqs.sum_pso ? "on" : "OFF", g_oq.sg.wit ? "" : "off", g_oq.sg.wit & RSX_OQS_W_WHOLE ? "w(whole witness)" : "",
++                g_oq.sg.wit & RSX_OQS_W_CHAIN ? "c(chained twin)" : "", g_oq.sg.wit & RSX_OQS_W_NULL ? "n(null probe)" : "");
++    }
++    if (g_oqs.probe) {
++        LARGE_INTEGER f; QueryPerformanceFrequency(&f);
++        g_oqp.qpc_ms = 1000.0 / (double)f.QuadPart;
++        g_oqp.kind = OQP_K_OTHER;
++        D3D12_QUERY_HEAP_DESC qd = {0}; qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qd.Count = LDQP_L * 2u;
++        D3D12_HEAP_PROPERTIES rh = {0}; rh.Type = D3D12_HEAP_TYPE_READBACK;
++        D3D12_RESOURCE_DESC bd = {0};
++        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = (UINT64)LDQP_L * 16u;
++        bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
++        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++        void* m = NULL; UINT64 gf = 0;
++        if (FAILED(g.dev->lpVtbl->CreateQueryHeap(g.dev, &qd, &IID_ID3D12QueryHeap, (void**)&g_oqp.th)) ||
++            FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &rh, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
++                                                          &IID_ID3D12Resource, (void**)&g_oqp.trb)) ||
++            FAILED(g_oqp.trb->lpVtbl->Map(g_oqp.trb, 0, NULL, &m)) || !m ||
++            FAILED(g.queue->lpVtbl->GetTimestampFrequency(g.queue, &gf)) || !gf) {
++            fprintf(stderr, "[oq-probe] timestamp heap failed: no per-list GPU figures\n");
++            g_oqp.th = NULL;
++        } else {
++            g_oqp.tmap = (const volatile u64*)m; g_oqp.gfreq = gf;
++            g_oqp.qpc_per_tick = (double)f.QuadPart / (double)gf;
++        }
++        fprintf(stderr, "[oq-probe] on (KZ3_OQ_PROBE=1; patch 2233): refusals, lists, segment spans%s\n", g_oqp.th ? ", per-list GPU time" : "");
++    }
++}
+ static int ld_oq_enabled(void)
+ {
+     if (g_oq.on >= 0) return g_oq.on;
+@@ -15723,6 +16195,8 @@
+     bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+     bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
+     bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++    const int oqs_mode = ld_oqs_mode_env();   /* patch 2233 */
++    if (oqs_mode) bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;   /* patch 2233: the segment sum writes pred[slot] */
+     if (FAILED(g.dev->lpVtbl->CreateQueryHeap(g.dev, &qd, &IID_ID3D12QueryHeap, (void**)&g_oq.heap)) ||
+         FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
+             D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&g_oq.pred))) {
+@@ -15731,6 +16205,7 @@
+     }
+     g_oq.pred_copy_dest = 1;
+     fprintf(stderr, "[cond-render] on: %u occlusion queries, %u report slots\n", LD_OQ_N, LD_OQ_SLOTS);
++    rsx_oqs_init(&g_oq.sg, oqs_mode); ld_oqs_create(oqs_mode);   /* patch 2233 */
+     return 1;
+ }
+ 
+@@ -15749,21 +16224,125 @@
+ }
+ 
+ static ldp_oqt g_ld_oqt;   /* patch 2223: a query must end in the chunk it began in (counted; ldp_oqt_end) */
+-static void ld_oq_close(void)
++/* Patch 2233: the D3D12 backend of rsx_oq_seg.h. u = NULL: BeginQuery on g.list; LDQ_ONEOP: a one-op packet (LD_EMIT_SPLIT=1 outside a
++ * draw, as ld_oq_close's End); any other u: the draw packet being prepared (LDP_OP_OQ_BEGIN). End keeps patch 2223/2224's path. */
++#define LDQ_ONEOP ((void*)&g_ld_pkq)
++static void ldq_begin(void* u, uint64_t serial)
++{
++    if (u == LDQ_ONEOP) {
++        ldp_reset(&g_ld_pkq, ++g_ld_pk_seq, 0, g_ld_chunk, g_ld_view_gen);
++        ldp_op* qo = ldp_add(&g_ld_pkq, LDP_OP_OQ_BEGIN); if (qo) qo->a = (u32)serial;
++        ld_draw_emit(&g_ld_pkq);   /* ldb_oq_begin: BeginQuery + ldp_oqt_begin */
++    } else if (u) {
++        ldp_op* o = ldp_add((ldp_packet*)u, LDP_OP_OQ_BEGIN); if (o) o->a = (u32)serial;
++    } else {
++        g.list->lpVtbl->BeginQuery(g.list, g_oq.heap, D3D12_QUERY_TYPE_OCCLUSION, (UINT)(serial % LD_OQ_N));
++        if (g_oqs.cheap) g.list->lpVtbl->BeginQuery(g.list, g_oqs.cheap, D3D12_QUERY_TYPE_OCCLUSION, (UINT)(serial % LD_OQ_N));   /* W_CHAIN twin, inside the segment */
++        ldp_oqt_begin(&g_ld_oqt, g_ld_chunk, (u32)serial);   /* patch 2223 */
++    }
++}
++static void ldq_end(void* u, uint64_t serial)
+ {
+-    if (!g_oq.open) return;
++    (void)u;
+     if (!ldp_oqt_end(&g_ld_oqt, g_ld_chunk) && g_ld_oqt.split <= 8)
+         fprintf(stderr, "[emit-bad] occlusion query %llu began in chunk %u, ended in chunk %u\n",
+-                (unsigned long long)g_oq.open_serial, g_ld_oqt.chunk, g_ld_chunk);
++                (unsigned long long)serial, g_ld_oqt.chunk, g_ld_chunk);
+     if (ld_emit_split_on()) {   /* patch 2224: the EndQuery goes through a one-op packet; the seal that called us records it first */
+         ldp_reset(&g_ld_pkq, ++g_ld_pk_seq, 0, g_ld_chunk, g_ld_view_gen);
+-        ldp_op* qo = ldp_add(&g_ld_pkq, LDP_OP_OQ_END); if (qo) qo->a = (u32)g_oq.open_serial;
++        ldp_op* qo = ldp_add(&g_ld_pkq, LDP_OP_OQ_END); if (qo) qo->a = (u32)serial;
+         ld_draw_emit(&g_ld_pkq);
+-    } else
+-    g.list->lpVtbl->EndQuery(g.list, g_oq.heap, D3D12_QUERY_TYPE_OCCLUSION,
+-                             (UINT)(g_oq.open_serial % LD_OQ_N));
+-    g_oq.last_serial = g_oq.open_serial;
+-    g_oq.open = 0;
++    } else {
++        if (g_oqs.cheap) g.list->lpVtbl->EndQuery(g.list, g_oqs.cheap, D3D12_QUERY_TYPE_OCCLUSION, (UINT)(serial % LD_OQ_N));   /* W_CHAIN twin first */
++        g.list->lpVtbl->EndQuery(g.list, g_oq.heap, D3D12_QUERY_TYPE_OCCLUSION,
++                                 (UINT)(serial % LD_OQ_N));
++    }
++}
++static void ldq_wbegin(void* u, uint64_t w) { (void)u; if (!g_oqs.wheap) return; g.list->lpVtbl->BeginQuery(g.list, g_oqs.wheap, D3D12_QUERY_TYPE_OCCLUSION, (UINT)(w % LD_OQS_WN)); }
++static void ldq_wend(void* u, uint64_t w) { (void)u; if (!g_oqs.wheap) return; g.list->lpVtbl->EndQuery(g.list, g_oqs.wheap, D3D12_QUERY_TYPE_OCCLUSION, (UINT)(w % LD_OQS_WN)); }
++/* W_NULL: a zero-draw query at a split boundary, directly on g.list. Called only from rsx_oqs_split / rsx_oqs_reopen, whose segment End
++ * and Begin go through g.list or the one-op packet, which ld_draw_emit records at once, so the probe sits between them. */
++static void ldq_nprobe(void* u, uint64_t n)
++{
++    (void)u;
++    if (!g_oqs.nheap) return;
++    g.list->lpVtbl->BeginQuery(g.list, g_oqs.nheap, D3D12_QUERY_TYPE_OCCLUSION, (UINT)(n % LD_OQS_NN));
++    g.list->lpVtbl->EndQuery(g.list, g_oqs.nheap, D3D12_QUERY_TYPE_OCCLUSION, (UINT)(n % LD_OQS_NN));
++}
++static const rsx_oqs_be* ld_oqbe(void* u)
++{
++    static rsx_oqs_be b = { NULL, ldq_begin, ldq_end, ldq_wbegin, ldq_wend, ldq_nprobe };
++    b.u = u;
++    return &b;
++}
++/* [oq-probe]: book the open segment's span under its close cause; dead = closed after the last report and thrown away by CLEAR */
++static void ld_oqp_book(int cause)
++{
++    if (__builtin_expect(!g_oqs.probe, 1) || !g_oq.sg.open) return;
++    const u32 d = g_oq.sg.seg_draws;
++    const unsigned long long us = (unsigned long long)((double)(rsx_perf_now() - g_oqp.seg_t0) * g_oqp.qpc_ms * 1000.0);
++    g_oqp.sp_n[cause]++; g_oqp.sp_draws[cause] += d; if (d > g_oqp.sp_draws_max[cause]) g_oqp.sp_draws_max[cause] = d;
++    g_oqp.sp_us[cause] += us; if (us > g_oqp.sp_us_max[cause]) g_oqp.sp_us_max[cause] = us;
++    g_oqp.pend_segs++; g_oqp.pend_draws += d;
++    if (cause == RSX_OQS_C_REPORT) g_oqp.pend_segs = g_oqp.pend_draws = 0;
++}
++static void ld_oq_close_c(int cause)
++{
++    ld_oqp_book(cause);
++    rsx_oqs_close(&g_oq.sg, ld_oqbe(NULL), cause);
++}
++static void ld_oq_close(void)   /* ld_seal: the cause it set (patch 2233) */
++{
++    const int c = g_oqs.seal_cause; g_oqs.seal_cause = RSX_OQS_C_OTHER;
++    ld_oq_close_c(c);
++}
++/* the one begin of a segment (draw path, packet path, the mode-1 reopen) */
++static void ld_oq_open_seg(void* u)
++{
++    if (!rsx_oqs_open(&g_oq.sg, ld_oqbe(u))) return;
++    g_oq.n_segments++;
++    if (__builtin_expect(g_oqs.probe, 0)) g_oqp.seg_t0 = rsx_perf_now();
++}
++static void ld_oq_clear(void)
++{
++    ld_oqp_book(RSX_OQS_C_CLEAR);
++    if (g_oqs.probe) { g_oqp.dead_segs += g_oqp.pend_segs; g_oqp.dead_draws += g_oqp.pend_draws; g_oqp.pend_segs = g_oqp.pend_draws = 0; }
++    rsx_oqs_clear(&g_oq.sg, ld_oqbe(NULL));
++}
++/* a recorded draw: the open segment's span, the list's draw count (probe) */
++static void ld_oqs_note_draw(void)
++{
++    rsx_oqs_draw(&g_oq.sg);
++    if (__builtin_expect(g_oqs.probe, 0)) g_oqp.list_draws++;
++}
++/* ld_submit_nowait_body with a segment open: mode 0 refuses (old), 1 closes it for a submit, 2 splits it in the list */
++static int ld_oqs_split_decide(void)
++{
++    if (!g_oq.sg.mode) { if (__builtin_expect(g_oqs.probe, 0)) ld_oqp_refuse(0); return RSX_OQS_S_REFUSE; }   /* mode 0: as before 2233 */
++    /* mode 2: g_ld_unsubmitted is not reset by an in-list split (the draws are still in the list: mode 0's count, so a later submit sends
++     * them). The chunk cut acts only where mode 1's would (draws since the last in-list split > the chunk size, open segment or not, so
++     * the segments match mode 1's); the idle / write-back submit with a segment open splits only after new draws. Otherwise refuse as
++     * mode 0 does. With no segment open the idle submit sends the draws left in the list (mode 1 sent them at its split). A forced
++     * caller that sets g_ld_unsubmitted = 1 seals first, so it never meets an open segment here. */
++    if (g_oq.sg.mode == 2) {
++        const int chunk = ld_oqs_site(g_oqs.fn) == OQS_SITE_CHUNK;
++        if ((chunk || g_oq.sg.open) && !rsx_oqs_inlist_due(&g_oq.sg, g_ld_unsubmitted, chunk ? (u32)ld_submit_chunk() : 0u)) {
++            if (__builtin_expect(g_oqs.probe, 0)) ld_oqp_refuse(g_oq.sg.open ? 0 : 1);
++            return RSX_OQS_S_REFUSE;
++        }
++    }
++    ld_oqp_book(RSX_OQS_C_SPLIT);
++    const int d = rsx_oqs_split(&g_oq.sg, ld_oqbe(ld_emit_split_on() ? LDQ_ONEOP : NULL), g.rsx.regs[0x17CCu >> 2] != 0);
++    if (d == RSX_OQS_S_REFUSE) { if (__builtin_expect(g_oqs.probe, 0)) ld_oqp_refuse(0); }
++    else if (d != RSX_OQS_S_SUBMIT) g_oqs.split_site[ld_oqs_site(g_oqs.fn)]++;
++    if (d == RSX_OQS_S_INLIST) g_oq.sg.inlist_mark = g_ld_unsubmitted;   /* the count stays (nothing submitted); the next split is due from here */
++    if (d == RSX_OQS_S_INLIST && g_oqs.probe && g_oq.sg.open) g_oqp.seg_t0 = rsx_perf_now();
++    return d;
++}
++/* mode 1, after the submit's list reset and g_ld_chunk++ (so ldp_oqt sees the Begin in the new chunk) */
++static void ld_oqs_reopen(void)
++{
++    rsx_oqs_reopen(&g_oq.sg, ld_oqbe(ld_emit_split_on() ? LDQ_ONEOP : NULL), g.rsx.regs[0x17CCu >> 2] != 0);
++    if (g_oq.sg.open) { g_oq.n_segments++; if (g_oqs.probe) g_oqp.seg_t0 = rsx_perf_now(); }
+ }
+ 
+ static void ld_oq_pred_state(int copy_dest)
+@@ -15779,28 +16356,112 @@
+     g_oq.pred_copy_dest = copy_dest;
+ }
+ 
++/* Patch 2233: one transition (pred, segbuf); the sum sequence leaves pred in COPY_DEST, as ld_oq_pred_state's two-state model expects. */
++static void ld_oqs_bar(ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b2)
++{
++    D3D12_RESOURCE_BARRIER b = {0};
++    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    b.Transition.pResource = r;
++    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    b.Transition.StateBefore = a; b.Transition.StateAfter = b2;
++    g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
++}
++#define LD_OQS_SEG_READ (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE)
++/* the segments [first, first + n) into segbuf at their query index (two resolves when the range wraps the heap); leaves segbuf readable */
++static void ld_oqs_resolve_segs(u64 first, u32 n)
++{
++    if (g_oqs.segbuf_read) { ld_oqs_bar(g_oqs.segbuf, LD_OQS_SEG_READ, D3D12_RESOURCE_STATE_COPY_DEST); g_oqs.segbuf_read = 0; }
++    const u32 a = (u32)(first % LD_OQ_N), n1 = n <= LD_OQ_N - a ? n : LD_OQ_N - a;
++    g.list->lpVtbl->ResolveQueryData(g.list, g_oq.heap, D3D12_QUERY_TYPE_OCCLUSION, a, n1, g_oqs.segbuf, (UINT64)a * 8u);
++    if (n1 < n) g.list->lpVtbl->ResolveQueryData(g.list, g_oq.heap, D3D12_QUERY_TYPE_OCCLUSION, 0, n - n1, g_oqs.segbuf, 0);
++    ld_oqs_bar(g_oqs.segbuf, D3D12_RESOURCE_STATE_COPY_DEST, LD_OQS_SEG_READ); g_oqs.segbuf_read = 1;
++}
++/* mode 2: a verify entry for a report whose witness ended whole (W_WHOLE) or whose segments have chained twins (W_CHAIN, also when the
++ * witness was cut); segbuf already holds the segments; pred in COPY_SOURCE when gq. off = the report's offset (the mismatch print). */
++static int ld_oqs_vwant(void) { return g_oqs.vmap && ((g_oq.sg.w_rep && g_oqs.wheap) || g_oqs.cheap); }
++static void ld_oqs_vpush(u64 first, u32 n, int gq, int slot, u32 off)
++{
++    if (g_oqs.vhead - g_oqs.vtail >= LD_OQS_VQ) { g_oqs.v_full++; return; }
++    const u64 h = g_oqs.vhead++; const u32 k = (u32)(h % LD_OQS_VQ);
++    const int hw = g_oq.sg.w_rep && g_oqs.wheap != NULL, hc = g_oqs.cheap != NULL;
++    g_oqs.vq[k].fence = ~0ull; g_oqs.vq[k].first = first; g_oqs.vq[k].n = n; g_oqs.vq[k].gq = gq; g_oqs.vq[k].wser = g_oq.sg.w_last;
++    g_oqs.vq[k].off = off; g_oqs.vq[k].has_w = hw; g_oqs.vq[k].has_c = hc;
++    const u32 a = (u32)(first % LD_OQ_N), n1 = n <= LD_OQ_N - a ? n : LD_OQ_N - a;
++    g.list->lpVtbl->CopyBufferRegion(g.list, g_oqs.vrb, (UINT64)a * 8u, g_oqs.segbuf, (UINT64)a * 8u, (UINT64)n1 * 8u);
++    if (n1 < n) g.list->lpVtbl->CopyBufferRegion(g.list, g_oqs.vrb, 0, g_oqs.segbuf, 0, (UINT64)(n - n1) * 8u);
++    if (hw) g.list->lpVtbl->ResolveQueryData(g.list, g_oqs.wheap, D3D12_QUERY_TYPE_OCCLUSION, (UINT)(g_oq.sg.w_last % LD_OQS_WN), 1, g_oqs.vrb,
++                                             (UINT64)(LD_OQS_V_WIT + g_oq.sg.w_last % LD_OQS_WN) * 8u);
++    if (hc) {   /* the twins [first, first + n), indexed like the segments */
++        g.list->lpVtbl->ResolveQueryData(g.list, g_oqs.cheap, D3D12_QUERY_TYPE_OCCLUSION, a, n1, g_oqs.vrb, (UINT64)(LD_OQS_V_CHAIN + a) * 8u);
++        if (n1 < n) g.list->lpVtbl->ResolveQueryData(g.list, g_oqs.cheap, D3D12_QUERY_TYPE_OCCLUSION, 0, n - n1, g_oqs.vrb, (UINT64)LD_OQS_V_CHAIN * 8u);
++    }
++    if (gq) g.list->lpVtbl->CopyBufferRegion(g.list, g_oqs.vrb, (UINT64)(LD_OQS_V_GSUM + k) * 8u, g_oq.pred, (UINT64)slot * 8u, 8u);
++}
++/* MULTI (N-Q1): the GPU sum of [first, first + n) into pred[i]; the readback copy for the guest; mode 2's verify entry. 0 = no sum pipeline. */
++static int ld_oqs_multi(int i, u64 first, u32 n, u32 off)
++{
++    g_oqs.multi_reports++;
++    if (n > g_oqs.max_segments) g_oqs.max_segments = n;
++    if (!g_oqs.sum_pso) { g_oqs.sum_fail++; return 0; }
++    ld_oqs_resolve_segs(first, n);
++    ld_oqs_bar(g_oq.pred, g_oq.pred_copy_dest ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++    g.list->lpVtbl->SetPipelineState(g.list, g_oqs.sum_pso); LD_SM_INVALIDATE();
++    g.list->lpVtbl->SetComputeRootSignature(g.list, g_oqs.sum_rs);
++    g.list->lpVtbl->SetComputeRootShaderResourceView(g.list, 0, g_oqs.segbuf->lpVtbl->GetGPUVirtualAddress(g_oqs.segbuf));
++    g.list->lpVtbl->SetComputeRootUnorderedAccessView(g.list, 1, g_oq.pred->lpVtbl->GetGPUVirtualAddress(g_oq.pred));
++    const UINT c[4] = { (UINT)(first % LD_OQ_N), n, LD_OQ_N, (UINT)i };
++    g.list->lpVtbl->SetComputeRoot32BitConstants(g.list, 2, 4, c, 0);
++    g.list->lpVtbl->Dispatch(g.list, 1, 1, 1);
++    ld_oqs_bar(g_oq.pred, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    g_oqs.gpu_sums++;
++    g_oq.slot[i].state = OQ_PENDING_MULTI; g_oq.slot[i].serial = g_oq.sg.last_serial; g_oq.slot[i].rb = 0;
++    if (ld_rb_enabled()) {   /* patch 2027's ring, one entry per report as for PENDING; the count comes from pred[i] */
++        if (g_rb.head - g_rb.tail >= LD_RB_N) g_rb.n_dropped++;
++        else {
++            const u64 h = g_rb.head++;
++            g_rb.e[h % LD_RB_N].fence = 0; g_rb.e[h % LD_RB_N].off = off; g_rb.e[h % LD_RB_N].guest = 0;
++            g.list->lpVtbl->CopyBufferRegion(g.list, g_rb.buf, (UINT64)(h % LD_RB_N) * 8u, g_oq.pred, (UINT64)i * 8u, 8u);
++            g_oq.slot[i].rb = h + 1u;
++            g_rb.n_queued++;
++        }
++    }
++    if (ld_oqs_vwant()) ld_oqs_vpush(first, n, 1, i, off);
++    ld_oqs_bar(g_oq.pred, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
++    g_oq.pred_copy_dest = 1;
++    return 1;
++}
++
+ /* Sink: report methods in FIFO order. */
+ static void sink_report(void* user, const rsx_dispatch* r, u32 method, u32 arg)
+ {
+     (void)user; (void)r;
+     if (!g.ready || !ld_oq_enabled()) return;
+-    if (method == 0x17CC) { if (!arg) ld_oq_close(); return; }        /* ZPASS count off */
+-    if (method == 0x17C8) { if (arg == 1) { ld_oq_close(); g_oq.segs = 0; } return; }
+-    /* 0x1800 GET_REPORT: (type << 24) | offset */
+-    ld_oq_close();
++    if (method == 0x17CC) { if (!arg) ld_oq_close_c(RSX_OQS_C_ZPOFF); return; }        /* ZPASS count off */
++    if (method == 0x17C8) { if (arg == 1) ld_oq_clear(); return; }
++    /* 0x1800 GET_REPORT: (type << 24) | offset. Patch 2233: rsx_oqs_report closes the open segment and classifies (mode 0: as before). */
++    u64 first; u32 nseg;
++    ld_oqp_book(RSX_OQS_C_REPORT);
++    const int cls = rsx_oqs_report(&g_oq.sg, ld_oqbe(NULL), arg >> 24, LD_OQ_N, &first, &nseg);
+     g_oq.n_reports++;
+     const int i = ld_oq_slot(arg & 0xFFFFFFu, 1);
+     if (i < 0) return;
+-    if ((arg >> 24) != 1u || g_oq.segs > 1) g_oq.slot[i].state = OQ_ALWAYS;
+-    else if (g_oq.segs == 0) g_oq.slot[i].state = OQ_NEVER;
++    if (cls == RSX_OQS_R_MULTI && ld_oqs_multi(i, first, nseg, arg & 0xFFFFFFu)) return;   /* patch 2233: N-Q1 */
++    if (cls != RSX_OQS_R_NEVER && cls != RSX_OQS_R_SINGLE) {
++        g_oq.slot[i].state = OQ_ALWAYS;
++        if (cls == RSX_OQS_R_ALWAYS_TYPE) g_oqs.always_type++;
++        else if (cls == RSX_OQS_R_ALWAYS_REUSE) g_oqs.always_reuse++;
++        else if (cls == RSX_OQS_R_ALWAYS_MULTI) g_oqs.always_multi++;
++    }
++    else if (cls == RSX_OQS_R_NEVER) g_oq.slot[i].state = OQ_NEVER;
+     else {
+-        g_oq.slot[i].state = OQ_PENDING; g_oq.slot[i].serial = g_oq.last_serial; g_oq.slot[i].rb = 0;
++        g_oq.slot[i].state = OQ_PENDING; g_oq.slot[i].serial = g_oq.sg.last_serial; g_oq.slot[i].rb = 0;
++        if (ld_oqs_vwant()) { ld_oqs_resolve_segs(first, 1); ld_oqs_vpush(first, 1, 0, i, arg & 0xFFFFFFu); }   /* patch 2233: mode 2 */
+         if (ld_rb_enabled()) {   /* patch 2027: the count for the guest, a frame later */
+             if (g_rb.head - g_rb.tail >= LD_RB_N) { g_rb.n_dropped++; return; }
+             const u64 h = g_rb.head++;
+             g_rb.e[h % LD_RB_N].fence = 0; g_rb.e[h % LD_RB_N].off = arg & 0xFFFFFFu; g_rb.e[h % LD_RB_N].guest = 0;
+             g.list->lpVtbl->ResolveQueryData(g.list, g_oq.heap, D3D12_QUERY_TYPE_OCCLUSION,
+-                (UINT)(g_oq.last_serial % LD_OQ_N), 1, g_rb.buf, (UINT64)(h % LD_RB_N) * 8u);
++                (UINT)(g_oq.sg.last_serial % LD_OQ_N), 1, g_rb.buf, (UINT64)(h % LD_RB_N) * 8u);
+             g_oq.slot[i].rb = h + 1u;
+             g_rb.n_queued++;
+         }
+@@ -15817,7 +16478,7 @@
+         const int i = ld_oq_slot(re & 0xFFFFFFu, 0);
+         u8 st = i < 0 ? OQ_ALWAYS : g_oq.slot[i].state;
+         if (st == OQ_PENDING) {
+-            if (g_oq.slot[i].serial + LD_OQ_N <= g_oq.serial) st = OQ_ALWAYS;   /* query index reused */
++            if (g_oq.slot[i].serial + LD_OQ_N <= g_oq.sg.serial) st = OQ_ALWAYS;   /* query index reused */
+             else {
+                 ld_oq_pred_state(1);
+                 g.list->lpVtbl->ResolveQueryData(g.list, g_oq.heap, D3D12_QUERY_TYPE_OCCLUSION,
+@@ -15827,6 +16488,7 @@
+             }
+             g_oq.slot[i].state = st;
+         }
++        if (st == OQ_PENDING_MULTI) { st = OQ_RESOLVED; g_oq.slot[i].state = st; }   /* patch 2233: pred[i] holds the GPU sum since the report */
+         if (st == OQ_NEVER) { g_oq.n_skip++; return -1; }
+         if (st == OQ_RESOLVED) {
+             ld_oq_pred_state(0);
+@@ -15834,12 +16496,8 @@
+             g_oq.n_pred++; ret = 1;
+         } else g_oq.n_always++;
+     }
+-    if (g.rsx.regs[0x17CCu >> 2] && !g_oq.open) {
+-        g.list->lpVtbl->BeginQuery(g.list, g_oq.heap, D3D12_QUERY_TYPE_OCCLUSION,
+-                                   (UINT)(g_oq.serial % LD_OQ_N));
+-        ldp_oqt_begin(&g_ld_oqt, g_ld_chunk, (u32)g_oq.serial);   /* patch 2223 */
+-        g_oq.open = 1; g_oq.open_serial = g_oq.serial++; g_oq.segs++; g_oq.n_segments++;
+-    }
++    if (g.rsx.regs[0x17CCu >> 2] && !g_oq.sg.open) ld_oq_open_seg(NULL);   /* patch 2233: the shared begin (BeginQuery + ldp_oqt_begin) */
++    ld_oqs_note_draw();   /* patch 2233 */
+     return ret;
+ }
+ 
+@@ -15996,12 +16654,14 @@
+ {
+     (void)u;
+     g.list->lpVtbl->BeginQuery(g.list, g_oq.heap, D3D12_QUERY_TYPE_OCCLUSION, (UINT)(serial % LD_OQ_N));
++    if (g_oqs.cheap) g.list->lpVtbl->BeginQuery(g.list, g_oqs.cheap, D3D12_QUERY_TYPE_OCCLUSION, (UINT)(serial % LD_OQ_N));   /* patch 2233: W_CHAIN twin */
+     ldp_oqt_begin(&g_ld_oqt, g_ld_chunk, serial);
+ }
+ static void ldb_oq_pred_clear(void* u) { (void)u; g.list->lpVtbl->SetPredication(g.list, NULL, 0, D3D12_PREDICATION_OP_EQUAL_ZERO); }
+ static void ldb_oq_end(void* u, uint32_t serial)
+ {
+     (void)u;
++    if (g_oqs.cheap) g.list->lpVtbl->EndQuery(g.list, g_oqs.cheap, D3D12_QUERY_TYPE_OCCLUSION, (UINT)(serial % LD_OQ_N));   /* patch 2233: W_CHAIN twin first */
+     g.list->lpVtbl->EndQuery(g.list, g_oq.heap, D3D12_QUERY_TYPE_OCCLUSION, (UINT)(serial % LD_OQ_N));
+ }
+ static void ldb_draw(void* u, const ldp_packet* p)
+@@ -16164,7 +16824,7 @@
+         const int i = ld_oq_slot(re & 0xFFFFFFu, 0);
+         u8 st = i < 0 ? OQ_ALWAYS : g_oq.slot[i].state;
+         if (st == OQ_PENDING) {
+-            if (g_oq.slot[i].serial + LD_OQ_N <= g_oq.serial) st = OQ_ALWAYS;   /* query index reused */
++            if (g_oq.slot[i].serial + LD_OQ_N <= g_oq.sg.serial) st = OQ_ALWAYS;   /* query index reused */
+             else {
+                 if (g_oq.pred_copy_dest != 1) { ldp_op* o = ldp_add(pk, LDP_OP_OQ_PRED_STATE); if (o) o->flag = 1; g_oq.pred_copy_dest = 1; }
+                 ldp_op* o = ldp_add(pk, LDP_OP_OQ_RESOLVE); if (o) { o->a = (u32)g_oq.slot[i].serial; o->b = (u32)i; }
+@@ -16173,6 +16833,7 @@
+             }
+             g_oq.slot[i].state = st;
+         }
++        if (st == OQ_PENDING_MULTI) { st = OQ_RESOLVED; g_oq.slot[i].state = st; }   /* patch 2233: pred[i] holds the GPU sum since the report */
+         if (st == OQ_NEVER) { g_oq.n_skip++; return -1; }
+         if (st == OQ_RESOLVED) {
+             if (g_oq.pred_copy_dest != 0) { ldp_op* o = ldp_add(pk, LDP_OP_OQ_PRED_STATE); if (o) o->flag = 0; g_oq.pred_copy_dest = 0; }
+@@ -16180,10 +16841,8 @@
+             g_oq.n_pred++; ret = 1;
+         } else g_oq.n_always++;
+     }
+-    if (g.rsx.regs[0x17CCu >> 2] && !g_oq.open) {
+-        ldp_op* o = ldp_add(pk, LDP_OP_OQ_BEGIN); if (o) o->a = (u32)g_oq.serial;
+-        g_oq.open = 1; g_oq.open_serial = g_oq.serial++; g_oq.segs++; g_oq.n_segments++;
+-    }
++    if (g.rsx.regs[0x17CCu >> 2] && !g_oq.sg.open) ld_oq_open_seg(pk);   /* patch 2233: the shared begin (LDP_OP_OQ_BEGIN) */
++    ld_oqs_note_draw();   /* patch 2233 */
+     return ret;
+ }
+ 
+@@ -16265,7 +16924,14 @@
+ }
+ static void ld_submit_nowait_body(void)   /* patch 2218: was ld_submit_nowait; called only from ld_submit_nowait_at */
+ {
+-    if (!g.ready || !g_ld_unsubmitted || g_oq.open) return;
++    if (!g.ready || !g_ld_unsubmitted) { if (__builtin_expect(g_oqs.probe, 0)) ld_oqp_refuse(!g.ready ? 2 : 1); return; }   /* patch 2233: [oq-probe] */
++    if (g_oq.sg.open || g_oq.sg.mode == 2) {   /* patch 2233 (KZ3_OQ_SPLIT): 0 refuses as before, 1 closes the query for this submit, 2 splits it in the list */
++        const int d = ld_oqs_split_decide();
++        if (d == RSX_OQS_S_REFUSE || d == RSX_OQS_S_INLIST) return;   /* refused (mode 0, mode 2's cadence) or split in the list (mode 2: g_ld_unsubmitted stays) */
++        if (d == RSX_OQS_S_SPLIT)
++        g_oqs.reopen_pending = 1;   /* ld_gt_begin, after this submit's Reset and g_ld_chunk++, begins the next segment (ld_oqs_list_start) */
++    }
++    if (__builtin_expect(g_oqs.probe, 0)) { const int st = ld_oqs_site(g_oqs.fn); g_oqp.kind = st == OQS_SITE_CHUNK ? OQP_K_CHUNK : st == OQS_SITE_IDLE ? OQP_K_IDLE : st == OQS_SITE_WBD ? OQP_K_WBD : OQP_K_OTHER; }
+     if (g_rsx_s7p.on) rsx_s7p_barrier(&g_rsx_s7p, RSX_S7P_CLS_CHUNK, -1);   /* patch 2204: a chunk submit cuts the fill stream */
+     LDW_T0(t0);
+     LDS_PUSH(s_sub2, RSX_SB_SUBMIT);   /* patch 2188 */
+@@ -16285,6 +16951,7 @@
+  * an attempt without a submit (open query, nothing unsubmitted, device lost). Off: a plain call of the body. */
+ static void ld_submit_nowait_at(const char* fn, int line)
+ {
++    g_oqs.fn = fn;   /* patch 2233: the site, for the split counters and [oq-probe] */
+     if (__builtin_expect(!g_rsx_w0.on, 1)) { ld_submit_nowait_body(); return; }
+     const u64 n0 = g_ld_chunk_submits; const long long t0 = rsx_perf_now();
+     ld_submit_nowait_body();
+@@ -21757,6 +22424,7 @@
+ {
+     if (!g.ready) return;
+     gcm_guest_signal_note(RSX_GS_PRESENT, buffer_id, 0u);   /* patch 2190: E14 (stays on the walker thread) */
++    ld_oqs_present_tick();   /* patch 2233: [oq-split] / [oq-probe] */
+ 
+     /* LD_SURF_DUMP=<dir>: dump EVERY live surface once, with its non-black
+      * count, at LD_SURF_DUMP_FRAME (default 1200).
+@@ -22975,6 +23643,7 @@
+     /* let the GPU drain, then release. (Best-effort; process teardown also
+      * reclaims.) */
+     ld_flush(LD_FLUSH_SHUTDOWN);
++    if (g_oqs.mode) { ld_oqs_print_split("exit "); if (g_oq.sg.wit) ld_oqs_print_verify("exit "); }   /* patch 2233 */
+ #if defined(YZ_PERF_PROFILE)
+     fprintf(stderr,
+             "[rsx-perf-summary] frames=%u "
+diff --git a/libs/video/rsx_oq_seg.h b/libs/video/rsx_oq_seg.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_oq_seg.h
+@@ -0,0 +1,283 @@
++/* rsx_oq_seg.h -- KZ3 patch 2233 (KZ3_OQ_SPLIT): the ZPASS occlusion-query segment state machine of the live-draw walker.
++ *
++ * Pure (no D3D12, no globals): rsx_live_draw.c supplies the backend (BeginQuery / EndQuery on g.list, or a packet op) and the host test
++ * tools/smoke/test_oq_split.c supplies a mock GPU. Model (patch 2025): the RSX ZPASS counter is zeroed by CLEAR_REPORT_VALUE(ZPASS),
++ * counts while 0x17CC (ZPASS enable) is on and is read by GET_REPORT type 1. The walker covers the counted draws with D3D12 occlusion
++ * queries, one "segment" per open..close, serials handed out in order; every segment since the last CLEAR has a serial in
++ * [first_serial, serial), segs of them. A D3D12 query must end in the command list it began in, so any submit of the open list closes the
++ * open segment first.
++ *
++ * Mode 0 (today, patch 2025/2029): a no-wait submit is refused while a segment is open; a report over more than one segment is ALWAYS.
++ * Mode 1: the no-wait submit closes the segment (cause SPLIT), submits, and rsx_oqs_reopen opens the next one right after the list reset
++ *         (eager: the draws recorded after the cut are covered exactly as an unsplit query would cover them). A report over several
++ *         segments is MULTI only when every segment but the last was closed by a split (win_splits == segs - 1): the caller sums
++ *         [first, first + n) on the GPU (resolve + one-thread compute) -- N-Q1. Several segments for any other reason (a write-back /
++ *         flush / ring seal, ZPASS off and on, a draw after an earlier report) stay ALWAYS as in mode 0, so the split is the only change
++ *         a guest can see.
++ * Mode 2: verify. Where mode 1 would split, the segment is ended and a new one begun in the same list (no submit); a witness query in a
++ *         second heap spans from the first segment after a CLEAR to the report, so the caller can compare it with the summed segments.
++ *         A witness cut by anything but a split or the report (a real submit, ZPASS off) is not whole and not compared (w_cut).
++ *         The in-list split submits nothing, so the caller keeps its unsubmitted count (mode 0's) and notes it in inlist_mark: the next
++ *         split comes at mode 1's cadence (rsx_oqs_inlist_due: the draws since the mark against the calling site's threshold); every
++ *         list reset clears the mark (rsx_oqs_list_reset).
++ * Verify witnesses (wit, KZ3_OQ_SPLIT=2[w|c|n] / 1n): W_WHOLE the whole-window witness above (KZ3_OQ_SPLIT=2 alone); W_CHAIN a twin
++ *         query per segment in a third heap, begun and ended by the caller's own Begin / End primitives strictly inside the segment's
++ *         (not through this backend); W_NULL a zero-draw query (Begin, End, nothing between) at every split boundary, after the old
++ *         segment's End and before the next one's Begin, with no other query open (the one valid-usage test under Vulkan, which forbids
++ *         two active occlusion queries in one command buffer). Mode 2: in the list (rsx_oqs_split); mode 1: in the new list after the
++ *         reset (rsx_oqs_reopen). W_NULL is only meaningful without W_WHOLE / W_CHAIN (the caller drops it otherwise).
++ * rsx_oqs_tally / rsx_oqs_verdict: the comparison counters and the decision rule of patch 2233's header (pure, host-tested);
++ *         rsx_oqs_vfeed / rsx_oqs_null_add / rsx_oqs_wit_parse: the runtime's drain feed, null-probe count and letter parsing, kept here so
++ *         the host test runs the code the runtime runs (rsx_live_draw.c only calls them).
++ */
++#ifndef RSX_OQ_SEG_H
++#define RSX_OQ_SEG_H
++#include <stdint.h>
++#include <string.h>
++
++/* close causes (the [oq-probe] span table) */
++enum { RSX_OQS_C_REPORT, RSX_OQS_C_CLEAR, RSX_OQS_C_ZPOFF, RSX_OQS_C_FLUSH, RSX_OQS_C_WBD, RSX_OQS_C_RING, RSX_OQS_C_SPLIT, RSX_OQS_C_OTHER,
++       RSX_OQS_C_N };
++/* report classes */
++enum { RSX_OQS_R_NEVER,          /* no segment since the CLEAR: count 0 */
++       RSX_OQS_R_SINGLE,         /* one segment: last_serial (patch 2025's PENDING) */
++       RSX_OQS_R_MULTI,          /* mode 1/2: [first, first + n) summed by the caller */
++       RSX_OQS_R_ALWAYS_TYPE,    /* not a ZPASS (type 1) report */
++       RSX_OQS_R_ALWAYS_MULTI,   /* mode 0: several segments, unknown sum (today's answer) */
++       RSX_OQS_R_ALWAYS_REUSE }; /* mode 1/2: the oldest segment's query index was handed out again */
++/* the no-wait submit's decision */
++enum { RSX_OQS_S_SUBMIT,         /* nothing open: submit */
++       RSX_OQS_S_REFUSE,         /* mode 0: open query, no submit */
++       RSX_OQS_S_SPLIT,          /* mode 1: closed; submit, then rsx_oqs_reopen after the list reset */
++       RSX_OQS_S_INLIST };       /* mode 2: ended and begun again in this list; no submit */
++
++typedef struct rsx_oqs_be {
++    void* u;
++    void (*begin)(void* u, uint64_t serial);    /* BeginQuery(heap, serial % N) */
++    void (*end)(void* u, uint64_t serial);      /* EndQuery(heap, serial % N) */
++    void (*wbegin)(void* u, uint64_t wserial);  /* mode 2 witness (its own heap) */
++    void (*wend)(void* u, uint64_t wserial);
++    void (*nprobe)(void* u, uint64_t nserial);  /* W_NULL: Begin + End of a zero-draw query (its own heap) */
++} rsx_oqs_be;
++/* verify witnesses (rsx_oqs_seg.wit) */
++#define RSX_OQS_W_WHOLE 1
++#define RSX_OQS_W_CHAIN 2
++#define RSX_OQS_W_NULL  4
++
++typedef struct rsx_oqs_seg {
++    int mode;                          /* KZ3_OQ_SPLIT: 0, 1, 2 */
++    int open;                          /* a segment is open in the current list */
++    uint64_t serial;                   /* next serial to hand out */
++    uint64_t open_serial, last_serial; /* the open one; the newest closed one */
++    uint64_t first_serial;             /* the first segment since the CLEAR */
++    uint32_t segs;                     /* segments since the CLEAR (= serial - first_serial) */
++    uint32_t seg_draws;                /* draws recorded in the open segment */
++    uint32_t win_splits;               /* segments closed by a split since the CLEAR (MULTI needs segs == win_splits + 1) */
++    uint32_t inlist_mark;              /* mode 2: the caller's unsubmitted count at the last in-list split of this list */
++    int w_open, w_whole, w_rep;        /* witness: open; not cut since it began; closed by the report just made */
++    uint64_t w_serial, w_last;
++    uint64_t n_segments, splits, inlist, reopen, w_cut, closes[RSX_OQS_C_N];
++    int wit;                           /* RSX_OQS_W_* (rsx_oqs_init: W_WHOLE for mode 2, as KZ3_OQ_SPLIT=2 alone) */
++    uint64_t n_serial, nprobes;        /* W_NULL: next null-probe serial; probes recorded */
++} rsx_oqs_seg;
++
++static inline void rsx_oqs_init(rsx_oqs_seg* s, int mode) { memset(s, 0, sizeof *s); s->mode = mode; s->wit = mode == 2 ? RSX_OQS_W_WHOLE : 0; }
++
++/* W_NULL: the zero-draw probe at a split boundary (the caller's segment is closed and the next not yet begun) */
++static inline void rsx_oqs_nprobe(rsx_oqs_seg* s, const rsx_oqs_be* be)
++{
++    if (!(s->wit & RSX_OQS_W_NULL)) return;
++    be->nprobe(be->u, s->n_serial++); s->nprobes++;
++}
++
++/* Open a segment (no-op when one is open). 1 = opened. */
++static inline int rsx_oqs_open(rsx_oqs_seg* s, const rsx_oqs_be* be)
++{
++    if (s->open) return 0;
++    if (s->mode == 2 && (s->wit & RSX_OQS_W_WHOLE) && s->segs == 0 && !s->w_open) {   /* the witness covers every segment of this CLEAR window */
++        be->wbegin(be->u, s->w_serial);
++        s->w_open = 1; s->w_whole = 1;
++    }
++    be->begin(be->u, s->serial);
++    s->open = 1; s->open_serial = s->serial++; s->seg_draws = 0;
++    s->segs++; s->n_segments++;
++    return 1;
++}
++/* A draw recorded while the segment is open (the probe's span). */
++static inline void rsx_oqs_draw(rsx_oqs_seg* s) { if (s->open) s->seg_draws++; }
++
++/* Close the open segment (1 = there was one). Every cause but SPLIT also ends the witness; only REPORT keeps it whole. */
++static inline int rsx_oqs_close(rsx_oqs_seg* s, const rsx_oqs_be* be, int cause)
++{
++    const int was = s->open;
++    if (was) {
++        be->end(be->u, s->open_serial);
++        s->last_serial = s->open_serial;
++        s->open = 0;
++        s->closes[cause]++;
++        if (cause == RSX_OQS_C_SPLIT) s->win_splits++;
++    }
++    if (s->w_open && cause != RSX_OQS_C_SPLIT) {
++        be->wend(be->u, s->w_serial);
++        s->w_last = s->w_serial++; s->w_open = 0;
++        if (cause == RSX_OQS_C_REPORT) s->w_rep = s->w_whole;
++        else {
++            if (cause != RSX_OQS_C_CLEAR && s->w_whole) s->w_cut++;
++            s->w_whole = 0;
++        }
++    }
++    return was;
++}
++
++/* CLEAR_REPORT_VALUE(ZPASS): the counter restarts; the next segment is the first of the window. */
++static inline void rsx_oqs_clear(rsx_oqs_seg* s, const rsx_oqs_be* be)
++{
++    rsx_oqs_close(s, be, RSX_OQS_C_CLEAR);
++    s->segs = 0; s->win_splits = 0;
++    s->first_serial = s->serial;
++}
++
++/* The no-wait submit with g_ld_unsubmitted > 0: what to do about an open segment. */
++static inline int rsx_oqs_split(rsx_oqs_seg* s, const rsx_oqs_be* be, int zpass_on)
++{
++    if (!s->open) return RSX_OQS_S_SUBMIT;
++    if (s->mode == 0) return RSX_OQS_S_REFUSE;
++    rsx_oqs_close(s, be, RSX_OQS_C_SPLIT);
++    if (s->mode == 2) {
++        rsx_oqs_nprobe(s, be);   /* W_NULL: after the End, before the next Begin */
++        s->inlist++;
++        if (zpass_on) rsx_oqs_open(s, be);
++        return RSX_OQS_S_INLIST;
++    }
++    s->splits++;
++    return RSX_OQS_S_SPLIT;
++}
++/* Mode 2: would mode 1 be splitting here? unsub = the caller's unsubmitted count (not reset by an in-list split), threshold = what the
++ * calling site needs before it submits (the chunk cut: the chunk size; the idle / write-back submit: 0). */
++static inline int rsx_oqs_inlist_due(const rsx_oqs_seg* s, uint32_t unsub, uint32_t threshold)
++{
++    const uint32_t v = unsub > s->inlist_mark ? unsub - s->inlist_mark : 0u;
++    return v > threshold;
++}
++/* Every list reset (a real submit or flush): nothing unsubmitted since an in-list split any more. */
++static inline void rsx_oqs_list_reset(rsx_oqs_seg* s) { s->inlist_mark = 0; }
++/* Mode 1, after the submit and the list reset: the next segment begins at once (only End, Close, Execute, Reset sit between). */
++static inline void rsx_oqs_reopen(rsx_oqs_seg* s, const rsx_oqs_be* be, int zpass_on)
++{
++    rsx_oqs_nprobe(s, be);   /* W_NULL: the real cross-list boundary (End, Close, Execute, Reset; the probe; the next Begin) */
++    if (!zpass_on) return;
++    rsx_oqs_open(s, be); s->reopen++;
++}
++
++/* GET_REPORT (type = arg >> 24) against a query heap of nq entries: closes the open segment, then classifies. *first / *n: the
++ * serials to read (SINGLE: last_serial, 1; MULTI: first_serial, segs). w_rep: the witness ended here whole (mode 2 compares). */
++static inline int rsx_oqs_report(rsx_oqs_seg* s, const rsx_oqs_be* be, uint32_t type, uint64_t nq, uint64_t* first, uint32_t* n)
++{
++    s->w_rep = 0;
++    rsx_oqs_close(s, be, RSX_OQS_C_REPORT);
++    *first = s->last_serial; *n = 1;
++    if (type != 1u) return RSX_OQS_R_ALWAYS_TYPE;
++    if (s->segs == 0) return RSX_OQS_R_NEVER;
++    if (s->segs == 1) return RSX_OQS_R_SINGLE;
++    if (s->mode == 0) return RSX_OQS_R_ALWAYS_MULTI;
++    if (s->segs != s->win_splits + 1u) return RSX_OQS_R_ALWAYS_MULTI;     /* not only splits: mode 0's answer (N-Q1 stays split-only) */
++    if (s->first_serial + nq <= s->serial) return RSX_OQS_R_ALWAYS_REUSE;   /* index first % nq was handed out again */
++    *first = s->first_serial;
++    *n = s->segs;
++    return RSX_OQS_R_MULTI;
++}
++
++/* ---- verify tallies: a measured count a against a reference ref ----
++ * eq / over (a > ref) / under; flip: one is zero and the other not (the only thing the guest's predicate reads); max_abs and max_ppm
++ * (|a - ref| * 10^6 / max(ref, 1)); hist[0] (over) / hist[1] (under) by the bit length of |a - ref|, the last bucket >= 2^14. The
++ * difference is taken in 64 bits. */
++#define RSX_OQS_HB 16
++typedef struct { uint64_t n, eq, over, under, flip, max_abs, max_ppm, hist[2][RSX_OQS_HB]; } rsx_oqs_tally;
++static inline void rsx_oqs_tally_add(rsx_oqs_tally* t, uint64_t a, uint64_t ref)
++{
++    t->n++;
++    if ((a == 0) != (ref == 0)) t->flip++;
++    if (a == ref) { t->eq++; return; }
++    const int over = a > ref;
++    const uint64_t d = over ? a - ref : ref - a;
++    if (over) t->over++; else t->under++;
++    int b = 0;
++    for (uint64_t x = d; x && b < RSX_OQS_HB - 1; x >>= 1) b++;
++    t->hist[over ? 0 : 1][b]++;
++    if (d > t->max_abs) t->max_abs = d;
++    const uint64_t r = ref ? ref : 1u;
++    const uint64_t ppm = d <= UINT64_MAX / 1000000u ? d * 1000000u / r : (d / r) * 1000000u;
++    if (ppm > t->max_ppm) t->max_ppm = ppm;
++}
++static inline int rsx_oqs_tally_clean(const rsx_oqs_tally* t) { return t->over == 0 && t->under == 0 && t->flip == 0; }
++
++/* ld_oqs_vdrain's per-entry feed: sw = segment sum vs whole witness, sc = segment sum vs chained twins, cw = chained vs whole;
++ * [multi] single (0) or multi-segment (1) window, [2] all. hw / hc: the entry has a whole witness / chained twins. */
++static inline void rsx_oqs_vfeed(rsx_oqs_tally sw[3], rsx_oqs_tally sc[3], rsx_oqs_tally cw[3], int multi, int hw, int hc,
++                                 uint64_t sum, uint64_t ch, uint64_t whole)
++{
++    const int m = multi != 0;
++    if (hw) { rsx_oqs_tally_add(&sw[m], sum, whole); rsx_oqs_tally_add(&sw[2], sum, whole); }
++    if (hc) { rsx_oqs_tally_add(&sc[m], sum, ch); rsx_oqs_tally_add(&sc[2], sum, ch); }
++    if (hw && hc) { rsx_oqs_tally_add(&cw[m], ch, whole); rsx_oqs_tally_add(&cw[2], ch, whole); }
++}
++/* W_NULL: every null probe read back (each should be exactly 0) */
++typedef struct { uint64_t n, nz, sum, max; } rsx_oqs_nullstat;
++static inline void rsx_oqs_null_add(rsx_oqs_nullstat* t, uint64_t x)
++{
++    t->n++; t->sum += x;
++    if (x) { t->nz++; if (x > t->max) t->max = x; }
++}
++/* The letters after KZ3_OQ_SPLIT's digit (e = the whole value, mode = its digit's mode): w whole, c chained, n null; 2 alone = 2w (the
++ * s124h condition). *note gets RSX_OQS_WN_* bits for the caller's log line: MODE1 (mode 1 takes only n: w / c dropped), NDROP (n with w
++ * or c: with a witness open the null probe is not a valid-usage test), BAD (any other character: no verify at all, so a mistyped run
++ * brief shows in the log instead of silently running another condition). */
++#define RSX_OQS_WN_MODE1 1
++#define RSX_OQS_WN_NDROP 2
++#define RSX_OQS_WN_BAD   4
++static inline int rsx_oqs_wit_parse(int mode, const char* e, int* note)
++{
++    *note = 0;
++    if (!mode || !e || !e[0]) return 0;
++    int wt = 0;
++    for (const char* c = e + 1; *c; c++) {
++        if (*c == 'w') wt |= RSX_OQS_W_WHOLE;
++        else if (*c == 'c') wt |= RSX_OQS_W_CHAIN;
++        else if (*c == 'n') wt |= RSX_OQS_W_NULL;
++        else { *note = RSX_OQS_WN_BAD; return 0; }
++    }
++    if (mode == 2 && !e[1]) wt = RSX_OQS_W_WHOLE;
++    if (mode == 1 && (wt & ~RSX_OQS_W_NULL)) { *note |= RSX_OQS_WN_MODE1; wt &= RSX_OQS_W_NULL; }
++    if ((wt & RSX_OQS_W_NULL) && (wt & (RSX_OQS_W_WHOLE | RSX_OQS_W_CHAIN))) { *note |= RSX_OQS_WN_NDROP; wt &= ~RSX_OQS_W_NULL; }
++    return wt;
++}
++
++/* The decision rule (patch 2233 header): sw = segment sum vs whole witness, sc = segment sum vs chained twins, cw = chained vs whole;
++ * null_n / null_nz = null probes read / nonzero (a W_NULL run, valid usage). A tally with n == 0 has no data.
++ * A clean null run never settles sum != whole: under vkd3d-proton (libs/vkd3d/command.c, d3d12_command_list_disable_query) the null
++ * probe's EndQuery on a query still in the reset state records vkCmdBeginQuery + vkCmdEndQuery at once, a real empty Vulkan query at the
++ * D3D12 boundary; the next segment's own vkCmdBeginQuery is lazy (handle_active_queries, at its first draw or render-pass begin), a
++ * different place. A wrong whole witness and a segment over-count entering at that lazy Begin give the same tallies with a clean null
++ * run, so the answer needs native Windows 2w (no Vulkan in between). nz > 0 is still a real leak (an empty query read samples). */
++enum { RSX_OQS_V_NO_DATA, RSX_OQS_V_PASS, RSX_OQS_V_LEAK, RSX_OQS_V_OVERLAP_UNRELIABLE, RSX_OQS_V_AMBIGUOUS_NEED_NATIVE,
++       RSX_OQS_V_SEG_PATH_BUG, RSX_OQS_V_N };
++static inline const char* rsx_oqs_verdict_name(int v)
++{
++    static const char* const n[RSX_OQS_V_N] = { "NO_DATA", "PASS", "LEAK", "OVERLAP_UNRELIABLE", "AMBIGUOUS_NEED_NATIVE", "SEG_PATH_BUG" };
++    return v >= 0 && v < RSX_OQS_V_N ? n[v] : "?";
++}
++static inline int rsx_oqs_verdict(const rsx_oqs_tally* sw, const rsx_oqs_tally* sc, const rsx_oqs_tally* cw, uint64_t null_n, uint64_t null_nz)
++{
++    if (!sw->n && !sc->n && !cw->n && !null_n) return RSX_OQS_V_NO_DATA;
++    if (null_nz) return RSX_OQS_V_LEAK;                                   /* a zero-draw query at the boundary read samples */
++    const int w_ok = !sw->n || rsx_oqs_tally_clean(sw);
++    if (sc->n && !rsx_oqs_tally_clean(sc)) {
++        if (cw->n && rsx_oqs_tally_clean(cw) && !w_ok) return RSX_OQS_V_SEG_PATH_BUG;   /* chained == whole != sum: our resolve / copy */
++        return RSX_OQS_V_OVERLAP_UNRELIABLE;                              /* chained != sum: overlapping queries are not trustworthy */
++    }
++    if (!w_ok || (cw->n && !rsx_oqs_tally_clean(cw)))                     /* sum (== chained when there is chained data) != whole */
++        return RSX_OQS_V_AMBIGUOUS_NEED_NATIVE;                           /* wrong whole witness or lazy-Begin over-count: native 2w decides */
++    return RSX_OQS_V_PASS;
++}
++
++#endif /* RSX_OQ_SEG_H */

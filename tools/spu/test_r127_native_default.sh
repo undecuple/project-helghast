@@ -11,7 +11,7 @@ OUT="$(mktemp -d)"; trap 'rm -rf "$OUT"' EXIT
 CC="${CC:-cc}"; S="$ROOT/tools/spu"
 $CC -std=gnu17 -O1 -w -msse4.1 -ffp-contract=off -I "$T/runtime/spu" -I "$T/include" -I "$T/runtime" -I "$ROOT/port/spu" -I "$S" \
   -o "$OUT/p" "$S/native_default_probe.c" "$ROOT/port/spu/kz3_native_jobs.c" "$ROOT/port/spu/kz3_native_post.c" \
-  "$ROOT/port/spu/kz3_native_dof.c" "$ROOT/port/spu/kz3_native_lp.c" "$ROOT/port/spu/kz3_native_skin.c" "$ROOT/port/spu/kz3_native_snd.c" "$S/native_xr_stubs.c" -lm >"$OUT/b.log" 2>&1 ||
+  "$ROOT/port/spu/kz3_native_dof.c" "$ROOT/port/spu/kz3_native_lp.c" "$ROOT/port/spu/kz3_native_skin.c" "$ROOT/port/spu/kz3_native_snd.c" "$S/native_xr_stubs.c" "$T/runtime/spu/tests/spu_gate_stubs.c" -lm >"$OUT/b.log" 2>&1 ||
   { echo "FAIL build: $(grep -m3 -E 'error|undefined' "$OUT/b.log" | cut -c1-200)"; exit 1; }
 fail=0
 chk() {  # name expected-lines... ; env passed via $ENVS

@@ -1,0 +1,362 @@
+KZ3 patch 2250: Keep the reason for async and template-prewarm PSO failures.
+
+Player logs showed async failures of 12/99, 22/390 and 5/8 builds across three
+desktop GPUs, and 15-21 template blob failures per run. A failed live PSO drops
+its draws. Log the failing stage, pipeline key, program hash and HRESULT so
+the next run can identify the affected shader or pipeline creation failure.
+
+The default stderr warnings keep the first compiler line (up to 511 bytes)
+and give async and prewarm separate limits of 32 details and one suppression
+line on failure 33. The async worker keeps the reason for the walker to log
+on drain. Shared shader failures keep their original reason for all dependent
+jobs without extra allocations. Shader and pipeline results follow the same
+compile, cache and draw paths.
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -10468,6 +10468,44 @@
+     return key;
+ }
+ 
++/* Patch 2250: snapshot a compiler diagnostic before releasing its COM blob. */
++typedef struct {
++    HRESULT hr;
++    char text[512];
++} ld_pso_failure;
++
++static ld_pso_failure ld_pso_compile_failure(HRESULT hr, ID3DBlob* err)
++{
++    ld_pso_failure failure = { .hr = hr };
++    if (err) {
++        const char* text = (const char*)err->lpVtbl->GetBufferPointer(err);
++        const size_t size = err->lpVtbl->GetBufferSize(err);
++        for (size_t i = 0; text && i < size && i < sizeof failure.text - 1; i++) {
++            if (text[i] == '\0' || text[i] == '\r' || text[i] == '\n') break;
++            failure.text[i] = text[i];
++        }
++    }
++    return failure;
++}
++
++static void ld_pso_log_failure(const char* path, u64 count, char stage, u64 key,
++                               u64 vs, u64 ps, const ld_pso_failure* failure)
++{
++    if (count > 32) {
++        if (count == 33) fprintf(stderr, "[pso-fail] %s: further failures suppressed after 32 details\n", path);
++        return;
++    }
++    if (stage == 'C') {
++        fprintf(stderr, "[pso-fail] %s create key=%016llx prog=%016llx/%016llx hr=0x%08x: pipeline creation returned no PSO\n",
++                path, (unsigned long long)key, (unsigned long long)vs, (unsigned long long)ps, (unsigned)failure->hr);
++    } else {
++        fprintf(stderr, "[pso-fail] %s %s key=%016llx prog=%016llx hr=0x%08x: %s\n",
++                path, stage == 'V' ? "vertex" : "pixel", (unsigned long long)key,
++                (unsigned long long)(stage == 'V' ? vs : ps), (unsigned)failure->hr,
++                failure->text[0] ? failure->text : "no compiler diagnostic");
++    }
++}
++
+ /* ===================== KZ3 patch 2071: shared pipeline template (RSX pass 67) =====================
+  * Cold-cache level starts stall the walker: every new pipeline is translated, compiled and created while the
+  * frame waits (K4: 245 pipelines, 16 s). A template (rsx_pso_template.h) lists the pipelines of an earlier session
+@@ -10480,7 +10518,7 @@
+  * LD_PSO_TEMPLATE_OUT=<file> writes this session's pipelines in the same format (every 5 s when it grew, at exit). */
+ #define LD_PT_FP_PAD 64u
+ typedef struct { u64 hash, first; u32 size; u8* bytes; } ld_pt_prog;   /* bytes: VP host order / FP guest bytes + pad */
+-typedef struct { u32 stage; u64 hash; u32 len; ID3DBlob* blob; int done; } ld_pt_blobent;
++typedef struct { u32 stage; u64 hash; u32 len; ID3DBlob* blob; int done; ld_pso_failure failure; } ld_pt_blobent;
+ static struct {
+     int out_on, in_on, started, stop;
+     char out_path[MAX_PATH], in_path[MAX_PATH];
+@@ -10496,6 +10534,7 @@
+     HANDLE scout, workers[8]; u32 n_workers;
+     LONGLONG t0, qpf;
+     volatile LONG built, failed_xlate, failed_blob, failed_pso, failed_key, lib_hits, staged;
++    unsigned failure_logs;                        /* blob and create failures, under cs */
+     volatile LONG used;                          /* walker lookups that found a template pipeline ready */
+     unsigned passes; unsigned long long scan_us, xlate_us, compile_us, create_us;
+     /* patch 2166: loaded-image ranges (guest vaddr begin/end), the one-off step-8 image pass, and which guest address
+@@ -10605,7 +10644,7 @@
+     return 1;
+ }
+ 
+-static ID3DBlob* ld_pt_blob(u32 stage, const char* src, u32 len)
++static ID3DBlob* ld_pt_blob(u32 stage, const char* src, u32 len, ld_pso_failure* failure)
+ {
+     const u64 hash = fnv1a(src, len, 1469598103934665603ull);
+     u32 idx = 0;
+@@ -10616,13 +10655,18 @@
+         while (!g_pt.blobs[idx].done) SleepConditionVariableCS(&g_pt.cv, &g_pt.cs, INFINITE);
+         ID3DBlob* b = g_pt.blobs[idx].blob;
+         if (b) b->lpVtbl->AddRef(b);
++        else *failure = g_pt.blobs[idx].failure;
+         LeaveCriticalSection(&g_pt.cs);
+         return b;
+     }
+     if (g_pt.n_blobs == g_pt.cap_blobs) {
+         const u32 cap = g_pt.cap_blobs ? 2u * g_pt.cap_blobs : 512u;
+         ld_pt_blobent* n = (ld_pt_blobent*)realloc(g_pt.blobs, cap * sizeof(ld_pt_blobent));
+-        if (!n) { LeaveCriticalSection(&g_pt.cs); return NULL; }
++        if (!n) {
++            LeaveCriticalSection(&g_pt.cs);
++            *failure = (ld_pso_failure){ E_OUTOFMEMORY, "cannot allocate prewarm blob entry" };
++            return NULL;
++        }
+         g_pt.blobs = n; g_pt.cap_blobs = cap;
+     }
+     idx = g_pt.n_blobs++;
+@@ -10634,9 +10678,10 @@
+     ID3DBlob* blob = ld_pl_load_blob(stage, hash, len);
+     if (!blob) {
+         ID3DBlob* err = NULL;
+-        if (FAILED(D3DCompile(src, len, stage == 'V' ? "xvs" : "xps", NULL, NULL, "main", stage == 'V' ? "vs_5_0" : "ps_5_0",
+-                              0, 0, &blob, &err)))
+-            blob = NULL;
++        const HRESULT hr = D3DCompile(src, len, stage == 'V' ? "xvs" : "xps", NULL, NULL, "main",
++                                      stage == 'V' ? "vs_5_0" : "ps_5_0", 0, 0, &blob, &err);
++        if (FAILED(hr)) blob = NULL;
++        if (!blob) *failure = ld_pso_compile_failure(hr, err);
+         if (err) err->lpVtbl->Release(err);
+         if (blob) shader_disk_cache_store(stage, src, len, hash, blob);
+         EnterCriticalSection(&g_pt.cs);
+@@ -10644,11 +10689,19 @@
+         LeaveCriticalSection(&g_pt.cs);
+     }
+     EnterCriticalSection(&g_pt.cs);
++    if (blob) blob->lpVtbl->AddRef(blob);
++    else g_pt.blobs[idx].failure = *failure;
+     g_pt.blobs[idx].blob = blob; g_pt.blobs[idx].done = 1;   /* the table keeps this reference */
+-    if (blob) blob->lpVtbl->AddRef(blob);
+     LeaveCriticalSection(&g_pt.cs);
+     WakeAllConditionVariable(&g_pt.cv);
+     return blob;
++}
++
++static void ld_pt_log_failure(const rsx_pt_rec* r, char stage, const ld_pso_failure* failure)
++{
++    EnterCriticalSection(&g_pt.cs);
++    ld_pso_log_failure("prewarm", ++g_pt.failure_logs, stage, r->key, r->vp_hash, r->fp_hash, failure);
++    LeaveCriticalSection(&g_pt.cs);
+ }
+ 
+ static void ld_pt_build(u32 ri, char* vs_hlsl, char* ps_hlsl, rsx_fp_constant_block* cb)
+@@ -10708,9 +10761,15 @@
+         u64 m[8]; int idx = 0;
+         if (rsx_vp_const_use(xi.vp_uc, xi.vp_instrs * 16u, m, &idx) >= 0 && !idx) ld_cd_hlsl_note(vs_hlsl, m, key, "prewarm");
+     }
+-    ID3DBlob* vs = ld_pt_blob('V', vs_hlsl, (u32)strlen(vs_hlsl));
+-    ID3DBlob* ps = vs ? ld_pt_blob('P', ps_hlsl, (u32)strlen(ps_hlsl)) : NULL;
+-    if (!vs || !ps) { if (vs) vs->lpVtbl->Release(vs); InterlockedIncrement(&g_pt.failed_blob); return; }
++    ld_pso_failure failure;
++    ID3DBlob* vs = ld_pt_blob('V', vs_hlsl, (u32)strlen(vs_hlsl), &failure);
++    ID3DBlob* ps = vs ? ld_pt_blob('P', ps_hlsl, (u32)strlen(ps_hlsl), &failure) : NULL;
++    if (!vs || !ps) {
++        InterlockedIncrement(&g_pt.failed_blob);
++        ld_pt_log_failure(r, vs ? 'P' : 'V', &failure);
++        if (vs) vs->lpVtbl->Release(vs);
++        return;
++    }
+     D3D12_INPUT_ELEMENT_DESC il[16];
+     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
+     ld_pso_desc_fill(&pd, il, vs, ps, &rs, masked ? r->layout_count : RSX_DSP_NUM_VERTEX_ATTR, r->attrs,
+@@ -10724,7 +10783,11 @@
+     EnterCriticalSection(&g_pt.cs);
+     g_pt.create_us += cus; g_pt.xlate_us += (unsigned long long)((tc - t0) * 1000000 / g_pt.qpf);
+     LeaveCriticalSection(&g_pt.cs);
+-    if (FAILED(hr) || !pso) { InterlockedIncrement(&g_pt.failed_pso); return; }
++    if (FAILED(hr) || !pso) {
++        InterlockedIncrement(&g_pt.failed_pso);
++        ld_pt_log_failure(r, 'C', &(ld_pso_failure){ .hr = hr });
++        return;
++    }
+     if (lib_hit) InterlockedIncrement(&g_pt.lib_hits);
+     InterlockedIncrement(&g_pt.built);
+     if (nat) InterlockedIncrement(&g_vn.pt_nat_built);   /* patch 2235 */
+@@ -11274,11 +11337,19 @@
+  * walker merges finished builds at its next PSO lookup: blobs into the memory and disk caches, the key into
+  * pso_keys.bin, the PSO into its entry. Statistics: [pso-async] every 256 frames while builds ran (awaited = draws
+  * that waited, await = their total wait). */
++/* Reuse the existing per-stage source allocation for diagnostics. A failed shared compile
++ * transfers that allocation to the table until its last job drains. */
++typedef struct {
++    ld_pso_failure failure;
++    char hlsl[];
++} ld_apso_source;
++enum { LD_APSO_COMPILE_FAILED = 2 };   /* e->blob holds an ld_apso_source instead of bytecode */
++
+ typedef struct ld_apso_job {
+     struct ld_apso_job* next;
+     u64 key, vs_hash, ps_hash;
+     u32 vs_len, ps_len;
+-    char* vs_src; char* ps_src;           /* NUL-terminated copies of the final HLSL */
++    ld_apso_source *vs_src, *ps_src;     /* NUL-terminated copies of the final HLSL */
+     ID3DBlob* vs; ID3DBlob* ps;           /* in: found by the walker (or NULL); out: compiled */
+     u8 vs_new, ps_new, masked, packed, depth;
+     rsx_apso_blob *vs_e, *ps_e;           /* in-flight compile entries this job owns (vs_own/ps_own) or waits for */
+@@ -11286,6 +11357,7 @@
+     render_state_t rs;
+     rsx_vertex_layout_plan layout;
+     ID3D12PipelineState* pso;
++    HRESULT create_hr;
+     unsigned compile_us, create_us;
+     LONGLONG t_submit;
+ } ld_apso_job;
+@@ -11313,19 +11385,26 @@
+     return on;
+ }
+ 
+-/* Worker: compile one blob; when the job owns an in-flight entry, publish the result to it (the table keeps a
+- * reference of its own). 1 = compiled. */
+-static int ld_apso_compile(const char* src, u32 len, const char* target, rsx_apso_blob* e, ID3DBlob** out)
++/* Worker: publish compiled bytecode or transfer the failed source with its diagnostic. 1 = compiled. */
++static int ld_apso_compile(ld_apso_source** src, u32 len, const char* target, rsx_apso_blob* e, ID3DBlob** out)
+ {
+     ID3DBlob* err = NULL;
+     *out = NULL;
+-    if (FAILED(D3DCompile(src, len, target[0] == 'v' ? "xvs" : "xps", NULL, NULL, "main", target, 0, 0, out, &err)))
+-        *out = NULL;
++    const HRESULT hr = D3DCompile((*src)->hlsl, len, target[0] == 'v' ? "xvs" : "xps", NULL, NULL, "main",
++                                  target, 0, 0, out, &err);
++    if (FAILED(hr)) *out = NULL;
++    if (!*out) (*src)->failure = ld_pso_compile_failure(hr, err);
+     if (err) err->lpVtbl->Release(err);
+     if (e) {
+         if (*out) (*out)->lpVtbl->AddRef(*out);
+         EnterCriticalSection(&g_apso.cs);
+-        rsx_apso_blob_publish(e, *out);
++        if (*out) {
++            rsx_apso_blob_publish(e, *out);
++        } else {
++            e->blob = *src;
++            *src = NULL;
++            e->done = LD_APSO_COMPILE_FAILED;
++        }
+         LeaveCriticalSection(&g_apso.cs);
+         WakeAllConditionVariable(&g_apso.cv);
+     }
+@@ -11338,7 +11417,7 @@
+     EnterCriticalSection(&g_apso.cs);
+     if (!e->done) g_apso.waits++;
+     while (!e->done) SleepConditionVariableCS(&g_apso.cv, &g_apso.cs, INFINITE);
+-    ID3DBlob* b = (ID3DBlob*)e->blob;
++    ID3DBlob* b = e->done == LD_APSO_COMPILE_FAILED ? NULL : (ID3DBlob*)e->blob;
+     if (b) b->lpVtbl->AddRef(b);
+     LeaveCriticalSection(&g_apso.cs);
+     return b;
+@@ -11357,8 +11436,8 @@
+         LARGE_INTEGER q0, q1, q2, f; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q0);
+         /* Owned blobs first (always compiled and published, even when the other stage failed: dependents wait on
+          * them), then the ones another job compiles (RSX pass 50: one in-flight compile per blob). */
+-        if (!j->vs && (j->vs_own || !j->vs_e)) j->vs_new = (u8)ld_apso_compile(j->vs_src, j->vs_len, "vs_5_0", j->vs_e, &j->vs);
+-        if (!j->ps && (j->ps_own || !j->ps_e)) j->ps_new = (u8)ld_apso_compile(j->ps_src, j->ps_len, "ps_5_0", j->ps_e, &j->ps);
++        if (!j->vs && (j->vs_own || !j->vs_e)) j->vs_new = (u8)ld_apso_compile(&j->vs_src, j->vs_len, "vs_5_0", j->vs_e, &j->vs);
++        if (!j->ps && (j->ps_own || !j->ps_e)) j->ps_new = (u8)ld_apso_compile(&j->ps_src, j->ps_len, "ps_5_0", j->ps_e, &j->ps);
+         if (!j->vs && j->vs_e && !j->vs_own) j->vs = ld_apso_wait(j->vs_e);
+         if (!j->ps && j->ps_e && !j->ps_own) j->ps = ld_apso_wait(j->ps_e);
+         QueryPerformanceCounter(&q1);
+@@ -11369,7 +11448,8 @@
+                              j->masked ? j->layout.attrs : NULL, j->masked, j->packed, j->depth,
+                              j->masked ? j->layout.fmt : NULL);
+             int lib_hit = 0;
+-            if (FAILED(ld_pl_create(&pd, &j->rs, j->key, &j->pso, &lib_hit))) j->pso = NULL;
++            j->create_hr = ld_pl_create(&pd, &j->rs, j->key, &j->pso, &lib_hit);
++            if (FAILED(j->create_hr)) j->pso = NULL;
+         }
+         QueryPerformanceCounter(&q2);
+         j->compile_us = (unsigned)((q1.QuadPart - q0.QuadPart) * 1000000 / f.QuadPart);
+@@ -11404,9 +11484,11 @@
+     ld_apso_job* j = (ld_apso_job*)calloc(1, sizeof *j);
+     if (!j) return 0;
+     j->vs_len = (u32)strlen(vs_hlsl); j->ps_len = (u32)strlen(ps_hlsl);
+-    j->vs_src = (char*)malloc((size_t)j->vs_len + 1u); j->ps_src = (char*)malloc((size_t)j->ps_len + 1u);
++    j->vs_src = (ld_apso_source*)malloc(sizeof *j->vs_src + (size_t)j->vs_len + 1u);
++    j->ps_src = (ld_apso_source*)malloc(sizeof *j->ps_src + (size_t)j->ps_len + 1u);
+     if (!j->vs_src || !j->ps_src) { free(j->vs_src); free(j->ps_src); free(j); return 0; }
+-    memcpy(j->vs_src, vs_hlsl, (size_t)j->vs_len + 1u); memcpy(j->ps_src, ps_hlsl, (size_t)j->ps_len + 1u);
++    memcpy(j->vs_src->hlsl, vs_hlsl, (size_t)j->vs_len + 1u);
++    memcpy(j->ps_src->hlsl, ps_hlsl, (size_t)j->ps_len + 1u);
+     j->vs_hash = fnv1a(vs_hlsl, j->vs_len, 1469598103934665603ull);
+     j->ps_hash = fnv1a(ps_hlsl, j->ps_len, 1469598103934665603ull);
+     int pb = 0, seen = 0;
+@@ -11418,8 +11500,8 @@
+     if (!j->ps && (j->ps = ld_pstat_disk_load('P', ps_hlsl, j->ps_len, j->ps_hash)) != NULL)
+         shader_blob_cache_insert_accounted(&g.ps_blobs, ps_hlsl, j->ps_len, j->ps_hash, j->ps, 'P', seen);
+     /* Blobs not in the caches: one in-flight compile each (RSX pass 50). Only the walker touches the table. */
+-    if (!j->vs) { int own = 0; j->vs_e = rsx_apso_blob_acquire(&g_apso.tab, 'V', j->vs_src, j->vs_len, j->vs_hash, &own); j->vs_own = (u8)own; }
+-    if (!j->ps) { int own = 0; j->ps_e = rsx_apso_blob_acquire(&g_apso.tab, 'P', j->ps_src, j->ps_len, j->ps_hash, &own); j->ps_own = (u8)own; }
++    if (!j->vs) { int own = 0; j->vs_e = rsx_apso_blob_acquire(&g_apso.tab, 'V', j->vs_src->hlsl, j->vs_len, j->vs_hash, &own); j->vs_own = (u8)own; }
++    if (!j->ps) { int own = 0; j->ps_e = rsx_apso_blob_acquire(&g_apso.tab, 'P', j->ps_src->hlsl, j->ps_len, j->ps_hash, &own); j->ps_own = (u8)own; }
+     j->key = key; j->rs = *rs;
+     j->masked = masked_layout != NULL; j->packed = (u8)packed; j->depth = g.depth != NULL;   /* 2076: 0/1/2 */
+     if (masked_layout) j->layout = *masked_layout;
+@@ -11435,6 +11517,18 @@
+     return 1;
+ }
+ 
++/* A finished job holds each entry until drain. The worker published its immutable outcome
++ * under cs before queuing this job for drain. */
++static void ld_apso_release_blob(rsx_apso_blob* e)
++{
++    const int failed = e && e->done == LD_APSO_COMPILE_FAILED;
++    void* result = NULL;
++    if (rsx_apso_blob_release(&g_apso.tab, e, &result) && result) {
++        if (failed) free(result);
++        else ((ID3DBlob*)result)->lpVtbl->Release((ID3DBlob*)result);
++    }
++}
++
+ /* Walker: merge the finished builds into the caches and their pending entries. */
+ static void ld_apso_drain(void)
+ {
+@@ -11448,17 +11542,17 @@
+         ld_apso_job* nx = j->next;
+         int pb = 0, seen = 0;
+         if (j->vs_new) {
+-            shader_disk_cache_store('V', j->vs_src, j->vs_len, j->vs_hash, j->vs);
+-            ID3DBlob* o = shader_blob_cache_find(&g.vs_blobs, j->vs_src, j->vs_len, j->vs_hash, &pb, &seen);
++            shader_disk_cache_store('V', j->vs_src->hlsl, j->vs_len, j->vs_hash, j->vs);
++            ID3DBlob* o = shader_blob_cache_find(&g.vs_blobs, j->vs_src->hlsl, j->vs_len, j->vs_hash, &pb, &seen);
+             if (o) o->lpVtbl->Release(o);
+-            else shader_blob_cache_insert_accounted(&g.vs_blobs, j->vs_src, j->vs_len, j->vs_hash, j->vs, 'V', seen);
++            else shader_blob_cache_insert_accounted(&g.vs_blobs, j->vs_src->hlsl, j->vs_len, j->vs_hash, j->vs, 'V', seen);
+         }
+         if (j->ps_new) {
+             seen = 0;
+-            shader_disk_cache_store('P', j->ps_src, j->ps_len, j->ps_hash, j->ps);
+-            ID3DBlob* o = shader_blob_cache_find(&g.ps_blobs, j->ps_src, j->ps_len, j->ps_hash, &pb, &seen);
++            shader_disk_cache_store('P', j->ps_src->hlsl, j->ps_len, j->ps_hash, j->ps);
++            ID3DBlob* o = shader_blob_cache_find(&g.ps_blobs, j->ps_src->hlsl, j->ps_len, j->ps_hash, &pb, &seen);
+             if (o) o->lpVtbl->Release(o);
+-            else shader_blob_cache_insert_accounted(&g.ps_blobs, j->ps_src, j->ps_len, j->ps_hash, j->ps, 'P', seen);
++            else shader_blob_cache_insert_accounted(&g.ps_blobs, j->ps_src->hlsl, j->ps_len, j->ps_hash, j->ps, 'P', seen);
+         }
+         if (j->pso) {
+             g_ld_pl_last_vs_hash = j->vs_hash; g_ld_pl_last_vs_len = j->vs_len;
+@@ -11466,15 +11560,23 @@
+             ld_pl_record(j->key, &j->rs, j->masked ? &j->layout : NULL, j->packed, j->depth);
+         } else {
+             g_apso.failed++;
++            if (!j->vs || !j->ps) {
++                const char stage = j->vs ? 'P' : 'V';
++                const rsx_apso_blob* e = j->vs ? j->ps_e : j->vs_e;
++                const ld_apso_source* failed = e ? (const ld_apso_source*)e->blob : (j->vs ? j->ps_src : j->vs_src);
++                ld_pso_log_failure("async", g_apso.failed, stage, j->key, j->vs_hash, j->ps_hash, &failed->failure);
++            } else {
++                ld_pso_log_failure("async", g_apso.failed, 'C', j->key, j->vs_hash, j->ps_hash,
++                                   &(ld_pso_failure){ .hr = j->create_hr });
++            }
+             if (j->masked && j->packed == 1 && rsx_vn_sig(&j->layout)) g_vn.pso_nat_fail++;   /* patch 2235 */
+         }
+         int merged = 0;
+         RSX_APSO_MERGE(g.psos, g.n_psos, j->key, j->pso, merged);
+         if (merged) g_apso.merged++;
+         else if (j->pso) j->pso->lpVtbl->Release(j->pso);
+-        void* tb = NULL;   /* the in-flight entries' last job: the table's blob reference goes */
+-        if (rsx_apso_blob_release(&g_apso.tab, j->vs_e, &tb) && tb) ((ID3DBlob*)tb)->lpVtbl->Release((ID3DBlob*)tb);
+-        if (rsx_apso_blob_release(&g_apso.tab, j->ps_e, &tb) && tb) ((ID3DBlob*)tb)->lpVtbl->Release((ID3DBlob*)tb);
++        ld_apso_release_blob(j->vs_e);
++        ld_apso_release_blob(j->ps_e);
+         g_apso.finished++;
+         g_apso.compile_us += j->compile_us; g_apso.create_us += j->create_us;
+         const u64 lat = (u64)((now.QuadPart - j->t_submit) * 1000000 / f.QuadPart);

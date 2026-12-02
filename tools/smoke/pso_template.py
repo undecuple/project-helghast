@@ -13,16 +13,18 @@ import struct
 import sys
 
 MAGIC = 0x54505A4B
-VERSION = 2                                     # v2 (patch 2165): vp_branch_bits after rs_words
+VERSION = 3                                     # v3 (patch 2235): attr_fmt[16], f4_key after rs[]; v2 (patch 2165) files are read
+                                                # with attr_fmt zero and written back as v3
 KEYVER = 1
 HDR = struct.Struct("<6I")                      # magic, version, rec_size, key_version, flags, count
-REC = struct.Struct("<Q5Q7I4I3I2I16s16H32I16s64I")
+REC = struct.Struct("<Q5Q7I4I3I2I16s16H32I16s64I16sQ")
+REC_V2_SIZE = REC.size - 24                     # v2 records end before attr_fmt, f4_key
 F_BUFFERED = 8
 MAX_RECS = 65536
 NAMES = ("key vp_hash vp_first fp_hash fp_first gamma_mask "
          "vp_instrs vp_start fp_size fp_ctrl cube_mask vtex_mask srgb_out "
          "shadow_mask argb_mask unnorm_mask flags layout_mask layout_stride layout_count rs_words vp_branch_bits").split()
-RS0 = len(REC.unpack(bytes(REC.size))) - 64     # index of rs[0] (the render_state_t words) in REC.unpack
+RS0 = len(REC.unpack(bytes(REC.size))) - 66     # index of rs[0] (the render_state_t words) in REC.unpack (attr_fmt, f4_key follow rs)
 # Fields that never select a different pipeline, so two records of one key may differ in them (RSX pass 73):
 #  vp_start: the VP slot; it reaches the HLSL only through a branching program's targets, and since patch 2077 the
 #            key hashes it for exactly those programs (rsx_vp_key_branch_base), so a clash in it is branch-free.
@@ -39,17 +41,19 @@ def read(path, strict=False):
     if len(data) < HDR.size:
         raise ValueError(f"{path}: too short")
     magic, ver, rsz, kver, flags, count = HDR.unpack_from(data)
-    if magic != MAGIC or ver != VERSION:
-        raise ValueError(f"{path}: not a template, or another format version (this tool reads v{VERSION}; v1 files predate patch 2165, re-export them)")
+    if magic != MAGIC or ver not in (2, VERSION):
+        raise ValueError(f"{path}: not a template, or another format version (this tool reads v2 and v{VERSION}; v1 files predate patch 2165, re-export them)")
     if kver != KEYVER:
         raise ValueError(f"{path}: key version {kver}, this tool knows {KEYVER}")
-    if rsz != REC.size:
-        raise ValueError(f"{path}: record size {rsz}, expected {REC.size}")
+    want = REC.size if ver == VERSION else REC_V2_SIZE
+    if rsz != want:
+        raise ValueError(f"{path}: record size {rsz}, expected {want} for v{ver}")
     if count > MAX_RECS or len(data) < HDR.size + count * rsz:
         raise ValueError(f"{path}: truncated or too many records ({count})")
     if strict and len(data) != HDR.size + count * rsz:
         raise ValueError(f"{path}: {len(data) - HDR.size - count * rsz} bytes after the last record")
-    recs = [data[HDR.size + i * rsz: HDR.size + (i + 1) * rsz] for i in range(count)]
+    pad = bytes(REC.size - rsz)                 # a v2 record gets attr_fmt and f4_key zero (float4, what v2 meant)
+    recs = [data[HDR.size + i * rsz: HDR.size + (i + 1) * rsz] + pad for i in range(count)]
     return flags, recs
 
 
@@ -123,7 +127,7 @@ def merge(out, ins, normalise_fields=True):
                 if normalise_fields and t[VP_START] < kept[VP_START]:
                     kept = kept[:VP_START] + (t[VP_START],) + kept[VP_START + 1:]
                     seen[k] = kept
-    names = {i: NOT_PIPELINE.get(i) or (NAMES[i] if i < len(NAMES) else f"rs[{i - RS0}]" if i >= RS0 else f"field#{i}")
+    names = {i: NOT_PIPELINE.get(i) or (NAMES[i] if i < len(NAMES) else ({RS0 + 64: "attr_fmt", RS0 + 65: "f4_key"}.get(i) or f"rs[{i - RS0}]") if i >= RS0 else f"field#{i}")
              for i in diff}
     bad = sorted(i for i in diff if i not in NOT_PIPELINE)
     if bad:

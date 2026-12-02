@@ -11,7 +11,7 @@ rc=0
 for cold in 1 0; do
   rm -f "$O/t_spu_lscold"
   gcc -std=gnu17 -O2 -msse4.1 -w -fno-strict-aliasing -DSPU_LS_COLD=$cold -I "$P/runtime/spu" -I "$P/include" \
-      -I "$P/runtime" -o "$O/t_spu_lscold" "$ROOT/tools/spu/test_spu_lscold.c" 2>&1 | grep -m5 -E 'error|undefined'
+      -I "$P/runtime" -o "$O/t_spu_lscold" "$ROOT/tools/spu/test_spu_lscold.c" "$P/runtime/spu/tests/spu_gate_stubs.c" 2>&1 | grep -m5 -E 'error|undefined'
   "$O/t_spu_lscold" || rc=1
 done
 exit $rc

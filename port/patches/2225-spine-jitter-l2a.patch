@@ -1,0 +1,121 @@
+KZ3 patch 2225 (RSX_SPINE_JITTER): host-only jitter of the inline publisher, for the L2a host tool (tools/smoke/test_l2a.sh). rsx_pub_set_jitter(seed) makes P hold a seeded-random number of the newest records (0..RSX_PUB_JITTER_MAX, one push in 11 a completion burst) instead of the fixed RSX_PUB_LAG, so inline work completes in a different order for every seed; the retire order (C1), the barrier kinds and the guest-visible result do not change, which is what L2a asserts. rsx_pub_jitter_sig() returns a signature of the holds drawn (equal for equal seeds, different for different seeds). Nothing in the product calls either function: the switch RSX_SPINE_JITTER (planned, default off, host only) is read by the harness tools/smoke/test_log_replay.c and handed over, so the product walker is byte-identical to patch 2197. Under jitter the log is legitimately non-empty between calls, so the call-boundary, pass-end and movie checks (lag-gated already) are gated on the seed too; the pass-start and after-drain checks stay. Mutants for test_l2a.sh: RSX_PUB_MUTANT_JITDROP (jitter loses the word stores), RSX_PUB_MUTANT_NOJIT (jitter ignored). Touches libs/video/rsx_pub.c and rsx_pub.h only.
+Rebased 2026-11-24 from branch o5-6a (e565f036, numbered 2209 there) onto 2209-2224 as 2225: placement only (rsx_pub.c/.h comments were reworded on main;
+the mutant list keeps both). Independent of 2223/2224.
+
+diff --git a/libs/video/rsx_pub.c b/libs/video/rsx_pub.c
+--- a/libs/video/rsx_pub.c
++++ b/libs/video/rsx_pub.c
+@@ -8,7 +8,7 @@
+  *
+  * Mutants for tools/smoke/test_pub_replay.sh and test_pub_locks.sh (each must make a named check fail): RSX_PUB_MUTANT_VAL (retire stores a
+  * wrong label word), _REC (the record truncates val), _NOBARRIER (barrier kinds are held like the rest), _NODRAIN (the pass end does not
+- * drain), _NOLAG (lag ignored), _OWNER (no owner check), _MOVIE (movie check never fires), _TOUCH (touch retires nothing), _LOCK (the movie
++ * drain), _NOLAG (lag ignored), _JITDROP and _NOJIT (patch 2225: tools/smoke/test_l2a.sh; jitter loses the word stores / is ignored), _OWNER (no owner check), _MOVIE (movie check never fires), _TOUCH (touch retires nothing), _LOCK (the movie
+  * check takes a lock through g_rsx_pub_mutant_lock: a lock-taking quiesce). */
+ #include "rsx_pub.h"
+ #include "rsx_guest_signal.h"
+@@ -43,6 +43,7 @@
+     const volatile uint32_t* stream;
+     uint32_t (*rd32)(uint32_t);
+     uint64_t tseq;                         /* the direct path's trace seq */
++    uint64_t jit_seed, jit_state, jit_sig; /* patch 2225: host-only jitter (set by the harness, never by the product; survives rsx_pub_configure) */
+     kzr_au64 begun, done;                  /* call counters: R is inside a call while begun != done (lock-free movie check) */
+     kzr_au32 pending;                      /* published by R after every push and retire */
+     pub_cnt c;
+@@ -65,6 +66,30 @@
+     return !i || i->cls != 'W';   /* S and N records carry no store: nothing to read back, they may wait */
+ }
+ 
++/* Patch 2225: the hold for the record just pushed. Jitter off: the fixed lag. Jitter on: seeded xorshift64*, 0..RSX_PUB_JITTER_MAX newest records stay
++ * pending, one push in 11 is a completion burst (hold 0). The sequence depends only on the seed and the number of pushes, so a run repeats exactly. */
++static unsigned pub_hold(void)
++{
++#ifdef RSX_PUB_MUTANT_NOJIT
++    return P.lag;
++#else
++    if (!P.jit_seed) return P.lag;
++    uint64_t x = P.jit_state;
++    x ^= x >> 12; x ^= x << 25; x ^= x >> 27; P.jit_state = x;
++    const uint64_t r = x * 0x2545F4914F6CDD1Dull;
++    unsigned h = (unsigned)((r >> 33) % 11u) == 0 ? 0u : (unsigned)((r >> 40) % (RSX_PUB_JITTER_MAX + 1u));
++    P.jit_sig = (P.jit_sig ^ h) * 0x100000001B3ull;
++    return h;
++#endif
++}
++void rsx_pub_set_jitter(uint64_t seed)
++{
++    P.jit_seed = seed;
++    P.jit_state = seed * 0x9E3779B97F4A7C15ull + 0x1234567ull; if (!P.jit_state) P.jit_state = 1;
++    P.jit_sig = 0xCBF29CE484222325ull;
++}
++uint64_t rsx_pub_jitter_sig(void) { return P.jit_seed ? P.jit_sig : 0u; }
++
+ static uint32_t pub_stream_off(void) { return P.stream ? *P.stream : 0u; }
+ 
+ static void pub_bad(const char* what, uint64_t seq, unsigned kind, uint32_t ea, uint32_t want, uint32_t got)
+@@ -86,6 +111,9 @@
+ #ifdef RSX_PUB_MUTANT_VAL
+     if (r->kind == RSX_GS_LABEL) val ^= 1u;
+ #endif
++#ifdef RSX_PUB_MUTANT_JITDROP
++    if (P.jit_seed && (r->flags & PUB_FLAG_STORE_W)) { CADD(P.c.retired, 1); return; }   /* jitter loses the word stores */
++#endif
+     if (r->flags & PUB_FLAG_STORE_W) { vm_write32(r->ea, val); CADD(P.c.stores, 1); }
+     else if (r->flags & PUB_FLAG_STORE_H) {
+         uint8_t* p = (uint8_t*)P.ptr[slot];
+@@ -192,7 +220,7 @@
+     P.owner = self;
+ #endif
+     atomic_store_explicit(&P.begun, atomic_load_explicit(&P.begun, memory_order_relaxed) + 1, memory_order_release);
+-    if (!P.lag && kzr_pub_pending(&P.pub)) pub_viol(&P.c.empty_bad, "log not empty at a call boundary", kzr_pub_pending(&P.pub));
++    if (!P.lag && !P.jit_seed && kzr_pub_pending(&P.pub)) pub_viol(&P.c.empty_bad, "log not empty at a call boundary", kzr_pub_pending(&P.pub));
+ 
+     const uint64_t seq = kzr_seq_alloc(&P.seq);
+     const uint32_t slot = (uint32_t)((seq - 1u) % P.cap);
+@@ -222,7 +250,8 @@
+     if (pend > CGET(P.c.held_max)) atomic_store_explicit(&P.c.held_max, pend, memory_order_relaxed);
+     pub_publish_pending();
+     if (barrier) CADD(P.c.barriers, 1);
+-    kzr_pub_retire_ready_upto(&P.pub, barrier ? seq : (seq > P.lag ? seq - P.lag : 0u));
++    const unsigned hold = pub_hold();
++    kzr_pub_retire_ready_upto(&P.pub, barrier ? seq : (seq > hold ? seq - hold : 0u));
+     pub_publish_pending();
+     atomic_store_explicit(&P.done, atomic_load_explicit(&P.begun, memory_order_relaxed), memory_order_release);
+     return cls == 'W' || cls == 'H';   /* S and N sites have no store to skip: the funnel does what it did (count, capture word) */
+@@ -250,7 +279,7 @@
+ void rsx_pub_pass_end(void)
+ {
+     if (!P.live || g_rsx_pub_mode == RSX_PUB_OFF) return;
+-    if (!P.lag && kzr_pub_pending(&P.pub)) pub_viol(&P.c.empty_bad, "log not empty at pass end", kzr_pub_pending(&P.pub));
++    if (!P.lag && !P.jit_seed && kzr_pub_pending(&P.pub)) pub_viol(&P.c.empty_bad, "log not empty at pass end", kzr_pub_pending(&P.pub));
+ #ifndef RSX_PUB_MUTANT_NODRAIN
+     rsx_pub_drain();
+ #endif
+@@ -284,7 +313,7 @@
+ 
+ int rsx_pub_movie_check(void)
+ {
+-    if (!P.live || g_rsx_pub_mode == RSX_PUB_OFF || P.lag) return 0;
++    if (!P.live || g_rsx_pub_mode == RSX_PUB_OFF || P.lag || P.jit_seed) return 0;
+ #ifdef RSX_PUB_MUTANT_LOCK
+     if (g_rsx_pub_mutant_lock) g_rsx_pub_mutant_lock();   /* a lock-taking quiesce: a lock the walker holds while it takes the one we hold */
+ #endif
+
+diff --git a/libs/video/rsx_pub.h b/libs/video/rsx_pub.h
+--- a/libs/video/rsx_pub.h
++++ b/libs/video/rsx_pub.h
+@@ -58,6 +58,14 @@
+ void rsx_pub_shutdown(void);
+ int  rsx_pub_mode(void);
+ unsigned rsx_pub_lag(void);
++/* KZ3 patch 2225: host-only jitter of the inline retire. seed != 0 makes P hold a seeded-random number
++ * (0..RSX_PUB_JITTER_MAX) of the newest records at every push, with an occasional completion burst (retire everything), instead of the fixed RSX_PUB_LAG:
++ * the order in which inline work completes inside its gates. The retire order (C1), the barrier kinds and the guest-visible result stay what they are, so
++ * the trace, the guest memory and the re-captured stream must be identical for every seed. Nothing in the product calls this: the switch RSX_SPINE_JITTER
++ * is read by the host harness (tools/smoke/test_log_replay.c) and handed over here; seed 0 = off (the default). rsx_pub_configure keeps the seed. */
++#define RSX_PUB_JITTER_MAX 24u
++void rsx_pub_set_jitter(uint64_t seed);
++uint64_t rsx_pub_jitter_sig(void);   /* FNV-1a over the holds drawn so far: equal for equal seeds and call sequences, different for different seeds (0 with jitter off) */
+ /* The walker's stream position (s_fifo_getoff) for the record's stream_off, and a guest word reader for verify's read-back: both set by
+  * cellGcmSys.c, which owns the variable and the guest access; NULL = stream_off 0 / no read-back. */
+ void rsx_pub_set_stream_src(const volatile uint32_t* p);

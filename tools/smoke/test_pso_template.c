@@ -106,7 +106,7 @@ static void test_image_pass(void)
     st.fp[0].size = fp_size; st.fp[0].hash = rsx_fp_structural_hash(fp, fp_size, RSX_PT_FP_SEED);
     rsx_pt_rec recs[3];
     for (int i = 0; i < 3; i++) { fill(&recs[i], 0x100 + (uint64_t)i, st.vp[0].hash, st.fp[0].hash); recs[i].vp_branch_bits = 0x11u * (uint32_t)i; recs[i].vp_instrs = 3; recs[i].fp_size = fp_size; }
-    CHECK(sizeof(rsx_pt_rec) == 560 && offsetof(rsx_pt_rec, vp_branch_bits) == 108);   /* the v2 layout of patch 2165 */
+    CHECK(sizeof(rsx_pt_rec) == 584 && offsetof(rsx_pt_rec, vp_branch_bits) == 108);   /* v2 layout of patch 2165 + v3 attr_fmt, f4_key (2235) */
     rsx_pt_qtab qt; CHECK(rsx_pt_qtab_build(&qt, 2));
     rsx_pt_qtab_add(&qt, rsx_pt_quick(vpf), 0, 0);
     rsx_pt_qtab_add(&qt, rsx_pt_quick(fp), 1, 0);
@@ -192,9 +192,10 @@ int main(int argc, char** argv)
     snprintf(m, sizeof m, "%s/m.kzpt", argv[1]); snprintf(bad, sizeof bad, "%s/bad.kzpt", argv[1]);
 
     CHECK(sizeof(rsx_pt_hdr) == 24);
-    CHECK(sizeof(rsx_pt_rec) == 560);      /* the Python tool's struct format has the same size */
+    CHECK(sizeof(rsx_pt_rec) == 584);      /* the Python tool's struct format has the same size (v3, patch 2235) */
+    CHECK(RSX_PT_REC_V2_SIZE == 560);      /* v2 records: everything before attr_fmt */
     CHECK(offsetof(rsx_pt_rec, key) == 0);
-    CHECK(RSX_PT_VERSION == 2);
+    CHECK(RSX_PT_VERSION == 3);
 
     /* write / read, a duplicate key and a record with an impossible rs_words are dropped */
     rsx_pt_rec ra[4], rb[3];

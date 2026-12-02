@@ -33,9 +33,21 @@ class BenchmarkTests(unittest.TestCase):
         base.mkdir(parents=True, exist_ok=True)
         cls.scratch = base / ("test-" + uuid.uuid4().hex)
         cls.scratch.mkdir()
+        # The benchmark drives the Windows launcher. On a Linux host an APPDATA folder selects that layout, so the
+        # launcher's native Linux state folders (XDG, outside the install) are not used and nothing lands in $HOME.
+        cls.saved_appdata = os.environ.get("APPDATA")
+        if os.name != "nt":
+            appdata = cls.scratch / "appdata"
+            appdata.mkdir()
+            os.environ["APPDATA"] = str(appdata)
 
     @classmethod
     def tearDownClass(cls):
+        if os.name != "nt":
+            if cls.saved_appdata is None:
+                os.environ.pop("APPDATA", None)
+            else:
+                os.environ["APPDATA"] = cls.saved_appdata
         def remove_readonly(function, path, _error):
             os.chmod(path, stat.S_IWRITE)
             function(path)

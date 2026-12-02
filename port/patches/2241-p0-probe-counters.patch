@@ -1,0 +1,640 @@
+KZ3 patch 2241 (native frame plan P0 Task 1): KZ3_P0_PROBE, the P0 counters in one diagnostic patch (default off, no behaviour change). KZ3_P0_PROBE unset / "" / "0" counts and prints nothing; "1" or "all" = every part; or a comma list of oq grp flush wbd dig park topo. Once per second from the present, window counters, each line carries flips= (dig carries the absolute flip number so two runs can be joined).
+
+Parts:
+- oq: [p0-oq] the no-wait submit's refusals while a query segment is open (ld_submit_nowait_body, split by site sink_end_impl vs other), the draws held (g_ld_unsubmitted) per refusal (avg, max, histogram), mode 1 splits and mode 2 in-list splits with the draws they held.
+- grp: [p0-grp] walker ms and draws per render-target group: sink_end wraps sink_end_impl in one QPC pair and classes the group by SET_SURFACE_FORMAT (shadowZ16, zonly, hdr, scene, hud_post; ASSUMPTION: the HUD and the post passes are not separable by the surface alone) plus rows per (class, size, formats). Empty / skipped groups are included.
+- flush: [p0-flush] ld_flush_w0 counts every drain by reason (n/flip, ms/flip, draws held since the previous flush, cb_used bytes), ring wraps without a drain by ring (ld_rm_try_wrap pscb / descriptors, ld_smp_wrap_nodrain; ok vs fallback to the drain, draws submitted), the vertex-constant-ring flushes per frame (max, frames with 1 and with 2 or more) and the ring sizes (block, ring, blocks).
+- wbd: [p0-wbd] per write-back reason (rsx_wbd_reason_name): drains/touches that ran, fence waits, blocked waits, fence-wait ms/flip (ld_wbd_wait), store ms/flip (ld_wbd_store) of which convert ms (ld_wbd_conv).
+- dig: [p0-dig] the per-query result digest for KZ3_OQ_SPLIT mode 0 vs 1: cumulative report count by class (rsx_oqs_report), segments per report, draw outcome (plain / predicated / skipped / always), the values written into the guest reports (n, zero, sum, max, and an order-free set digest = sum of a hash of (offset,value)), n_segments and splits; plus a window summary.
+- park: [p0-park] gcm_park_wake_wait calls, wall ms and thread CPU cycles (QueryThreadCycleTime) per flip, s_park_put_wakes, and the walker thread's cycles per second.
+- topo: [cpu-topo] logical / physical cores, processor groups, active count, once at the first query path or present.
+
+Files: libs/video/rsx_p0_probe.h (new, pure: parser, counters, class rule, the line formatters), rsx_live_draw.c (hooks and ld_p0_tick), cellGcmSys.c (gcm_park_wake_wait wrapper, rsx_p0_park_read). Switch off: one load and branch per hook.
+
+Pass 178 review fixes: [p0-dig] prints cumulative at every 256th flip (rsx_p0_dig_due), the first tick clears every window (rsx_p0_first_tick), the oq hook gets the held count captured before a forced-1 submit (g_p0_held), g_p0_wr is stored only under RSX_P0_WBD.
+
+NOT verified: built only through a MinGW -fsyntax-only -Wall pass of rsx_live_draw.c and cellGcmSys.c (no new warning); not run in the game. Host test tools/smoke/test_p0_probe.sh. The front-only floor (KZ3_SPLIT_PROBE=front) is NOT in this patch: design in the rsx notes.
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2464,8 +2464,32 @@
+                     (unsigned long long)uns, s_ww_nlines, (unsigned long long)s_ww_watch_full, (double)ps / ws);
+ }
+ 
++/* Patch 2241 (KZ3_P0_PROBE=park or all): calls, wall time and thread cycles (QueryThreadCycleTime: CPU the thread really ran, not the wait) spent inside
++ * gcm_park_wake_wait, and the PUT wakes. rsx_live_draw.c prints them in [p0-park]; read from the walker thread's present. */
++#include "rsx_p0_probe.h"
++static unsigned long long s_p0_park_calls, s_p0_park_ns, s_p0_park_cyc;
++static int s_p0_park_on = -1;
++void rsx_p0_park_read(unsigned long long out[4])
++{
++    out[0] = __atomic_load_n(&s_p0_park_calls, __ATOMIC_RELAXED); out[1] = __atomic_load_n(&s_p0_park_ns, __ATOMIC_RELAXED);
++    out[2] = __atomic_load_n(&s_p0_park_cyc, __ATOMIC_RELAXED); out[3] = (unsigned long long)(long)s_park_put_wakes;
++}
++static int gcm_park_wake_wait_body(u32 park_io, u32 park_word);
+ static int gcm_park_wake_wait(u32 park_io, u32 park_word)
+ {
++    if (__builtin_expect(s_p0_park_on < 0, 0)) s_p0_park_on = (rsx_p0_parse(getenv("KZ3_P0_PROBE"), NULL) & RSX_P0_PARK) ? 1 : 0;
++    if (__builtin_expect(!s_p0_park_on, 1)) return gcm_park_wake_wait_body(park_io, park_word);
++    static LARGE_INTEGER s_f;
++    if (!s_f.QuadPart) QueryPerformanceFrequency(&s_f);
++    LARGE_INTEGER a, b; ULONG64 c0 = 0, c1 = 0;
++    QueryPerformanceCounter(&a); QueryThreadCycleTime(GetCurrentThread(), &c0);
++    const int r = gcm_park_wake_wait_body(park_io, park_word);
++    QueryThreadCycleTime(GetCurrentThread(), &c1); QueryPerformanceCounter(&b);
++    s_p0_park_calls++; s_p0_park_ns += (unsigned long long)((double)(b.QuadPart - a.QuadPart) * 1e9 / (double)s_f.QuadPart); s_p0_park_cyc += (unsigned long long)(c1 - c0);
++    return r;
++}
++static int gcm_park_wake_wait_body(u32 park_io, u32 park_word)
++{
+     /* Patch 2234: KZ3_FRAME_CLOCK=1 ends the pass on the park (the frame thread's event wait replaces the 1 ms
+      * slices); 2 arms the record-only watch and runs the slices below unchanged. */
+     const int fclk = s_fclk_mode;
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -2981,6 +2981,16 @@
+ static void ld_submit_nowait_body(void);
+ static void ld_submit_nowait_at(const char* fn, int line);
+ #define ld_submit_nowait() ld_submit_nowait_at(__func__, __LINE__)
++/* Patch 2241 (KZ3_P0_PROBE, default off): the P0 counters of the native frame plan; rsx_p0_probe.h holds the pure parts, ld_p0_tick prints. */
++#include "rsx_p0_probe.h"
++static rsx_p0 g_p0;
++static u32 g_p0_held = 0xFFFFFFFFu;   /* pass 178: the draws held at a forced-1 submit (ld_rm_try_wrap, ld_smp_wrap_nodrain, write-back chunk/readback), for the [p0-oq] hook; 0xFFFFFFFF = none, the hook reads g_ld_unsubmitted */
++static int g_p0_inited, g_p0_wr;   /* g_p0_wr: the reason of the write-back drain or touch that is running (ld_wbd_wait has no reason argument) */
++static double g_p0_ms_per_tick;
++static u64 g_p0_last_exec;
++static u64 ld_p0_exec(void);
++static void ld_p0_init(void);
++#define P0_ON(bit) (__builtin_expect(g_p0.mask & (bit), 0))
+ 
+ /* ===========================================================================================================================
+  * KZ3 patch 2224: the remaining list calls as packet ops, the seal funnel, the B1 fill edge, the B2 busy rule.
+@@ -3150,14 +3160,19 @@
+ static int ld_rm_try_wrap(const int* rings, int n)
+ {
+     if (!ld_ring_fence_wait_on() || !g.ready) return 0;
++    const u32 p0_held = g_ld_unsubmitted;   /* patch 2241: the draws this wrap submits */
+     ld_seal(LDV_SEAL_RM_WRAP);   /* patch 2157: end an open occlusion query in this list, as ld_flush (patch 2025) does for the drain it replaces; patch 2224: through the seal funnel */
++    if (P0_ON(RSX_P0_OQ)) g_p0_held = p0_held;
+     g_ld_unsubmitted = 1;
+     ld_submit_nowait();
++    if (P0_ON(RSX_P0_OQ)) g_p0_held = 0xFFFFFFFFu;
+     if (g_ld_unsubmitted) {   /* an open query: the old drain */
+         if (++g_ld_rm_fallback_n <= 8)
+             fprintf(stderr, "[ld-ring] list not submitted (open query?): ring wrap drains as before n=%llu\n", g_ld_rm_fallback_n);
++        if (P0_ON(RSX_P0_FLUSH)) rsx_p0_wrap(&g_p0, rings[0] == LD_RM_PSCB ? 0 : 1, 0, 0);   /* patch 2241 */
+         return 0;
+     }
++    if (P0_ON(RSX_P0_FLUSH)) rsx_p0_wrap(&g_p0, rings[0] == LD_RM_PSCB ? 0 : 1, 1, p0_held);   /* patch 2241 */
+     for (int i = 0; i < n; i++) {
+         rsx_rm_wrap(ld_rm(rings[i]));
+         g_ld_rm_avoid_n[rings[i]]++;
+@@ -3216,13 +3231,18 @@
+ static int ld_smp_wrap_nodrain(void)
+ {
+     if (!ld_smp_nodrain_on() || ld_ring_fence_wait_on() || !g.ready) return 0;
++    const u32 p0_held = g_ld_unsubmitted;   /* patch 2241 */
+     ld_seal(LDV_SEAL_SMP_WRAP);   /* patch 2224: a cut of the open list, through the seal funnel (oq_close first) */
++    if (P0_ON(RSX_P0_OQ)) g_p0_held = p0_held;
+     g_ld_unsubmitted = 1;
+     ld_submit_nowait();
++    if (P0_ON(RSX_P0_OQ)) g_p0_held = 0xFFFFFFFFu;
+     if (g_ld_unsubmitted) {
+         if (++g_ld_smpnd_fallback <= 8) fprintf(stderr, "[ld-ring] smp-nodrain: list not submitted (open query?): the wrap drains as before n=%llu\n", g_ld_smpnd_fallback);
++        if (P0_ON(RSX_P0_FLUSH)) rsx_p0_wrap(&g_p0, 2, 0, 0);   /* patch 2241 */
+         return 0;
+     }
++    if (P0_ON(RSX_P0_FLUSH)) rsx_p0_wrap(&g_p0, 2, 1, p0_held);   /* patch 2241 */
+     if (g_ld_smpnd_mode == 2) g_ld_smpnd_unsub_wrap += rsx_smpu_unsub_count(&g_ld_smpu, g.fr_cur & 1u, SMP_RING_TABLES);
+     if ((++g_ld_smpnd_wraps & 255u) == 1u && g_ld_smpnd_wraps <= 1025u)
+         fprintf(stderr, "[ld-ring] smp-nodrain wraps=%llu waits=%llu fallback=%llu unfenced_at_wrap=%llu unfenced_at_take=%llu\n", g_ld_smpnd_wraps,
+@@ -4325,13 +4345,23 @@
+ /* Patch 2218 (RSX_W0_PROBES): every ld_flush call below this point goes through ld_flush_w0, the drain probe by call site (and
+  * by inside / outside a draw group); it calls ld_flush unchanged. No ld_flush call precedes this definition (static check in
+  * tools/smoke/test_w0_probe.sh). */
+-static void ld_flush_w0(ld_flush_reason reason, const char* fn, int line)
++static void ld_flush_w0_body(ld_flush_reason reason, const char* fn, int line)
+ {
+     if (__builtin_expect(!g_rsx_w0.on, 1)) { ld_flush(reason); return; }
+     const long long t0 = rsx_perf_now();
+     ld_flush(reason);
+     if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_seal(&g_rsx_w0, RSX_W0_K_DRAIN, fn, line, (uint64_t)(rsx_perf_now() - t0));
+ }
++/* Patch 2241 (KZ3_P0_PROBE=flush): flushes by reason (count, ms, the draws held since the previous flush, ring bytes used). */
++static void ld_flush_w0(ld_flush_reason reason, const char* fn, int line)
++{
++    if (__builtin_expect(!P0_ON(RSX_P0_FLUSH), 1)) { ld_flush_w0_body(reason, fn, line); return; }
++    const long long t0 = rsx_perf_now(); const u64 ex = ld_p0_exec(), cb = g.cb_used;
++    ld_flush_w0_body(reason, fn, line);
++    rsx_p0_flush(&g_p0, (int)reason, rsx_perf_now() - t0, ex - g_p0_last_exec, cb);
++    g_p0_last_exec = ex;
++    if (reason == LD_FLUSH_VERTEX_CONSTANT_RING) rsx_p0_vcb(&g_p0);
++}
+ #define ld_flush(r) ld_flush_w0((r), __func__, __LINE__)
+ 
+ /* Public wrapper for the RSX SET_REFERENCE / sync fence: block until the GPU
+@@ -16191,6 +16221,7 @@
+             u8* p = (u8*)guest_ptr(1u, g_rb.e[k].off, 16u);   /* location 1: IO offset in main memory */
+             if (p) {
+                 g_rb.n_written++; if (!v) g_rb.n_zero++;
++                if (P0_ON(RSX_P0_DIG)) rsx_p0_dig_value(&g_p0, g_rb.e[k].off, v);   /* patch 2241: the value the guest report gets */
+                 gcm_guest_signal_hostbe(RSX_GS_REPORT_RB, p + 8, g_rb.e[k].off + 8u, v);   /* patch 2190: E2, the renderer report write; capture tag 11 (patch 2171), ea = main-memory IO offset */
+             }
+         }
+@@ -16359,6 +16390,7 @@
+ static int ld_oq_enabled(void)
+ {
+     if (g_oq.on >= 0) return g_oq.on;
++    ld_p0_init();   /* patch 2241: the first query path, before the first draw */
+     const char* e = getenv("LD_COND_RENDER");
+     g_oq.on = !(e && e[0] == '0');
+     if (!g_oq.on) { fprintf(stderr, "[cond-render] off (LD_COND_RENDER=0)\n"); return 0; }
+@@ -16620,6 +16652,7 @@
+     ld_oqp_book(RSX_OQS_C_REPORT);
+     const int cls = rsx_oqs_report(&g_oq.sg, ld_oqbe(NULL), arg >> 24, LD_OQ_N, &first, &nseg);
+     g_oq.n_reports++;
++    if (P0_ON(RSX_P0_DIG)) rsx_p0_dig_report(&g_p0, cls, nseg);   /* patch 2241 */
+     const int i = ld_oq_slot(arg & 0xFFFFFFu, 1);
+     if (i < 0) return;
+     if (cls == RSX_OQS_R_MULTI && ld_oqs_multi(i, first, nseg, arg & 0xFFFFFFu)) return;   /* patch 2233: N-Q1 */
+@@ -17105,6 +17138,8 @@
+     if (!g.ready || !g_ld_unsubmitted) { if (__builtin_expect(g_oqs.probe, 0)) ld_oqp_refuse(!g.ready ? 2 : 1); return; }   /* patch 2233: [oq-probe] */
+     if (g_oq.sg.open || g_oq.sg.mode == 2) {   /* patch 2233 (KZ3_OQ_SPLIT): 0 refuses as before, 1 closes the query for this submit, 2 splits it in the list */
+         const int d = ld_oqs_split_decide();
++        /* patch 2241: the draws held by this refusal / split (g_ld_unsubmitted counts the draws since the last submit) */
++        if (P0_ON(RSX_P0_OQ) && d != RSX_OQS_S_SUBMIT) rsx_p0_oq(&g_p0, d == RSX_OQS_S_REFUSE ? 0 : d == RSX_OQS_S_SPLIT ? 1 : 2, ld_oqs_site(g_oqs.fn) == OQS_SITE_CHUNK, g_p0_held != 0xFFFFFFFFu ? g_p0_held : g_ld_unsubmitted);
+         if (d == RSX_OQS_S_REFUSE || d == RSX_OQS_S_INLIST) return;   /* refused (mode 0, mode 2's cadence) or split in the list (mode 2: g_ld_unsubmitted stays) */
+         if (d == RSX_OQS_S_SPLIT)
+         g_oqs.reopen_pending = 1;   /* ld_gt_begin, after this submit's Reset and g_ld_chunk++, begins the next segment (ld_oqs_list_start) */
+@@ -18935,7 +18970,9 @@
+         ld_gc_bind(g_zd_dir != NULL, indexed ? dc.n_verts : n_tri, n_tri,
+                    indexed ? (const u32*)((u8*)g.ib_mapped + ib_cur) : NULL,
+                    target, current_zslot, &sf, prim, indexed);
++    const u64 p0_always = g_oq.n_always;   /* patch 2241 */
+     const int oq_pred = split ? ld_oq_prepare_draw(pk) : ld_oq_before_draw();   /* patch 2025 */
++    if (P0_ON(RSX_P0_DIG)) rsx_p0_dig_draw(&g_p0, oq_pred < 0 ? 2 : oq_pred == 1 ? 1 : g_oq.n_always != p0_always ? 3 : 0);
+     if (oq_pred < 0) {
+         /* conditional render: the report says 0 samples, the RSX skips the draw */
+     } else if (indexed) {
+@@ -19184,8 +19221,14 @@
+     const int fp_on = __builtin_expect(g_rsx_fp_on, 0);   /* patch 2172 */
+     if (fp_on) ld_fp_draw_begin(r);
+     if (__builtin_expect(g_rsx_fcap_on, 0)) g_rsx_fcap_in_draw = 1;   /* patch 2171 */
++    long long p0_t = 0; rsx_dsp_surface p0_sf;   /* patch 2241: KZ3_P0_PROBE=grp, the walker time of this group by render-target class */
++    if (__builtin_expect(P0_ON(RSX_P0_GRP), 0)) { rsx_dsp_get_surface(&g.rsx, &p0_sf); p0_t = rsx_perf_now(); }
+     if (rsx_perf_draw_on() && draw_t0) ld_pd_draw(r, user, sink_end_impl);   /* patch 2135 */
+     else sink_end_impl(user, r);
++    if (__builtin_expect(p0_t != 0, 0)) {
++        const int c = rsx_p0_gclass(p0_sf.color_target, p0_sf.color_format, p0_sf.depth_format);
++        rsx_p0_grp(&g_p0, c, rsx_p0_gkey(c, p0_sf.clip_w, p0_sf.clip_h, p0_sf.color_format, p0_sf.depth_format), rsx_perf_now() - p0_t);
++    }
+     if (__builtin_expect(g_rsx_w0.on, 0)) ld_w0_group_end();   /* patch 2218: closes the group sink_end_impl opened */
+     if (__builtin_expect(g_rsx_fcap_in_draw, 0)) g_rsx_fcap_in_draw = 0;
+     if (fp_on && g_rsx_fp_on) rsx_fp_draw_end(g_rsx_fp, RSX_FP_CLOCK());   /* patch 2172 */
+@@ -21863,7 +21906,10 @@
+     const int block = g.fence->lpVtbl->GetCompletedValue(g.fence) < fence;
+     LARGE_INTEGER a, b, f;
+     QueryPerformanceCounter(&a);
+-    if (!ld_wait_fence_s(0 /*WBD_DRAIN*/, fence)) return 0;
++    const long long p0_t = P0_ON(RSX_P0_WBD) ? rsx_perf_now() : 0;   /* patch 2241: the fence wait of this reason */
++    const int p0_ok = ld_wait_fence_s(0 /*WBD_DRAIN*/, fence);
++    if (p0_t) rsx_p0_wbd_wait(&g_p0, g_p0_wr, block, rsx_perf_now() - p0_t);
++    if (!p0_ok) return 0;
+     if (!block) return 1;
+     QueryPerformanceCounter(&b); QueryPerformanceFrequency(&f);
+     *blocked_ns = (u64)((double)(b.QuadPart - a.QuadPart) * 1e9 / (double)f.QuadPart);
+@@ -21872,8 +21918,18 @@
+ }
+ 
+ /* Readback slot -> guest layout rows (the conversion of ld_rb_store, into any destination). 0 = the slot could not be mapped. */
++static long long g_p0_conv_ticks;   /* patch 2241: time inside ld_wbd_conv (map + swizzle loops) of the store running */
++static int ld_wbd_conv_body(u32 slot, u32 w, u32 h, u32 fmt, u8* dst, u32 dpitch);
+ static int ld_wbd_conv(u32 slot, u32 w, u32 h, u32 fmt, u8* dst, u32 dpitch)
+ {
++    if (__builtin_expect(!P0_ON(RSX_P0_WBD), 1)) return ld_wbd_conv_body(slot, w, h, fmt, dst, dpitch);
++    const long long t0 = rsx_perf_now();
++    const int r = ld_wbd_conv_body(slot, w, h, fmt, dst, dpitch);
++    g_p0_conv_ticks += rsx_perf_now() - t0;
++    return r;
++}
++static int ld_wbd_conv_body(u32 slot, u32 w, u32 h, u32 fmt, u8* dst, u32 dpitch)
++{
+     const u32 texel = fmt == (u32)DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u;
+     const u32 pitch = (w * texel + 255u) & ~255u;
+     u8* px = NULL; D3D12_RANGE rr = {0, (SIZE_T)pitch * h};
+@@ -21954,7 +22010,9 @@
+ static void ld_wbd_store(void* ctx, rsx_wbd_ent* e)
+ {
+     (void)ctx;
++    const long long p0_t = P0_ON(RSX_P0_WBD) ? rsx_perf_now() : 0; g_p0_conv_ticks = 0;   /* patch 2241 */
+     if (e->kind == RSX_WBD_SURF) ld_wbd_store_surf(e); else ld_wbd_store_move(e);
++    if (p0_t) rsx_p0_wbd_store(&g_p0, g_p0_wr, rsx_perf_now() - p0_t, g_p0_conv_ticks);
+ }
+ 
+ static void ld_wbd_publish_one(u32 ea, u32 val) { gcm_guest_signal(RSX_GS_SEM_BE, ea, val); }   /* patch 2212: a held label store */
+@@ -21966,6 +22024,7 @@
+     if (!g_wbd.n) { rsx_wbd_hold_flush(&g_wbd_hold, 0, reason, ld_wbd_publish_one); return 0; }
+     LDW_T0(st_t0);
+     LDS_PUSH(s_wb3, RSX_SB_WB);   /* patch 2188 */
++    if (P0_ON(RSX_P0_WBD)) { g_p0_wr = reason; rsx_p0_wbd_call(&g_p0, reason); }   /* patch 2241 */
+     const u32 r = rsx_wbd_drain(&g_wbd, reason, ld_wbd_wait, ld_wbd_store, NULL);
+     rsx_wbd_snap_publish(&g_wbd_snap, &g_wbd);
+     rsx_wbd_hold_flush(&g_wbd_hold, g_wbd.n, reason, ld_wbd_publish_one);   /* patch 2212: the bytes have landed, now the guest may see the label */
+@@ -21979,7 +22038,9 @@
+     rsx_pub_check_owner("2185 pending-store touch from a thread that is not P's owner");   /* patch 2197 (C7): counted, behaviour unchanged */
+     if (g_wbd_owner != GetCurrentThreadId()) { if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_wbd_skip(&g_rsx_w0); return; }   /* patch 2218: counted only, never drained here */
+     const u32 w0_n0 = g_wbd.n; const long long w0_t0 = __builtin_expect(g_rsx_w0.on, 0) ? rsx_perf_now() : 0;   /* patch 2218 */
++    if (P0_ON(RSX_P0_WBD)) g_p0_wr = reason;   /* patch 2241 */
+     if (rsx_wbd_touch(&g_wbd, location, offset, size, reason, ld_wbd_wait, ld_wbd_store, NULL)) {
++        if (P0_ON(RSX_P0_WBD)) rsx_p0_wbd_call(&g_p0, reason);   /* patch 2241: a touch that drained */
+         rsx_wbd_snap_publish(&g_wbd_snap, &g_wbd);
+         rsx_wbd_hold_flush(&g_wbd_hold, g_wbd.n, reason, ld_wbd_publish_one);   /* patch 2212 */
+     }
+@@ -21998,9 +22059,11 @@
+ static u32 ld_wbd_chunk(const u32* rec, const int* slots, u32 nrec, u32 for_off, u32 for_size)
+ {
+     ld_seal(LDV_SEAL_WBD_CHUNK);   /* as ld_flush does: a query ends in the list it began in; patch 2224: through the seal funnel */
++    if (P0_ON(RSX_P0_OQ)) g_p0_held = g_ld_unsubmitted;
+     g_ld_unsubmitted = 1;
+     const u64 f0 = g.fence_value;
+     ld_submit_nowait();
++    if (P0_ON(RSX_P0_OQ)) g_p0_held = 0xFFFFFFFFu;
+     if (!g.ready) return 0;
+     if (g.fence_value == f0) {   /* nothing was submitted: this chunk keeps today's synchronous store, after the older pending ones */
+         ld_wbd_drain(RSX_WBD_R_NOSUBMIT);
+@@ -22229,7 +22292,7 @@
+              * for them, so the stores read the readback buffers early. */
+             static int unsafe = -1;
+             if (unsafe < 0) { const char* e = getenv("LD_WB_UNSAFE_NOWAIT"); unsafe = e && atoi(e) ? 1 : 0; if (rsx_ceil_mask() & RSX_CEIL_RB) unsafe = 1; }   /* 2183 */
+-            if (unsafe) { g_ld_unsubmitted = 1; ld_submit_nowait(); }
++            if (unsafe) { if (P0_ON(RSX_P0_OQ)) g_p0_held = g_ld_unsubmitted; g_ld_unsubmitted = 1; ld_submit_nowait(); if (P0_ON(RSX_P0_OQ)) g_p0_held = 0xFFFFFFFFu; }
+             else ld_flush(LD_FLUSH_READBACK);
+             g_ld_wb.waits++;
+             if (!g.ready) break;
+@@ -23332,11 +23395,85 @@
+     fflush(stderr);
+ }
+ 
++/* Patch 2241: KZ3_P0_PROBE. The running draw-group count; the init (parse, clock, [cpu-topo]); the once-per-second lines from the present. */
++static u64 ld_p0_exec(void) { return (u64)g_ld_stats.groups_executed; }
++extern void rsx_p0_park_read(unsigned long long out[4]) __attribute__((weak));   /* cellGcmSys.c: calls, wall ns, thread cycles, PUT wakes */
++static void ld_p0_init(void)
++{
++    if (g_p0_inited) return;
++    g_p0_inited = 1;
++    int bad = 0;
++    const char* e = getenv("KZ3_P0_PROBE");
++    g_p0.mask = rsx_p0_parse(e, &bad);
++    if (bad) fprintf(stderr, "[p0] KZ3_P0_PROBE=%s: unknown part ignored (oq grp flush wbd dig park topo, or 1/all)\n", e);
++    if (!g_p0.mask) return;
++    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
++    g_p0_ms_per_tick = 1000.0 / (double)f.QuadPart;
++    fprintf(stderr, "[p0] KZ3_P0_PROBE=%s: parts 0x%X (patch 2241, diagnostic: lines once per second; a probe-inflated run is never an fps run)\n", e, g_p0.mask);
++    if (g_p0.mask & RSX_P0_TOPO) {
++        unsigned logical = 0, physical = 0, groups = 0; DWORD len = 0;
++        GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
++        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX* buf = len ? (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*)malloc(len) : NULL;
++        if (buf && GetLogicalProcessorInformationEx(RelationProcessorCore, buf, &len)) {
++            for (DWORD o = 0; o < len;) {
++                const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX* x = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*)((const char*)buf + o);
++                if (!x->Size) break;
++                if (x->Relationship == RelationProcessorCore) {
++                    physical++;
++                    for (WORD gi = 0; gi < x->Processor.GroupCount; gi++) logical += (unsigned)__builtin_popcountll((unsigned long long)x->Processor.GroupMask[gi].Mask);
++                }
++                o += x->Size;
++            }
++        }
++        free(buf);
++        groups = (unsigned)GetActiveProcessorGroupCount();
++        char b[160]; rsx_p0_fmt_topo(b, sizeof b, logical, physical, groups, (unsigned)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
++        fputs(b, stderr);
++    }
++}
++static void ld_p0_tick(void)
++{
++    if (!g_p0_inited) ld_p0_init();
++    if (!g_p0.mask) return;
++    rsx_p0_flip(&g_p0);
++    static unsigned long long park0[4], thr0;
++    const long long now = rsx_perf_now();
++    unsigned long long thr = 0; QueryThreadCycleTime(GetCurrentThread(), &thr);
++    if (!g_p0.t_last) {
++        g_p0.t_last = now; g_p0.f_last = g_ld_frames; thr0 = thr; rsx_p0_first_tick(&g_p0);
++        if (rsx_p0_park_read) rsx_p0_park_read(park0);
++        return;
++    }
++    if (P0_ON(RSX_P0_DIG) && rsx_p0_dig_due(&g_p0, g_ld_frames)) {   /* pass 178: every 256 flips, independent of the 1 s window */
++        static char b[1024];
++        static const char* const cn[8] = { "never", "single", "multi", "always_type", "always_multi", "always_reuse", "?", "?" };
++        g_p0.dmode = g_oq.sg.mode; g_p0.segments = (uint64_t)g_oq.n_segments; g_p0.splits = (uint64_t)g_oq.sg.splits;
++        rsx_p0_fmt_dig(b, sizeof b, &g_p0, g_ld_frames, cn, 8); fputs(b, stderr); rsx_p0_clear_dig(&g_p0);
++    }
++    const double win_ms = (double)(now - g_p0.t_last) * g_p0_ms_per_tick;
++    if (win_ms < 1000.0) return;
++    uint32_t flips = g_ld_frames - g_p0.f_last; if (!flips) flips = 1;
++    static char b[6144];
++    static const char* const fl_names[LD_FLUSH_REASON_COUNT] = { "present", "guest_ref", "vertex_ring", "vcb_ring", "retire", "movie", "movie_present", "readback", "pcb_ring", "desc_ring", "shutdown", "upload_ring" };
++    if (g_p0.mask & RSX_P0_OQ)    { rsx_p0_fmt_oq(b, sizeof b, &g_p0, flips); fputs(b, stderr); rsx_p0_clear_oq(&g_p0); }
++    if (g_p0.mask & RSX_P0_GRP)   { rsx_p0_fmt_grp(b, sizeof b, &g_p0, flips, g_p0_ms_per_tick); fputs(b, stderr); rsx_p0_clear_grp(&g_p0); }
++    if (g_p0.mask & RSX_P0_FLUSH) { rsx_p0_fmt_flush(b, sizeof b, &g_p0, flips, g_p0_ms_per_tick, fl_names, LD_FLUSH_REASON_COUNT, (uint32_t)CB_BLOCK_ALIGNED, (uint32_t)CB_RING_BYTES); fputs(b, stderr); rsx_p0_clear_flush(&g_p0); }
++    if (g_p0.mask & RSX_P0_WBD)   { rsx_p0_fmt_wbd(b, sizeof b, &g_p0, flips, g_p0_ms_per_tick, rsx_wbd_reason_name, RSX_WBD_R_N); fputs(b, stderr); rsx_p0_clear_wbd(&g_p0); }
++    if (g_p0.mask & RSX_P0_PARK) {
++        unsigned long long pk[4] = {0, 0, 0, 0};
++        if (rsx_p0_park_read) rsx_p0_park_read(pk);
++        rsx_p0_fmt_park(b, sizeof b, pk[0] - park0[0], pk[1] - park0[1], pk[2] - park0[2], pk[3], thr - thr0, win_ms, flips);
++        fputs(b, stderr); memcpy(park0, pk, sizeof pk);
++    }
++    thr0 = thr; g_p0.t_last = now; g_p0.f_last = g_ld_frames;
++}
++
+ static void ld_present_body(u32 buffer_id)
+ {
+     if (!g.ready) return;
+     gcm_guest_signal_note(RSX_GS_PRESENT, buffer_id, 0u);   /* patch 2190: E14 (stays on the walker thread) */
+     ld_oqs_present_tick();   /* patch 2233: [oq-split] / [oq-probe] */
++    ld_p0_tick();   /* patch 2241: KZ3_P0_PROBE lines */
+ 
+     /* LD_SURF_DUMP=<dir>: dump EVERY live surface once, with its non-black
+      * count, at LD_SURF_DUMP_FRAME (default 1200).
+diff --git a/libs/video/rsx_p0_probe.h b/libs/video/rsx_p0_probe.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_p0_probe.h
+@@ -0,0 +1,255 @@
++/* KZ3 patch 2241 (native frame plan P0 Task 1): KZ3_P0_PROBE, the P0 counters of the native frame plan, one patch, all
++ * diagnostic, default off. KZ3_P0_PROBE unset / "" / "0" = nothing is counted and nothing is printed. "1" or "all" = every part;
++ * otherwise a comma list of: oq grp flush wbd dig park topo. rsx_live_draw.c owns the instance and the hooks, cellGcmSys.c the park
++ * counters; this header holds the pure parts (parser, counters, class rules, the line formatters) so tools/smoke/test_p0_probe.sh can
++ * run them with no Windows types. Every counter is a window counter (reset by its line) except the [p0-dig] cum fields.
++ * Lines (once per second, from the present): [p0-oq] [p0-grp] [p0-flush] [p0-wbd] [p0-dig] [p0-park]; [cpu-topo] once. */
++#ifndef RSX_P0_PROBE_H
++#define RSX_P0_PROBE_H
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <stdlib.h>
++
++enum { RSX_P0_OQ = 1, RSX_P0_GRP = 2, RSX_P0_FLUSH = 4, RSX_P0_WBD = 8, RSX_P0_DIG = 16, RSX_P0_PARK = 32, RSX_P0_TOPO = 64, RSX_P0_ALL = 127 };
++#define RSX_P0_R  16   /* reasons (flush and write-back) */
++#define RSX_P0_GK 24   /* render-target group keys */
++
++/* Parser. NULL, "", "0" = 0. "1" / "all" = RSX_P0_ALL. A comma list ORs the names; an unknown name sets *bad (and is ignored). */
++static inline unsigned rsx_p0_parse(const char* e, int* bad)
++{
++    static const struct { const char* n; unsigned b; } t[] = { {"oq", RSX_P0_OQ}, {"grp", RSX_P0_GRP}, {"flush", RSX_P0_FLUSH}, {"wbd", RSX_P0_WBD},
++                                                               {"dig", RSX_P0_DIG}, {"park", RSX_P0_PARK}, {"topo", RSX_P0_TOPO} };
++    unsigned m = 0;
++    if (bad) *bad = 0;
++    if (!e || !e[0] || !strcmp(e, "0")) return 0;
++    if (!strcmp(e, "1") || !strcmp(e, "all")) return RSX_P0_ALL;
++    const char* p = e;
++    while (*p) {
++        const char* q = strchr(p, ','); size_t l = q ? (size_t)(q - p) : strlen(p); int ok = 0;
++        for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) if (strlen(t[i].n) == l && !strncmp(p, t[i].n, l)) { m |= t[i].b; ok = 1; }
++        if (!ok && l && bad) *bad = 1;
++        p += l; if (*p == ',') p++;
++    }
++    return m;
++}
++
++/* Render-target group class from SET_SURFACE_FORMAT: the colour mask (colour_target 0 = no colour), colour format, depth format
++ * (1 Z16, 2 Z24S8, 0 none). ASSUMPTION: "hud_post" = a colour target without a zeta; the HUD and the post passes are not separable by
++ * the surface alone, so the per-key rows (size, formats) are printed too. */
++enum { RSX_P0_G_SHADOW, RSX_P0_G_ZONLY, RSX_P0_G_HDR, RSX_P0_G_SCENE, RSX_P0_G_HUDPOST, RSX_P0_G_N };
++static const char* const rsx_p0_gname[RSX_P0_G_N] = { "shadowZ16", "zonly", "hdr", "scene", "hud_post" };
++static inline int rsx_p0_gclass(uint32_t color_target, uint32_t color_fmt, uint32_t depth_fmt)
++{
++    if (!color_target) return depth_fmt == 1u ? RSX_P0_G_SHADOW : RSX_P0_G_ZONLY;
++    if (color_fmt == 0xBu) return RSX_P0_G_HDR;
++    return depth_fmt ? RSX_P0_G_SCENE : RSX_P0_G_HUDPOST;
++}
++static inline uint64_t rsx_p0_gkey(int cls, uint32_t w, uint32_t h, uint32_t cfmt, uint32_t dfmt)
++{
++    return (uint64_t)(unsigned)cls | ((uint64_t)(w & 0xFFFFu) << 8) | ((uint64_t)(h & 0xFFFFu) << 24) | ((uint64_t)(cfmt & 0xFFu) << 40) | ((uint64_t)(dfmt & 0xFFu) << 48) | (1ull << 63);
++}
++
++typedef struct {
++    unsigned mask;
++    /* oq: the no-wait submit while a query segment is open (g_oq.sg.open) */
++    uint64_t oq_ref[2], oq_ref_held[2], oq_ref_held_max[2];   /* [0] chunk site (sink_end_impl), [1] other; draws unsubmitted at the refusal */
++    uint64_t oq_split, oq_split_held, oq_inlist, oq_inlist_held;   /* mode 1 close-and-submit, mode 2 split in the list */
++    uint64_t oq_held_hist[6];   /* held at a refusal: 0, 1-15, 16-63, 64-127, 128-255, 256+ */
++    /* grp */
++    struct { uint64_t key, n, ticks, tmax; } g[RSX_P0_GK]; uint64_t g_over_n, g_over_ticks; uint64_t cls_n[RSX_P0_G_N], cls_ticks[RSX_P0_G_N];
++    /* flush by reason (ld_flush_body) and ring wraps */
++    uint64_t f_n[RSX_P0_R], f_ticks[RSX_P0_R], f_draws[RSX_P0_R], f_draws_max[RSX_P0_R], f_cb[RSX_P0_R]; uint64_t f_last_exec[RSX_P0_R];
++    uint64_t wrap_ok[3], wrap_fb[3], wrap_draws[3];   /* ring 0 pscb (rm try wrap), 1 descriptors (rm try wrap), 2 sampler no-drain */
++    uint64_t vcb_frame, vcb_frame_max, vcb_frames_ge1, vcb_frames_ge2, vcb_frames;
++    /* wbd by reason */
++    uint64_t w_calls[RSX_P0_R], w_waits[RSX_P0_R], w_blocked[RSX_P0_R], w_fence[RSX_P0_R], w_store_n[RSX_P0_R], w_store[RSX_P0_R], w_conv[RSX_P0_R];
++    int w_reason;
++    /* dig: the per-query result equivalence digest (window + cum) */
++    uint64_t d_cls[8], d_nseg[4], d_draw[4], d_val_n, d_val_zero, d_val_sum, d_val_set, d_val_max;   /* d_draw: plain, pred, skip, always */
++    uint64_t c_cls[8], c_nseg[4], c_draw[4], c_val_n, c_val_zero, c_val_sum, c_val_set, c_val_max, c_reports;
++    int dmode; uint64_t segments, splits;   /* cumulative g_oq.n_segments / splits, set when the line is printed */
++    /* tick */
++    long long t_last; uint32_t f_last; int topo_done; uint32_t dig_last;   /* dig_last: the g_ld_frames of the last cumulative [p0-dig] print */
++} rsx_p0;
++
++static inline int rsx_p0_on(const rsx_p0* p, unsigned bit) { return (p->mask & bit) != 0; }
++static inline int rsx_p0_hb(uint64_t held) { return held == 0 ? 0 : held < 16 ? 1 : held < 64 ? 2 : held < 128 ? 3 : held < 256 ? 4 : 5; }
++/* oq: kind 0 refused, 1 split (mode 1: closed for a submit), 2 in-list (mode 2) */
++static inline void rsx_p0_oq(rsx_p0* p, int kind, int site_chunk, uint64_t held)
++{
++    const int s = site_chunk ? 0 : 1;
++    if (kind == 0) { p->oq_ref[s]++; p->oq_ref_held[s] += held; if (held > p->oq_ref_held_max[s]) p->oq_ref_held_max[s] = held; p->oq_held_hist[rsx_p0_hb(held)]++; }
++    else if (kind == 1) { p->oq_split++; p->oq_split_held += held; }
++    else { p->oq_inlist++; p->oq_inlist_held += held; }
++}
++static inline void rsx_p0_grp(rsx_p0* p, int cls, uint64_t key, long long ticks)
++{
++    p->cls_n[cls]++; p->cls_ticks[cls] += (uint64_t)ticks;
++    for (int i = 0; i < RSX_P0_GK; i++) {
++        if (p->g[i].key == key) { p->g[i].n++; p->g[i].ticks += (uint64_t)ticks; if ((uint64_t)ticks > p->g[i].tmax) p->g[i].tmax = (uint64_t)ticks; return; }
++        if (!p->g[i].key) { p->g[i].key = key; p->g[i].n = 1; p->g[i].ticks = (uint64_t)ticks; p->g[i].tmax = (uint64_t)ticks; return; }
++    }
++    p->g_over_n++; p->g_over_ticks += (uint64_t)ticks;
++}
++/* flush: executed = the running draw-group count at the flush; the draws since the previous flush of any reason are held by it */
++static inline void rsx_p0_flush(rsx_p0* p, int reason, long long ticks, uint64_t draws_since, uint64_t cb_used)
++{
++    if (reason < 0 || reason >= RSX_P0_R) return;
++    p->f_n[reason]++; p->f_ticks[reason] += (uint64_t)ticks; p->f_draws[reason] += draws_since; p->f_cb[reason] += cb_used;
++    if (draws_since > p->f_draws_max[reason]) p->f_draws_max[reason] = draws_since;
++}
++static inline void rsx_p0_vcb(rsx_p0* p) { p->vcb_frame++; }
++static inline void rsx_p0_wrap(rsx_p0* p, int ring, int ok, uint64_t draws) { if (ring < 0 || ring > 2) return; if (ok) { p->wrap_ok[ring]++; p->wrap_draws[ring] += draws; } else p->wrap_fb[ring]++; }
++static inline void rsx_p0_flip(rsx_p0* p)
++{
++    p->vcb_frames++;
++    if (p->vcb_frame >= 1) p->vcb_frames_ge1++;
++    if (p->vcb_frame >= 2) p->vcb_frames_ge2++;
++    if (p->vcb_frame > p->vcb_frame_max) p->vcb_frame_max = p->vcb_frame;
++    p->vcb_frame = 0;
++}
++static inline void rsx_p0_wbd_call(rsx_p0* p, int reason) { if (reason >= 0 && reason < RSX_P0_R) p->w_calls[reason]++; }
++static inline void rsx_p0_wbd_wait(rsx_p0* p, int reason, int blocked, long long ticks)
++{
++    if (reason < 0 || reason >= RSX_P0_R) return;
++    p->w_waits[reason]++; if (blocked) p->w_blocked[reason]++; p->w_fence[reason] += (uint64_t)ticks;
++}
++static inline void rsx_p0_wbd_store(rsx_p0* p, int reason, long long store_ticks, long long conv_ticks)
++{
++    if (reason < 0 || reason >= RSX_P0_R) return;
++    p->w_store_n[reason]++; p->w_store[reason] += (uint64_t)store_ticks; p->w_conv[reason] += (uint64_t)conv_ticks;
++}
++/* dig: cls = rsx_oqs_report class (0..7), nseg = segments of the report, value written to the guest, draw kind 0 plain 1 pred 2 skip 3 always */
++static inline void rsx_p0_dig_report(rsx_p0* p, int cls, uint32_t nseg)
++{
++    const int c = cls < 0 || cls > 7 ? 7 : cls, n = nseg <= 1 ? 0 : nseg == 2 ? 1 : nseg <= 4 ? 2 : 3;
++    p->d_cls[c]++; p->c_cls[c]++; p->d_nseg[n]++; p->c_nseg[n]++; p->c_reports++;
++}
++static inline void rsx_p0_dig_draw(rsx_p0* p, int kind) { if (kind < 0 || kind > 3) return; p->d_draw[kind]++; p->c_draw[kind]++; }
++static inline uint64_t rsx_p0_mix(uint32_t off, uint32_t v)
++{   /* order-free: the set digest is the sum of a per-(offset,value) hash, so the same multiset of values gives the same digest whatever the timing */
++    uint64_t x = ((uint64_t)off << 32) | v; x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull; x ^= x >> 33; return x;
++}
++static inline void rsx_p0_dig_value(rsx_p0* p, uint32_t off, uint32_t v)
++{
++    p->d_val_n++; p->c_val_n++; if (!v) { p->d_val_zero++; p->c_val_zero++; }
++    p->d_val_sum += v; p->c_val_sum += v; if (v > p->d_val_max) p->d_val_max = v; if (v > p->c_val_max) p->c_val_max = v;
++    const uint64_t m = rsx_p0_mix(off, v); p->d_val_set += m; p->c_val_set += m;
++}
++
++/* ---- line formatters (each returns snprintf's value; window counters are cleared by the caller after the print) ---- */
++static inline int rsx_p0_fmt_oq(char* b, size_t n, const rsx_p0* p, uint32_t flips)
++{
++    const uint64_t rn = p->oq_ref[0] + p->oq_ref[1], rh = p->oq_ref_held[0] + p->oq_ref_held[1];
++    const double fl = flips ? (double)flips : 1.0;
++    return snprintf(b, n, "[p0-oq] flips=%u refusals=%llu (chunk %llu other %llu) /flip %.2f held/refusal avg %.1f (chunk %.1f other %.1f) max %llu | held hist 0=%llu 1-15=%llu 16-63=%llu 64-127=%llu 128-255=%llu 256+=%llu | split(mode1) %llu held/split %.1f inlist(mode2) %llu\n",
++        flips, (unsigned long long)rn, (unsigned long long)p->oq_ref[0], (unsigned long long)p->oq_ref[1], (double)rn / fl, rn ? (double)rh / (double)rn : 0.0,
++        p->oq_ref[0] ? (double)p->oq_ref_held[0] / (double)p->oq_ref[0] : 0.0, p->oq_ref[1] ? (double)p->oq_ref_held[1] / (double)p->oq_ref[1] : 0.0,
++        (unsigned long long)(p->oq_ref_held_max[0] > p->oq_ref_held_max[1] ? p->oq_ref_held_max[0] : p->oq_ref_held_max[1]),
++        (unsigned long long)p->oq_held_hist[0], (unsigned long long)p->oq_held_hist[1], (unsigned long long)p->oq_held_hist[2], (unsigned long long)p->oq_held_hist[3],
++        (unsigned long long)p->oq_held_hist[4], (unsigned long long)p->oq_held_hist[5], (unsigned long long)p->oq_split,
++        p->oq_split ? (double)p->oq_split_held / (double)p->oq_split : 0.0, (unsigned long long)p->oq_inlist);
++}
++static inline int rsx_p0_fmt_grp(char* b, size_t n, const rsx_p0* p, uint32_t flips, double ms_per_tick)
++{
++    const double fl = flips ? (double)flips : 1.0;
++    int o = snprintf(b, n, "[p0-grp] flips=%u walker ms/flip by class:", flips);
++    for (int c = 0; c < RSX_P0_G_N && o < (int)n; c++)
++        o += snprintf(b + o, n - (size_t)o, " %s %.2f ms %.1f draws", rsx_p0_gname[c], (double)p->cls_ticks[c] * ms_per_tick / fl, (double)p->cls_n[c] / fl);
++    for (int i = 0; i < RSX_P0_GK && p->g[i].key && o < (int)n; i++) {
++        const uint64_t k = p->g[i].key;
++        o += snprintf(b + o, n - (size_t)o, " | %s %ux%u c%02X d%u: %.2f ms/flip %.1f draws/flip %.1f us/draw max %.0f us", rsx_p0_gname[k & 0xFF],
++                      (unsigned)((k >> 8) & 0xFFFF), (unsigned)((k >> 24) & 0xFFFF), (unsigned)((k >> 40) & 0xFF), (unsigned)((k >> 48) & 0xFF),
++                      (double)p->g[i].ticks * ms_per_tick / fl, (double)p->g[i].n / fl, (double)p->g[i].ticks * ms_per_tick * 1000.0 / (double)p->g[i].n,
++                      (double)p->g[i].tmax * ms_per_tick * 1000.0);
++    }
++    if (p->g_over_n && o < (int)n) o += snprintf(b + o, n - (size_t)o, " | other-keys %llu draws %.2f ms", (unsigned long long)p->g_over_n, (double)p->g_over_ticks * ms_per_tick);
++    if (o < (int)n) o += snprintf(b + o, n - (size_t)o, "\n");
++    return o;
++}
++static inline int rsx_p0_fmt_flush(char* b, size_t n, const rsx_p0* p, uint32_t flips, double ms_per_tick, const char* const* names, int nnames, uint32_t cb_block, uint32_t cb_ring)
++{
++    const double fl = flips ? (double)flips : 1.0;
++    int o = snprintf(b, n, "[p0-flush] flips=%u by reason (n/flip, ms/flip, draws held avg/max, cb_used avg):", flips);
++    for (int r = 0; r < RSX_P0_R && o < (int)n; r++) {
++        if (!p->f_n[r]) continue;
++        o += snprintf(b + o, n - (size_t)o, " %s %.2f %.2f %.0f/%llu %.0f", r < nnames ? names[r] : "?", (double)p->f_n[r] / fl, (double)p->f_ticks[r] * ms_per_tick / fl,
++                      (double)p->f_draws[r] / (double)p->f_n[r], (unsigned long long)p->f_draws_max[r], (double)p->f_cb[r] / (double)p->f_n[r]);
++    }
++    o += snprintf(b + (o < (int)n ? o : (int)n), o < (int)n ? n - (size_t)o : 0, " | wraps(no drain) ok/fallback/draws-held pscb %llu/%llu/%.0f desc %llu/%llu/%.0f smp %llu/%llu/%.0f"
++                  " | vcb flushes/frame max %llu, frames>=1 %llu >=2 %llu of %llu | vcb block %u B ring %u B = %u blocks\n",
++                  (unsigned long long)p->wrap_ok[0], (unsigned long long)p->wrap_fb[0], p->wrap_ok[0] ? (double)p->wrap_draws[0] / (double)p->wrap_ok[0] : 0.0,
++                  (unsigned long long)p->wrap_ok[1], (unsigned long long)p->wrap_fb[1], p->wrap_ok[1] ? (double)p->wrap_draws[1] / (double)p->wrap_ok[1] : 0.0,
++                  (unsigned long long)p->wrap_ok[2], (unsigned long long)p->wrap_fb[2], p->wrap_ok[2] ? (double)p->wrap_draws[2] / (double)p->wrap_ok[2] : 0.0,
++                  (unsigned long long)p->vcb_frame_max, (unsigned long long)p->vcb_frames_ge1, (unsigned long long)p->vcb_frames_ge2, (unsigned long long)p->vcb_frames,
++                  cb_block, cb_ring, cb_block ? cb_ring / cb_block : 0u);
++    return o;
++}
++static inline int rsx_p0_fmt_wbd(char* b, size_t n, const rsx_p0* p, uint32_t flips, double ms_per_tick, const char* const* names, int nnames)
++{
++    const double fl = flips ? (double)flips : 1.0;
++    int o = snprintf(b, n, "[p0-wbd] flips=%u per reason (calls waits blocked | fence ms/flip | store ms/flip of which convert):", flips);
++    for (int r = 0; r < RSX_P0_R && o < (int)n; r++) {
++        if (!p->w_calls[r] && !p->w_waits[r] && !p->w_store_n[r]) continue;
++        o += snprintf(b + o, n - (size_t)o, " %s %llu %llu %llu | %.2f | %.2f %.2f;", r < nnames ? names[r] : "?", (unsigned long long)p->w_calls[r], (unsigned long long)p->w_waits[r],
++                      (unsigned long long)p->w_blocked[r], (double)p->w_fence[r] * ms_per_tick / fl, (double)p->w_store[r] * ms_per_tick / fl, (double)p->w_conv[r] * ms_per_tick / fl);
++    }
++    if (o < (int)n) o += snprintf(b + o, n - (size_t)o, "\n");
++    return o;
++}
++static inline int rsx_p0_fmt_dig(char* b, size_t n, const rsx_p0* p, uint32_t flips, const char* const* cname, int ncname)
++{
++    int o = snprintf(b, n, "[p0-dig] mode=%d flips=%u cum reports=%llu segments=%llu splits=%llu cls", p->dmode, flips, (unsigned long long)p->c_reports, (unsigned long long)p->segments, (unsigned long long)p->splits);
++    for (int c = 0; c < 8 && o < (int)n; c++) if (p->c_cls[c]) o += snprintf(b + o, n - (size_t)o, " %s=%llu", c < ncname ? cname[c] : "?", (unsigned long long)p->c_cls[c]);
++    o += snprintf(b + o, o < (int)n ? n - (size_t)o : 0, " nseg 1=%llu 2=%llu 3-4=%llu 5+=%llu | draws plain=%llu pred=%llu skip=%llu always=%llu | guest values n=%llu zero=%llu sum=%llu max=%llu set=%016llx"
++                  " | window reports cls n=%llu values n=%llu sum=%llu set=%016llx\n",
++                  (unsigned long long)p->c_nseg[0], (unsigned long long)p->c_nseg[1], (unsigned long long)p->c_nseg[2], (unsigned long long)p->c_nseg[3],
++                  (unsigned long long)p->c_draw[0], (unsigned long long)p->c_draw[1], (unsigned long long)p->c_draw[2], (unsigned long long)p->c_draw[3],
++                  (unsigned long long)p->c_val_n, (unsigned long long)p->c_val_zero, (unsigned long long)p->c_val_sum, (unsigned long long)p->c_val_max, (unsigned long long)p->c_val_set,
++                  (unsigned long long)(p->d_cls[0] + p->d_cls[1] + p->d_cls[2] + p->d_cls[3] + p->d_cls[4] + p->d_cls[5] + p->d_cls[6] + p->d_cls[7]),
++                  (unsigned long long)p->d_val_n, (unsigned long long)p->d_val_sum, (unsigned long long)p->d_val_set);
++    return o;
++}
++/* park: calls, wall ns and thread cycles inside gcm_park_wake_wait this window, PUT wakes (cumulative), walker-thread cycles and wall over the window */
++static inline int rsx_p0_fmt_park(char* b, size_t n, uint64_t calls, uint64_t wall_ns, uint64_t cyc, uint64_t put_wakes, uint64_t thr_cyc, double win_ms, uint32_t flips)
++{
++    const double fl = flips ? (double)flips : 1.0;
++    return snprintf(b, n, "[p0-park] flips=%u gcm_park_wake_wait calls/flip %.1f wall %.2f ms/flip thread cycles %.3f Mc/flip | s_park_put_wakes=%llu | walker thread cycles %.1f Mc/s over %.0f ms\n",
++                    flips, (double)calls / fl, (double)wall_ns / 1e6 / fl, (double)cyc / 1e6 / fl, (unsigned long long)put_wakes,
++                    win_ms > 0.0 ? (double)thr_cyc / 1e6 / (win_ms / 1000.0) : 0.0, win_ms);
++}
++static inline int rsx_p0_fmt_topo(char* b, size_t n, unsigned logical, unsigned physical, unsigned groups, unsigned active)
++{
++    return snprintf(b, n, "[cpu-topo] logical=%u physical=%u groups=%u active=%u smt=%s\n", logical, physical, groups, active, physical && logical > physical ? "yes" : "no");
++}
++/* Clear the window counters of the parts a line printed (the dig cum fields and vcb frame counters of the flush line survive where noted). */
++static inline void rsx_p0_clear_oq(rsx_p0* p) { memset(p->oq_ref, 0, sizeof p->oq_ref); memset(p->oq_ref_held, 0, sizeof p->oq_ref_held); memset(p->oq_ref_held_max, 0, sizeof p->oq_ref_held_max);
++    p->oq_split = p->oq_split_held = p->oq_inlist = p->oq_inlist_held = 0; memset(p->oq_held_hist, 0, sizeof p->oq_held_hist); }
++static inline void rsx_p0_clear_grp(rsx_p0* p) { memset(p->g, 0, sizeof p->g); memset(p->cls_n, 0, sizeof p->cls_n); memset(p->cls_ticks, 0, sizeof p->cls_ticks); p->g_over_n = p->g_over_ticks = 0; }
++static inline void rsx_p0_clear_flush(rsx_p0* p)
++{
++    memset(p->f_n, 0, sizeof p->f_n); memset(p->f_ticks, 0, sizeof p->f_ticks); memset(p->f_draws, 0, sizeof p->f_draws); memset(p->f_draws_max, 0, sizeof p->f_draws_max); memset(p->f_cb, 0, sizeof p->f_cb);
++    memset(p->wrap_ok, 0, sizeof p->wrap_ok); memset(p->wrap_fb, 0, sizeof p->wrap_fb); memset(p->wrap_draws, 0, sizeof p->wrap_draws);
++    p->vcb_frame_max = p->vcb_frames_ge1 = p->vcb_frames_ge2 = p->vcb_frames = 0;
++}
++static inline void rsx_p0_clear_wbd(rsx_p0* p)
++{
++    memset(p->w_calls, 0, sizeof p->w_calls); memset(p->w_waits, 0, sizeof p->w_waits); memset(p->w_blocked, 0, sizeof p->w_blocked);
++    memset(p->w_fence, 0, sizeof p->w_fence); memset(p->w_store_n, 0, sizeof p->w_store_n); memset(p->w_store, 0, sizeof p->w_store); memset(p->w_conv, 0, sizeof p->w_conv);
++}
++static inline void rsx_p0_clear_dig(rsx_p0* p)
++{
++    memset(p->d_cls, 0, sizeof p->d_cls); memset(p->d_nseg, 0, sizeof p->d_nseg); memset(p->d_draw, 0, sizeof p->d_draw);
++    p->d_val_n = p->d_val_zero = p->d_val_sum = p->d_val_set = p->d_val_max = 0;
++}
++/* Pass 178: the cumulative [p0-dig] line is printed at fixed flip multiples (every 256 flips), not on the 1 s wall-clock window, so a mode-0 and a mode-1 run
++ * print at the same flips and the c_* values compare. Returns 1 once per multiple. */
++static inline int rsx_p0_dig_due(rsx_p0* p, uint32_t frames)
++{
++    if (!frames || (frames & 255u) != 0 || frames == p->dig_last) return 0;
++    p->dig_last = frames; return 1;
++}
++/* Pass 178: the first tick starts every window (boot and load counts are not part of the first window's /flip divisor). */
++static inline void rsx_p0_first_tick(rsx_p0* p) { rsx_p0_clear_oq(p); rsx_p0_clear_grp(p); rsx_p0_clear_flush(p); rsx_p0_clear_wbd(p); rsx_p0_clear_dig(p); }
++#endif
+diff --git a/runtime/platform/win32_compat.h b/runtime/platform/win32_compat.h
+--- a/runtime/platform/win32_compat.h
++++ b/runtime/platform/win32_compat.h
+@@ -695,4 +695,15 @@
+ static inline DWORD     GetTickCount(void)   { return (DWORD)(ps3__mono_ns() / 1000000ull); }
+ static inline BOOL QueryPerformanceFrequency(LARGE_INTEGER* f) { f->QuadPart = 1000000000LL; return TRUE; }
+ static inline BOOL QueryPerformanceCounter  (LARGE_INTEGER* c) { c->QuadPart = (LONGLONG)ps3__mono_ns(); return TRUE; }
++/* Patch 2241: QueryThreadCycleTime for the host (non-Windows) build. Windows returns CPU cycles the calling thread ran; the host has no
++ * cycle counter exposed portably, so this returns the thread's CPU time in nanoseconds (CLOCK_THREAD_CPUTIME_ID). The unit differs (ns, not
++ * cycles) but it measures the same thing, CPU the thread really ran and not the wait; the [p0-park] "Mc" columns read as ms of CPU on the host.
++ * Only the calling thread can be measured: any other handle returns FALSE and leaves *cycles untouched. */
++static inline BOOL QueryThreadCycleTime(HANDLE thread, ULONG64* cycles)
++{
++    struct timespec ts;
++    if (thread != (HANDLE)(intptr_t)-2 || !cycles || clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return FALSE;
++    *cycles = (ULONG64)ts.tv_sec * 1000000000ull + (ULONG64)ts.tv_nsec;
++    return TRUE;
++}
+ 

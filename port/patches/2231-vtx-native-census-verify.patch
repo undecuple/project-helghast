@@ -1,0 +1,1002 @@
+KZ3 patch 2231 (walker fill, vtx-width items 1 and 2): KZ3_VTX_CENSUS=1 (diagnostic) and KZ3_VTX_NATIVE (default 0; verify = shadow native repack with a decode compare; 1 refused until patch 2232), both default off.
+
+Cause (read from the code, NOT measured in the game): rsx_vertex_fetch_many widens every used attribute to a float4 slot, 16 bytes per slot-vertex, whatever the guest format (HALF2 4 bytes, CMP32 4, UNORM8x4 4, SNORM16x3 6). In one run, t=131-180 ([perf-flips] denominator, critique recompute): fetch 3.66 and copy 2.10 ms per flip of the ~40 ms walker. How much of that payload is narrow is unknown until the census reports (natB/convB is an ASSUMPTION, 0.40 in the plan).
+
+Change: rsx_vtx_native.h (new, pure: no DXGI, includes only rsx_vertex_compact.h): format codes 0 F4 (float4 as today: FLOAT n=4, SINT16, UINT8, disabled, divided, inline, unknown), 1-3 F32_n, 4 H16_2, 5 H16_4 (pad w 0x3C00), 6 S16N_2, 7 S16N_4 (pad w 0x7FFF: 32767/32767.0f = 1.0f), 8 U8N_4 (pads 0,0,255), 9 CMP; the CPU repack (byte swap, half denormals flushed to a signed zero as rsx_compact_be_f16 does, pads); a C model of the input assembler; the shader prologue RSX_VN_SHARED in the C/HLSL common subset reading the patch 2076 table at the right offsets (UNORM8 lut[u], SNORM16 lut[256+u], CMP x/y lut[65792+f], z lut[67840+f]; the design draft's lut[u] for SNORM16 was wrong); rsx_vn_key (an all-F4 vector keeps the float4 key); rsx_vn_verify. rsx_vertex_layout_plan gains fmt[16] and off[16] by slot: rsx_vertex_layout_plan_init sets fmt 0 and off slot*16, so the draw engine, Vulkan and every existing caller are byte-for-byte unchanged; rsx_vertex_layout_plan_init_fmt gives native widths. rsx_vertex_compact.c reads every slot at off[slot] (was slot*16), repacks a native slot (no fallback: a native slot without stable_base or an element outside its span fails the call, rsx_vn_span_bad; callers check rsx_vertex_native_ready), and fetch_one refuses a native layout. rsx_vtx_census.h (new, pure) + the census in rsx_vertex_fetch_many: per (type, size) bins of slot-verts, float4 bytes, native bytes, raw bytes and QPC ticks; a value scan of one draw in eight (SNORM16 0x8000, half denormal/Inf/NaN, float denormal/NaN, CMP z at minimum); a call's bins and value counts are held locally and added only when the whole call succeeded (rsx_vc_commit), so a fetch that fails part-way (fetch_ok = 0, no [perf-vtx] payload) adds nothing. The [perf-vtxtype] timers (VP_BEGIN/VP_END2, explicit slot-vertex count; the old VP_END added the component count and was never called) are now armed only by KZ3_VTX_CENSUS=1: RSX_PERF_GPU and RSX_PERF_GPUPASS no longer set rsx_vtx_prof_clock (a census timer per slot per draw would add ~0.2-0.5 ms/flip to every gpupass A/B, ESTIMATE). rsx_live_draw.c: ld_vn_mode() (read at the top of every draw fetch, before the LD_VTX_GPU and RSX_VTX_BATCH branches, and at the flip, so every run logs one [vtx-native] line; forced off under RSX_DRAW_CSV, LD_DRAW_INPUTS, LD_DRAW_DUMP, RSX_A010_GEOM, LD_GEOM_CAPTURE, LD_VTX_GPU=1, RSX_VTX_BATCH=0, LD_CEIL=vtx, a vertex mode other than C); verify mode after the float4 fetch of each miss, outside the [perf-vtx] fetch timer: rsx_vn_verify copies the native slots' source elements once into a private snapshot, fetches the snapshot both ways (float4 and native repack, census and type timers paused, both timed) and compares the native decode with the float4 decode of the same bytes (bad: a decode fault by construction, a guest write cannot reach it), then the snapshot's float4 decode with the draw's payload (racy: the guest wrote the source between the draw's fetch and the snapshot, SPU skinning; not a fault). The snapshot plan holds only the native slots and has no guest_ptr, so the verify makes no guest_ptr call (fcap / o0 read recording is not inflated). The draw itself always uses the float4 payload, PSO and layout. Census: (PSO key, format vector) pairs after get_pso, one [vtx-census] pso line on first sighting (cap 4096). Lines every 5 s from both flip hooks: [vtx-native] t= flips= mode=verify draws= nat_draws= none= demote_nobase= failed= nat_span_bad= slots_nat= slots_f4= f4B= natB= verify_sv= bad= racy= racy_sv= ns_sv_f4= ns_sv_nat= (verify_sv = native slot-verts compared; ns_sv_f4/ns_sv_nat = float4 fetch and native repack of the same snapshots per native slot-vertex, same instrumentation) and [vtx-census] t= flips= | <TYPE>x<n> sv= f4B= natB= rawB= ms= ... | s1_8000= h_den= h_naninf= f_den= f_nan= cmp_zmin= sampled=a/b | pso keys= pairs= nat_pairs= ovf= (cumulative).
+
+Deferred to patch 2232 (they only matter once a draw is drawn natively, and mode 1 is refused here): the layout cache keyed by (mask, format vector), the demotion of dc.layout, the ld_vc_key mode tag, dc_vertex_attr reading at off[], the native input layout in ld_pso_desc_fill and the vertex program translator, PSO template v3 (attr_fmt), the [o0-vtx] rawB/natB columns; the pre-translate worker's hand-built layout (ld_pt_build: memset, off[] all 0) must then come from rsx_vertex_layout_plan_init/_init_fmt once the translator reads off[].
+
+Expected effect: none from this patch (switch off = the same bytes, the same draw; verify and census cost walker time). It measures what 2232 can save: Δcopy <= 2.10 x (1 - natB/convB) ms per flip, Δfetch = native slot-verts/flip x (ns_sv_f4 - ns_sv_nat) from the [vtx-native] line; the test's [time] lines are indicative only (min of 30 warm-cache repeats of one attribute on a shared machine; they move up to 2x between runs) and no host number is claimed here. In verify mode the walker pays for the snapshot and both fetches (after the [perf-vtx] fetch timer, so its fetch ms stays comparable; walker ms does not). First run: one K4 run with KZ3_VTX_CENSUS=1 KZ3_VTX_NATIVE=verify; pass = bad=0, nat_span_bad=0, failed=0 (racy is reported, not a failure), and census f4B summed over the bins = [vtx-native] f4B (both count every successful batched live-draw fetch since the same ld_vn_mode call; ASSUMPTION: rsx_draw_engine.c's fetch_many caller does not run in the live-draw walker, else census f4B is larger by its payload).
+
+NOT verified: no game run, no exe built; the review-fix revision of rsx_live_draw.c was not compiled at all (the first revision had a MinGW -fsyntax-only check: 0 errors, no new warnings); the input assembler's handling of half NaN payloads and signalling NaNs and of half denormals (ASSUMPTION: the D3D float16 rule; the repack flushes denormals, so only NaN payloads remain open; GPU probe item 6); the natB/convB ratio; GPU time. Host test: tools/smoke/test_vtx_native.sh (bit-exact model + prologue vs the float4 path; verify: clean, racy, persistent fault = bad, census paused, no guest_ptr call; census: failed call adds nothing; thirteen negative controls).
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -1045,6 +1045,199 @@ static void ld_surface_note_write(u32 target, u32 kind)
+     do { ld_ui_note_other_write((target), (kind)); if ((target) < MAX_SURFACES) g.surfaces[(target)].swin_wgen++; ld_gv_note_gpu_write(target); } while (0)
+ #endif
+ 
++/* KZ3 patch 2231: KZ3_VTX_NATIVE (0 default; verify = on every fetched draw, a private snapshot of the native slots'
++ * source bytes decoded both ways (float4, native repack) and compared (bad), plus the snapshot's float4 against the
++ * draw's payload (racy: the guest wrote the source in between); the draw keeps its float4 payload; 1 = refused until the native vertex shader patch 2232, logged once) and
++ * KZ3_VTX_CENSUS=1 (diagnostic: per type/size bins, value scan, (PSO key, format vector) pairs, and the only switch
++ * that now arms the [perf-vtxtype] timers). rsx_vtx_native.h / rsx_vtx_census.h are pure; the decode compared here
++ * is the RSX_VN_SHARED text the shader patch pastes. Lines: [vtx-native] and [vtx-census], every 5 s from the flip. */
++#include "rsx_vtx_native.h"
++#include "rsx_vtx_census.h"
++extern long long (*rsx_vtx_prof_clock)(void);
++static struct {
++    int mode;                     /* -1 unread, else RSX_VN_MODE_* */
++    int census;
++    float* lut;
++    u8 *s1, *s2, *s3; u64 cap; rsx_vertex_ref* rs; u64 rs_cap;
++    unsigned long long draws, nat_draws, none_draws, demote_nobase, failed, slots_nat, slots_f4, f4B, natB, verify_sv, bad, racy, racy_sv;
++    unsigned long long f4_t, nat_t;   /* ticks of the float4 fetch and the native repack of the same snapshots (verify_sv) */
++    unsigned bad_lines;
++    long long next_t, freq; u32 flips;
++    u64* pairs; u32 pairs_n; u64* keys; u32 keys_n;   /* census: open-addressed sets */
++    unsigned long long nat_pairs, ovf, lines;
++} g_vn = { .mode = -1 };
++#define LD_VN_SET_CAP 16384u   /* power of two; at most half full */
++static int ld_vtx_gpu_on(void);
++static int ld_vn_mode(void)
++{
++    if (__builtin_expect(g_vn.mode >= 0, 1)) return g_vn.mode;
++    const char* e = getenv("KZ3_VTX_NATIVE");
++    const char* c = getenv("KZ3_VTX_CENSUS");
++    LARGE_INTEGER fq; QueryPerformanceFrequency(&fq); g_vn.freq = fq.QuadPart ? fq.QuadPart : 1;
++    g_vn.census = c && c[0] == '1' && !c[1];
++    if (g_vn.census) {
++        g_vn.pairs = (u64*)calloc(LD_VN_SET_CAP, sizeof(u64));
++        g_vn.keys = (u64*)calloc(LD_VN_SET_CAP, sizeof(u64));
++        rsx_vtx_census_on = 1;
++        rsx_vtx_prof_clock = rsx_perf_now;   /* patch 2231: only the census arms the vertex type timers */
++    }
++    int m = RSX_VN_MODE_OFF;
++    const char* why = "none";
++    if (e && !strcmp(e, "verify")) m = RSX_VN_MODE_VERIFY;
++    else if (e && !strcmp(e, "1")) why = "mode 1 needs the native vertex shader (patch 2232)";
++    else if (e && e[0] && strcmp(e, "0")) why = "unknown value";
++    if (m) {
++        if (getenv("RSX_DRAW_CSV") || getenv("LD_DRAW_INPUTS") || getenv("LD_DRAW_DUMP") || getenv("RSX_A010_GEOM") ||
++            getenv("LD_GEOM_CAPTURE")) { m = 0; why = "a tool reads the CPU payload"; }
++        else if (ld_vtx_gpu_on()) { m = 0; why = "LD_VTX_GPU=1"; }
++        else if (!ld_vtx_batch_on()) { m = 0; why = "RSX_VTX_BATCH=0"; }
++        else if (rsx_ceil_mask() & RSX_CEIL_VTX) { m = 0; why = "LD_CEIL=vtx (the float4 payload is not written)"; }
++        else if (g.vertex_mode != 'C' || !ld_vertex_mask_signature() || !ld_vertex_compact_payload()) { m = 0; why = "vertex mode is not C"; }
++    }
++    if (m) {
++        g_vn.lut = (float*)malloc(RSX_VG_LUT_WORDS * sizeof(float));
++        if (g_vn.lut) { rsx_vg_lut_build(g_vn.lut); rsx_vn_set_lut(g_vn.lut); }
++        else { m = 0; why = "no memory for the table"; }
++    }
++    g_vn.mode = m;
++    fprintf(stderr, "[vtx-native] mode=%s (KZ3_VTX_NATIVE=%s) forced_off=%s census=%d (KZ3_VTX_CENSUS=%s) patch 2231\n",
++            m == RSX_VN_MODE_VERIFY ? "verify" : "off", e ? e : "unset", why, g_vn.census, c ? c : "unset");
++    return m;
++}
++static int ld_vn_grow(u64 need, u32 refs)
++{
++    if (refs > g_vn.rs_cap) {
++        u64 rc = g_vn.rs_cap ? g_vn.rs_cap : 4096u;
++        while (rc < refs) rc *= 2u;
++        rsx_vertex_ref* r = (rsx_vertex_ref*)realloc(g_vn.rs, (size_t)rc * sizeof *r);
++        if (!r) return 0;
++        g_vn.rs = r; g_vn.rs_cap = rc;
++    }
++    if (need <= g_vn.cap) return 1;
++    u64 cap = g_vn.cap ? g_vn.cap : (1u << 20);
++    while (cap < need) cap *= 2u;
++    u8* a = (u8*)realloc(g_vn.s1, (size_t)cap); if (!a) return 0; g_vn.s1 = a;
++    a = (u8*)realloc(g_vn.s2, (size_t)cap); if (!a) return 0; g_vn.s2 = a;
++    a = (u8*)realloc(g_vn.s3, (size_t)cap); if (!a) return 0; g_vn.s3 = a;
++    g_vn.cap = cap;
++    return 1;
++}
++/* After the float4 fetch of a miss (f4 = the payload just written), outside the [perf-vtx] fetch timer. rsx_vn_verify
++ * pauses the census bins and the type timers around its own fetches and times both paths on the same snapshot. */
++static void ld_vn_verify(const rsx_vertex_fetch_plan* pa, const rsx_vertex_ref* refs, u32 count, const u8* f4)
++{
++    if (!count) return;
++    g_vn.draws++;
++    const u64 f4b = (u64)count * pa->layout.stride;
++    g_vn.f4B += f4b;
++    if (!ld_vn_grow(f4b, count)) { g_vn.natB += f4b; g_vn.failed++; return; }
++    rsx_vn_vres r;
++    const int rc = rsx_vn_verify(pa, refs, count, f4, g_vn.s1, g_vn.s2, g_vn.s3, g_vn.rs, rsx_perf_now, &r);
++    if (rc != RSX_VN_V_DONE) {
++        g_vn.natB += f4b; g_vn.slots_f4 += pa->layout.count;
++        if (rc == RSX_VN_V_NONE) g_vn.none_draws++;
++        else if (rc == RSX_VN_V_NOTREADY) g_vn.demote_nobase++;
++        else g_vn.failed++;
++        return;
++    }
++    g_vn.nat_draws++;
++    g_vn.natB += (u64)count * r.nat_stride;
++    for (u32 s = 0; s < pa->layout.count; s++) {
++        const u32 a = pa->layout.attrs[s];
++        const rsx_vertex_fetch_attr* f = &pa->attr[a];
++        const int nat = f->desc.type && f->desc.size &&
++            rsx_vn_code(f->desc.type, f->desc.size, f->desc.frequency, (pa->divider_mask >> a) & 1u, pa->inline_data != NULL, 1) != 0;
++        if (nat) g_vn.slots_nat++; else g_vn.slots_f4++;
++    }
++    g_vn.verify_sv += r.sv;
++    g_vn.f4_t += (unsigned long long)r.f4_ticks; g_vn.nat_t += (unsigned long long)r.nat_ticks;
++    if (r.racy) { g_vn.racy++; g_vn.racy_sv += r.racy_sv; }
++    if (r.bad_sv) {
++        g_vn.bad += r.bad_sv;
++        if (g_vn.bad_lines++ < 16) {
++            const rsx_vertex_fetch_attr* f = &pa->attr[pa->layout.attrs[r.first_s]];
++            fprintf(stderr, "[vtx-native] verify MISMATCH frame=%u verts=%u bad_sv=%llu first vertex %u slot %u attr %u type %u size %u\n",
++                    g_ld_frames, count, r.bad_sv, r.first_v, r.first_s, pa->layout.attrs[r.first_s], f->desc.type, f->desc.size);
++        }
++    }
++}
++static int ld_vn_set_add(u64* set, u32* n, u64 v)   /* 1 = new; 0 = present or full (ovf counted) */
++{
++    if (!set) return 0;
++    if (!v) v = 1;
++    u32 i = (u32)(v ^ (v >> 29)) & (LD_VN_SET_CAP - 1u);
++    for (;;) {
++        if (set[i] == v) return 0;
++        if (!set[i]) break;
++        i = (i + 1u) & (LD_VN_SET_CAP - 1u);
++    }
++    if (*n >= LD_VN_SET_CAP / 2u) { g_vn.ovf++; return 0; }
++    set[i] = v; (*n)++;
++    return 1;
++}
++/* Census: the (PSO key, format vector) pair of a draw, the vector read from the attribute registers. */
++static void ld_vn_pso_pair(u64 key, u32 mask, int inl)
++{
++    if (!key) return;
++    u8 fmt[16] = {0};
++    const u32 div = rsx_dsp_reg(&g.rsx, 0x1FC0);
++    u32 s4 = 0, sn = 0;
++    for (u32 a = 0; a < 16u; a++) {
++        if (!((mask >> a) & 1u)) continue;
++        rsx_dsp_vertex_attr d;
++        rsx_dsp_get_vertex_attr(&g.rsx, a, &d);
++        fmt[a] = (d.type && d.size) ? rsx_vn_code(d.type, d.size, d.frequency, (div >> a) & 1u, inl, 1) : 0;
++        s4 += 16u; sn += rsx_vn_bytes[fmt[a]];
++    }
++    ld_vn_set_add(g_vn.keys, &g_vn.keys_n, key);
++    const u64 pk = rsx_vn_key(key, fmt, 16);
++    if (!ld_vn_set_add(g_vn.pairs, &g_vn.pairs_n, pk)) return;
++    if (pk != key) g_vn.nat_pairs++;
++    if (g_vn.lines++ >= 4096u) { g_vn.ovf++; return; }
++    char fs[17];
++    for (u32 a = 0; a < 16u; a++) fs[a] = "0123456789abcdef"[fmt[a] & 15u];
++    fs[16] = 0;
++    fprintf(stderr, "[vtx-census] pso key=%016llx mask=%04x fmt=%s s4=%u sN=%u\n", (unsigned long long)key, mask & 0xFFFFu, fs, s4, sn);
++}
++static void ld_vn_flip(void)   /* at each flip: the two lines every 5 s */
++{
++    if (g_vn.mode < 0) ld_vn_mode();   /* a run whose draws never reach the fetch still logs its mode */
++    g_vn.flips++;
++    if (!g_vn.mode && !g_vn.census) return;
++    const long long now = rsx_perf_now();
++    if (!g_vn.next_t) { g_vn.next_t = now + 5 * g_vn.freq; return; }
++    if (now < g_vn.next_t) return;
++    g_vn.next_t = now + 5 * g_vn.freq;
++    const double tms = 1000.0 / (double)g_vn.freq;
++    const unsigned t = (unsigned)(now / g_vn.freq);
++    if (g_vn.mode == RSX_VN_MODE_VERIFY)
++        fprintf(stderr, "[vtx-native] t=%u flips=%u mode=verify draws=%llu nat_draws=%llu none=%llu demote_nobase=%llu failed=%llu "
++                        "nat_span_bad=%llu slots_nat=%llu slots_f4=%llu f4B=%llu natB=%llu verify_sv=%llu bad=%llu racy=%llu racy_sv=%llu "
++                        "ns_sv_f4=%.2f ns_sv_nat=%.2f\n",
++                t, g_vn.flips, g_vn.draws, g_vn.nat_draws, g_vn.none_draws, g_vn.demote_nobase, g_vn.failed, rsx_vn_span_bad,
++                g_vn.slots_nat, g_vn.slots_f4, g_vn.f4B, g_vn.natB, g_vn.verify_sv, g_vn.bad, g_vn.racy, g_vn.racy_sv,
++                g_vn.verify_sv ? (double)g_vn.f4_t * tms * 1e6 / (double)g_vn.verify_sv : 0.0,
++                g_vn.verify_sv ? (double)g_vn.nat_t * tms * 1e6 / (double)g_vn.verify_sv : 0.0);
++    if (g_vn.census) {
++        static const char* nm[RSX_VC_TYPES] = { "slow", "SNORM16", "FLOAT", "HALF", "UNORM8", "SINT16", "CMP32", "UINT8", "default", "unk" };
++        char line[6144];
++        int o = snprintf(line, sizeof line, "[vtx-census] t=%u flips=%u |", t, g_vn.flips);
++        for (u32 k = 0; k < RSX_VC_TYPES; k++)
++            for (u32 z = 0; z < RSX_VC_SIZES; z++) {
++                const rsx_vc_bin* b = &rsx_vc_bins[k][z];
++                if (!b->slot_verts || o >= (int)sizeof line - 160) continue;
++                o += snprintf(line + o, sizeof line - o, " %sx%u sv=%llu f4B=%llu natB=%llu rawB=%llu ms=%.1f", nm[k], z, b->slot_verts,
++                              b->f4B, b->natB, b->rawB, (double)b->ticks * tms);
++            }
++        if (o < (int)sizeof line - 1)
++            snprintf(line + o, sizeof line - o, " | s1_8000=%llu h_den=%llu h_naninf=%llu f_den=%llu f_nan=%llu cmp_zmin=%llu sampled=%llu/%llu"
++                     " | pso keys=%u pairs=%u nat_pairs=%llu ovf=%llu", rsx_vc_val.s16_8000, rsx_vc_val.h_den, rsx_vc_val.h_naninf,
++                     rsx_vc_val.f_den, rsx_vc_val.f_nan, rsx_vc_val.cmp_zmin, rsx_vc_val.sampled, rsx_vc_val.draws, g_vn.keys_n,
++                     g_vn.pairs_n, g_vn.nat_pairs, g_vn.ovf);
++        fprintf(stderr, "%s\n", line);
++    }
++}
++
+ #define LD_LAYOUT_CACHE_CAP 256u
+ typedef struct {
+     int valid;
+@@ -3545,11 +3738,10 @@ static void ld_gm_note(u64 v)
+     if (g_gm_on < 0) {
+         const char* e = getenv("RSX_PERF_GPU");
+         g_gm_on = e && *e && *e != '0';
+-        if (g_gm_on) rsx_vtx_prof_clock = rsx_perf_now;
++        /* patch 2231: RSX_PERF_GPU no longer arms rsx_vtx_prof_clock (KZ3_VTX_CENSUS=1 does) */
+         const char* gpe = getenv("RSX_PERF_GPUPASS");   /* patch 2086: implies the 2052 timestamps */
+         const int gp = gpe && *gpe && *gpe != '0';
+         if (gp) g_gm_on = 1;
+-        if (g_gm_on) rsx_vtx_prof_clock = rsx_perf_now;
+         if (g_gm_on && ((e && *e == '2') || gp)) ld_gt_init();   /* patch 2052 */
+         if (gp && g_gt.on > 0) { g_gt.gp = 1; fprintf(stderr, "[perf-gpupass] on: per-second GPU ms by pass class\n"); }
+         if (g_gm_on) CreateThread(NULL, 0, ld_gm_thread, NULL, 0, NULL);
+@@ -12313,6 +12505,8 @@ static void fetch_batches_hoisted(
+         }
+     }
+     LDW_ADD(RSX_PERF_W_VTX_REMAP_T, remap_t0);
++    const int vn_mode = ld_vn_mode();   /* patch 2231: read on every fetch path (LD_VTX_GPU=1, RSX_VTX_BATCH=0 log it too) */
++    int vn_check = 0;
+     LDW_T0(fetch_t0);
+     LDS_PUSH(s_ft, RSX_SB_FILL);   /* patch 2188 */
+     const int s7on = g_rsx_s7p.on; long long s7_t0 = 0, s7_tp = 0;   /* patch 2204: plan (to s7_tp) and fetch (after) ticks */
+@@ -12362,6 +12556,7 @@ static void fetch_batches_hoisted(
+                 dc.fetch_ok = 0; S7_FT_END();
+                 return;
+             }
++            vn_check = vn_mode == RSX_VN_MODE_VERIFY;   /* patch 2231: verified below, after the fetch timers */
+         } else
+         for (u32 i = 0; i < dc.n_refs; i++) {
+             u8* destination = layout->stride
+@@ -12408,6 +12603,7 @@ static void fetch_batches_hoisted(
+         rsx_perf_add(RSX_PERF_W_VTX_N, dc.n_refs);
+         rsx_perf_add(RSX_PERF_W_VTX_BYTES, (long long)dc.n_refs * (packed_payload ? layout->stride : VERT_STRIDE));
+     }
++    if (vn_check) ld_vn_verify(&dc.fetch_plan, dc.refs, dc.n_refs, dc.compact_verts);   /* patch 2231: outside [perf-vtx] fetch ms */
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -13882,6 +14078,7 @@ static void ld_movie_capture_overlay(void)
+     ld_wbp_flip();   /* patch 2184 diagnostic */
+     ld_gv_flip();
+     ld_td_flip();   /* patch 2033 */
++    ld_vn_flip();   /* patch 2231 */
+     ld_vg_frame();  /* patch 2076 */
+     g_ld_frames++;
+     ld_movie_reset_rings();
+@@ -16035,6 +16232,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     ID3D12PipelineState* pso = get_pso(
+         ld_vertex_mask_signature() ? &used_layout : NULL,
+         ld_vertex_compact_payload() ? (dc.vg ? 2 : 1) : 0);   /* patch 2076: 2 = GPU fetch variant */
++    if (__builtin_expect(g_vn.census, 0)) ld_vn_pso_pair(g_ld_current_pso.valid ? g_ld_current_pso.key : 0,   /* patch 2231 */
++                                                          ld_vertex_mask_signature() ? used_layout.mask : 0xFFFFu, dc.inl != NULL);
+     LDS_POP(s_pso);
+     if (__builtin_expect(g_rsx_w0.on, 0)) rsx_w0_pso_latch(&g_rsx_w0, (uint64_t)(uintptr_t)pso);   /* patch 2218: mode-2 draw key */
+     LDW_ADD(RSX_PERF_W_PSO_T, pso_t0);
+@@ -21133,6 +21332,7 @@ static void ld_present_body(u32 buffer_id)
+     ld_wbp_flip();   /* patch 2184 diagnostic */
+     ld_gv_flip();
+     ld_td_flip();   /* patch 2033 */
++    ld_vn_flip();   /* patch 2231 */
+     ld_vg_frame();  /* patch 2076 */
+     g_ld_frames++;
+ #if defined(YZ_PERF_PROFILE)
+diff --git a/libs/video/rsx_vertex_compact.c b/libs/video/rsx_vertex_compact.c
+--- a/libs/video/rsx_vertex_compact.c
++++ b/libs/video/rsx_vertex_compact.c
+@@ -3,19 +3,28 @@
+ #include "rsx_vertex_formats.h"
+ #define RSX_CEIL_QUIET_LOG 1
+ #include "rsx_ceil.h"   /* patch 2183 */
++#include "rsx_vtx_native.h"   /* patch 2231 */
++#include "rsx_vtx_census.h"   /* patch 2231 */
+ 
+ #include <limits.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+-/* Patch 2051: RSX_PERF_GPU=1 also times rsx_vertex_fetch_many per source type
+- * (QPC ticks, vertices, slots); index = the NV4097 type, 0 = other slow path (unmapped/divided), 8 = default value, 9 = unknown, printed with the [perf-gpu] line. */
+-long long (*rsx_vtx_prof_clock)(void);   /* set by RSX_PERF_GPU=1; NULL = off */
++/* Patch 2051: times rsx_vertex_fetch_many per source type (QPC ticks, slot-vertices, slots); index = the NV4097 type,
++ * 0 = other slow path (unmapped/out-of-range type), 8 = default value, 9 = unknown, printed with the [perf-gpu] line.
++ * KZ3 patch 2231: armed only by KZ3_VTX_CENSUS=1 (no longer by RSX_PERF_GPU/GPUPASS, whose A/Bs it would disturb),
++ * and VP_END2 takes the slot-vertex count explicitly (VP_END added the component count `n`; it was never called). */
++long long (*rsx_vtx_prof_clock)(void);   /* set by KZ3_VTX_CENSUS=1; NULL = off */
+ unsigned long long rsx_vtx_prof[10][3];
+ #define VP_BEGIN() long long vp_t = rsx_vtx_prof_clock ? rsx_vtx_prof_clock() : 0
+-#define VP_END(k) do { if (vp_t) { rsx_vtx_prof[(k)][0] += (unsigned long long)(rsx_vtx_prof_clock() - vp_t); \
+-                                   rsx_vtx_prof[(k)][1] += n; rsx_vtx_prof[(k)][2]++; } } while (0)
++#define VP_END2(k, cnt) do { if (vp_t) { vp_d = (unsigned long long)(rsx_vtx_prof_clock() - vp_t); rsx_vtx_prof[(k)][0] += vp_d; \
++                                         rsx_vtx_prof[(k)][1] += (cnt); rsx_vtx_prof[(k)][2]++; } } while (0)
++/* KZ3 patch 2231 census (rsx_vtx_census.h) and native repack counters. */
++int rsx_vtx_census_on;
++rsx_vc_bin rsx_vc_bins[RSX_VC_TYPES][RSX_VC_SIZES];
++rsx_vc_vals rsx_vc_val;
++unsigned long long rsx_vn_span_bad;
+ 
+ static float rsx_compact_be_f32(const u8* p)
+ {
+@@ -197,10 +206,25 @@ void rsx_vertex_layout_plan_init(
+         const u32 slot = plan->count++;
+         plan->attrs[slot] = (u8)attr;
+         plan->slot_by_attr[attr] = (s8)slot;
++        plan->off[slot] = (u16)(slot * 16u);   /* patch 2231: fmt[slot] stays 0 (float4) */
+     }
+     plan->stride = (u32)plan->count * 16u;
+ }
+ 
++/* KZ3 patch 2231 */
++void rsx_vertex_layout_plan_init_fmt(
++    rsx_vertex_layout_plan* plan, u32 input_mask, const u8 fmt_by_attr[RSX_DSP_NUM_VERTEX_ATTR])
++{
++    rsx_vertex_layout_plan_init(plan, input_mask);
++    if (plan && fmt_by_attr)
++        rsx_vn_layout(plan, fmt_by_attr);
++}
++
++int rsx_vertex_native_ready(const rsx_vertex_fetch_plan* plan)
++{
++    return plan && rsx_vn_ready(plan);
++}
++
+ void rsx_vertex_fetch_default(const rsx_dispatch* rsx, u32 attr, float out[4])
+ {
+     rsx_dsp_vertex_default(rsx, attr, out);
+@@ -413,8 +437,9 @@ int rsx_vertex_fetch_one(
+     if (!plan || !ref || (!out && plan->layout.stride))
+         return 0;
+     for (u32 slot = 0; slot < plan->layout.count; slot++)
+-        if (!rsx_vertex_fetch_attr_value(plan, plan->layout.attrs[slot], ref,
+-                                   (float*)(out + slot * 16u)))
++        if (plan->layout.fmt[slot] ||   /* patch 2231: native slots only through rsx_vertex_fetch_many */
++            !rsx_vertex_fetch_attr_value(plan, plan->layout.attrs[slot], ref,
++                                   (float*)(out + plan->layout.off[slot])))
+             return 0;
+     return 1;
+ }
+@@ -424,7 +449,7 @@ int rsx_vertex_fetch_one(
+  * outside the stable range take the one-vertex path. */
+ #define RSX_FETCH_LOOP(decode)                                                  \
+     for (u32 i = 0; i < count; i++) {                                           \
+-        float* v = (float*)(out + (size_t)i * stride + slot * 16u);             \
++        float* v = (float*)(out + (size_t)i * stride + so);                     \
+         const u32 element = plain                                               \
+             ? ((refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu)          \
+             : rsx_vertex_element_index(refs[i].vertex_id, refs[i].base_index,   \
+@@ -518,11 +543,12 @@ static int rsx_simd_half(const rsx_vertex_fetch_plan* plan, u32 attr, const rsx_
+     const u8* base = fetch->stable_base;
+     const u32 first = fetch->stable_first, span = fetch->stable_last - first, fstride = fetch->stride;
+     const u32 freq = fetch->desc.frequency;
++    const u32 so = plan->layout.off[slot];   /* patch 2231 */
+     const __m128i zero = _mm_setzero_si128();
+     u32 i = 0;
+     if (n == 4) {
+         for (; i < count; i++) {
+-            float* v = (float*)(out + (size_t)i * stride + slot * 16u);
++            float* v = (float*)(out + (size_t)i * stride + so);
+             const u32 el = rsx_simd_element(&refs[i], plain, freq, modulo);
+             if (el - first > span) { if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i], v)) return 0; continue; }
+             const u8* src = base + (u64)(el - first) * fstride;
+@@ -535,8 +561,8 @@ static int rsx_simd_half(const rsx_vertex_fetch_plan* plan, u32 attr, const rsx_
+     const __m128 d_lo = _mm_set_ps(0.0f, 0.0f, 1.0f, 0.0f), d_hi = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);
+     for (; i + 2 <= count; i += 2) {
+         u32 el0 = rsx_simd_element(&refs[i], plain, freq, modulo), el1 = rsx_simd_element(&refs[i + 1], plain, freq, modulo);
+-        float* v0 = (float*)(out + (size_t)i * stride + slot * 16u);
+-        float* v1 = (float*)(out + (size_t)(i + 1) * stride + slot * 16u);
++        float* v0 = (float*)(out + (size_t)i * stride + so);
++        float* v1 = (float*)(out + (size_t)(i + 1) * stride + so);
+         if (el0 - first > span || el1 - first > span) {
+             if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i], v0)) return 0;
+             if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i + 1], v1)) return 0;
+@@ -551,7 +577,7 @@ static int rsx_simd_half(const rsx_vertex_fetch_plan* plan, u32 attr, const rsx_
+         _mm_storeu_ps(v1, _mm_movehl_ps(d_hi, r));
+     }
+     for (; i < count; i++) {
+-        float* v = (float*)(out + (size_t)i * stride + slot * 16u);
++        float* v = (float*)(out + (size_t)i * stride + so);
+         const u32 el = rsx_simd_element(&refs[i], plain, freq, modulo);
+         if (el - first > span) { if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i], v)) return 0; continue; }
+         u32 w; memcpy(&w, base + (u64)(el - first) * fstride, 4);
+@@ -575,19 +601,37 @@ int rsx_vertex_fetch_many(
+     const int cmp32_batch = rsx_vtx_switch(&rsx_vtx_cmp32_batch, "LD_VTX_CMP32");   /* patch 2073 */
+     const int f16_fast = rsx_vtx_switch(&rsx_vtx_f16_fast, "LD_VTX_F16");   /* patch 2074 */
+     const int simd = rsx_vtx_simd >= 0 ? rsx_vtx_simd : (rsx_vtx_simd = getenv("RSX_VTX_SIMD") && getenv("RSX_VTX_SIMD")[0] == '1' && !getenv("RSX_VTX_SIMD")[1]);   /* patch 2162 */
++    /* patch 2231: census (KZ3_VTX_CENSUS=1 only): one draw in eight gets the value scan */
++    const int census = rsx_vtx_census_on;
++    const int scan = census && ((rsx_vc_val.draws & 7u) == 0u);
++    /* The bins and value counts of this call are kept here and added only when every slot converted: a call that
++     * fails part-way (fetch_ok = 0) reaches no [perf-vtx] payload, so its slots must not reach the census either. */
++    rsx_vc_bin vc_pend[RSX_DSP_NUM_VERTEX_ATTR];
++    u8 vc_at[RSX_DSP_NUM_VERTEX_ATTR][2];
++    u32 vc_np = 0;
++    rsx_vc_vals vc_sv;
++    if (census) memset(&vc_sv, 0, sizeof vc_sv);
+     for (u32 slot = 0; slot < plan->layout.count; slot++) {
+         const u32 attr = plan->layout.attrs[slot];
+         const rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
+         const u8* base = fetch->stable_base;
+         const u32 type = fetch->desc.type;
+-        if (!type || !fetch->desc.size || !base ||
++        const u32 so = plan->layout.off[slot];   /* patch 2231: slot * 16 in a float4 layout */
++        unsigned long long vp_d = 0;
++        VP_BEGIN();
++        const u32 vbin = (!type || !fetch->desc.size) ? 8u : (!base || type < RSX_VTX_TYPE_SNORM16 || type > RSX_VTX_TYPE_UINT8) ? 0u : type;
++        if (plan->layout.fmt[slot]) {   /* patch 2231: native slot, byte swap + pad, no fallback (rsx_vertex_native_ready) */
++            if (!rsx_vn_repack_slot(fetch, (plan->divider_mask >> attr) & 1u, plan->layout.fmt[slot], refs, count, out, stride, so)) {
++                rsx_vn_span_bad++;
++                return 0;
++            }
++        } else if (!type || !fetch->desc.size || !base ||
+             type < RSX_VTX_TYPE_SNORM16 || type > RSX_VTX_TYPE_UINT8) {
+             for (u32 i = 0; i < count; i++)
+                 if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i],
+-                        (float*)(out + (size_t)i * stride + slot * 16u)))
++                        (float*)(out + (size_t)i * stride + so)))
+                     return 0;
+-            continue;
+-        }
++        } else {
+         const u32 first = fetch->stable_first;
+         const u32 span = fetch->stable_last - first;
+         const u32 fstride = fetch->stride;
+@@ -597,8 +641,7 @@ int rsx_vertex_fetch_many(
+ #ifdef RSX_VTX_SIMD_COMPILED
+         if (simd && type == RSX_VTX_TYPE_HALF && f16_fast && (n == 2 || n == 4)) {
+             if (!rsx_simd_half(plan, attr, fetch, slot, refs, count, out, stride, plain, modulo, n)) return 0;
+-            continue;
+-        }
++        } else   /* patch 2231: no `continue` (the census and timer follow the slot) */
+ #endif
+         switch (type) {
+         case RSX_VTX_TYPE_FLOAT:
+@@ -640,11 +683,29 @@ int rsx_vertex_fetch_many(
+         default:   /* RSX_VTX_TYPE_CMP32: one packed word, whatever the size */
+             for (u32 i = 0; i < count; i++)
+                 if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i],
+-                        (float*)(out + (size_t)i * stride + slot * 16u)))
++                        (float*)(out + (size_t)i * stride + so)))
+                     return 0;
+             break;
+         }
++        }
++        VP_END2(vbin, count);
++        if (census) {   /* patch 2231: after the timed region */
++            const u32 sz = fetch->desc.size < 4u ? fetch->desc.size : 4u;
++            const u32 code = vbin == 8u ? 0u : rsx_vn_code(type, fetch->desc.size, fetch->desc.frequency,
++                                                           (plan->divider_mask >> attr) & 1u, plan->inline_data != NULL, 1);
++            rsx_vc_bin* b = &vc_pend[vc_np];
++            vc_at[vc_np][0] = (u8)vbin; vc_at[vc_np][1] = (u8)sz; vc_np++;
++            b->slot_verts = count;
++            b->f4B = (unsigned long long)count * 16u;
++            b->natB = (unsigned long long)count * rsx_vn_bytes[code];
++            b->rawB = (unsigned long long)count * (vbin == 8u ? 0u : fetch->elem_size);
++            b->ticks = vp_d;
++            if (scan && vbin != 8u && !plan->inline_data &&
++                rsx_vn_plain(fetch->desc.frequency, (plan->divider_mask >> attr) & 1u))
++                rsx_vc_scan(fetch, refs, count, &vc_sv);
++        }
+     }
++    if (census) rsx_vc_commit(vc_pend, vc_at, vc_np, scan ? &vc_sv : NULL);   /* patch 2231: only a fetch that succeeded */
+     return 1;
+ }
+ #undef RSX_FETCH_LOOP
+diff --git a/libs/video/rsx_vertex_compact.h b/libs/video/rsx_vertex_compact.h
+--- a/libs/video/rsx_vertex_compact.h
++++ b/libs/video/rsx_vertex_compact.h
+@@ -25,6 +25,10 @@ typedef struct rsx_vertex_layout_plan {
+     u8 count;
+     u8 attrs[RSX_DSP_NUM_VERTEX_ATTR];
+     s8 slot_by_attr[RSX_DSP_NUM_VERTEX_ATTR];
++    /* KZ3 patch 2231: per slot, the native format code (rsx_vtx_native.h; 0 = float4) and the byte offset in the
++     * vertex. rsx_vertex_layout_plan_init sets fmt 0 and off slot * 16, so every float4 caller is unchanged. */
++    u8 fmt[RSX_DSP_NUM_VERTEX_ATTR];
++    u16 off[RSX_DSP_NUM_VERTEX_ATTR];
+ } rsx_vertex_layout_plan;
+ 
+ typedef struct rsx_vertex_ref {
+@@ -77,6 +81,16 @@ typedef struct rsx_vertex_fetch_plan {
+ void rsx_vertex_layout_plan_init(
+     rsx_vertex_layout_plan* plan, u32 input_mask);
+ 
++/* KZ3 patch 2231: the same slots with native widths: fmt_by_attr[attr] is the rsx_vtx_native.h code of each
++ * register (NULL = all float4 = rsx_vertex_layout_plan_init); off[] is the running sum, stride the total. */
++void rsx_vertex_layout_plan_init_fmt(
++    rsx_vertex_layout_plan* plan, u32 input_mask, const u8 fmt_by_attr[RSX_DSP_NUM_VERTEX_ATTR]);
++
++/* KZ3 patch 2231: 1 when every native slot of a prepared plan has its whole span mapped (stable_base); a native
++ * slot reached without one makes rsx_vertex_fetch_many fail (rsx_vn_span_bad), so callers check this first. */
++int rsx_vertex_native_ready(const rsx_vertex_fetch_plan* plan);
++extern unsigned long long rsx_vn_span_bad;
++
+ /* Byte offset of each attribute within one INLINE_ARRAY vertex, and the
+  * vertex size as the return value.
+  *
+diff --git a/libs/video/rsx_vtx_census.h b/libs/video/rsx_vtx_census.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_vtx_census.h
+@@ -0,0 +1,93 @@
++/*
++ * KZ3 patch 2231 part A: vertex attribute census (KZ3_VTX_CENSUS=1, diagnostic, default off).
++ *
++ * rsx_vertex_fetch_many fills one bin per (source type, component count) for every slot it converts: slot-vertices,
++ * float4 bytes (16 per slot-vertex, the payload the renderer uploads today), native bytes (the patch 2231 width of the
++ * same slot, rsx_vn_bytes), raw guest bytes (elem_size) and QPC ticks. Bin type 0 = the slow path (unmapped span or
++ * an out-of-range type), 8 = disabled attribute (default value), 1-7 = the NV4097 types. One draw in eight is also
++ * scanned for the values a native decode must carry exactly: SNORM16 0x8000, half denormals and Inf/NaN, float
++ * denormals and NaN, CMP words with the z field at its minimum. All of it stays zero unless rsx_vtx_census_on is set
++ * (host test checks), and the timers run only then (RSX_PERF_GPU/GPUPASS no longer arm them). A call's bins are added
++ * only when the whole call succeeded (rsx_vc_commit), so census f4B counts exactly the payload of successful fetches.
++ * Pure: no D3D12, no DXGI.
++ */
++#ifndef PS3RECOMP_RSX_VTX_CENSUS_H
++#define PS3RECOMP_RSX_VTX_CENSUS_H
++
++#include "rsx_vertex_compact.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define RSX_VC_TYPES 10u   /* 0 slow, 1-7 NV4097 type, 8 default (disabled), 9 unknown */
++#define RSX_VC_SIZES 5u    /* component count 0-4 */
++typedef struct rsx_vc_bin { unsigned long long slot_verts, f4B, natB, rawB, ticks; } rsx_vc_bin;
++typedef struct rsx_vc_vals {
++    unsigned long long s16_8000, h_den, h_naninf, f_den, f_nan, cmp_zmin, draws, sampled;
++} rsx_vc_vals;
++
++extern int rsx_vtx_census_on;                                 /* set by the renderer (KZ3_VTX_CENSUS=1) */
++extern rsx_vc_bin rsx_vc_bins[RSX_VC_TYPES][RSX_VC_SIZES];
++extern rsx_vc_vals rsx_vc_val;
++
++/* Value scan of one attribute (plain frequency only, elements inside the stable span). */
++static inline void rsx_vc_scan(const rsx_vertex_fetch_attr* f, const rsx_vertex_ref* refs, u32 count, rsx_vc_vals* v)
++{
++    const u8* base = f->stable_base;
++    if (!base) return;
++    const u32 first = f->stable_first, span = f->stable_last - first;
++    const u32 n = f->desc.size < 4u ? f->desc.size : 4u;
++    for (u32 i = 0; i < count; i++) {
++        const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
++        if (el - first > span) continue;
++        const u8* p = base + (u64)(el - first) * f->stride;
++        switch (f->desc.type) {
++        case 1u:   /* SNORM16 */
++            for (u32 c = 0; c < n; c++) v->s16_8000 += p[c * 2u] == 0x80u && p[c * 2u + 1u] == 0u;
++            break;
++        case 3u:   /* HALF */
++            for (u32 c = 0; c < n; c++) {
++                const u32 h = ((u32)p[c * 2u] << 8) | p[c * 2u + 1u];
++                v->h_den += (h & 0x7C00u) == 0u && (h & 0x3FFu) != 0u;
++                v->h_naninf += (h & 0x7C00u) == 0x7C00u;
++            }
++            break;
++        case 2u:   /* FLOAT */
++            for (u32 c = 0; c < n; c++) {
++                const u32 w = ((u32)p[c * 4u] << 24) | ((u32)p[c * 4u + 1u] << 16) | ((u32)p[c * 4u + 2u] << 8) | p[c * 4u + 3u];
++                v->f_den += (w & 0x7F800000u) == 0u && (w & 0x7FFFFFu) != 0u;
++                v->f_nan += (w & 0x7F800000u) == 0x7F800000u && (w & 0x7FFFFFu) != 0u;
++            }
++            break;
++        case 6u:   /* CMP32 */
++            v->cmp_zmin += ((((u32)p[0] << 24) | ((u32)p[1] << 16)) >> 22) == 0x200u;
++            break;
++        default:
++            break;
++        }
++    }
++}
++
++/* Add one successful rsx_vertex_fetch_many call: n pending slot bins (at[k] = {type bin, size}) and, when it was a
++ * sampled draw, its value counts. A failed call commits nothing (host test part 4). */
++static inline void rsx_vc_commit(const rsx_vc_bin* pend, const u8 (*at)[2], u32 n, const rsx_vc_vals* sv)
++{
++    for (u32 k = 0; k < n; k++) {
++        rsx_vc_bin* b = &rsx_vc_bins[at[k][0]][at[k][1]];
++        b->slot_verts += pend[k].slot_verts; b->f4B += pend[k].f4B; b->natB += pend[k].natB;
++        b->rawB += pend[k].rawB; b->ticks += pend[k].ticks;
++    }
++    rsx_vc_val.draws++;
++    if (sv) {
++        rsx_vc_val.sampled++;
++        rsx_vc_val.s16_8000 += sv->s16_8000; rsx_vc_val.h_den += sv->h_den; rsx_vc_val.h_naninf += sv->h_naninf;
++        rsx_vc_val.f_den += sv->f_den; rsx_vc_val.f_nan += sv->f_nan; rsx_vc_val.cmp_zmin += sv->cmp_zmin;
++    }
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* PS3RECOMP_RSX_VTX_CENSUS_H */
+diff --git a/libs/video/rsx_vtx_native.h b/libs/video/rsx_vtx_native.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_vtx_native.h
+@@ -0,0 +1,389 @@
++/*
++ * KZ3 patch 2231: native-width vertex slots for the live renderer's compact payload (KZ3_VTX_NATIVE, default off).
++ *
++ * Today every used attribute is widened to a float4 slot (16 bytes) by rsx_vertex_fetch_many. A native slot keeps
++ * the guest's width instead: the bytes are only byte-swapped (and padded) on the CPU, the input assembler reads
++ * them as a FLOAT or UINT DXGI format, and a vertex-shader prologue finishes the decode. The prologue reads the
++ * patch 2076 table (rsx_vtx_gpu.h, filled by rsx_vertex_decode_element itself) for the three formats with a
++ * division, so the floats it yields are the CPU path's bit for bit by construction.
++ *
++ * Pure: includes only rsx_vertex_compact.h (rsx_vertex_formats.h's DXGI_FORMAT_* macros clash with dxgiformat.h).
++ * The DXGI mapping and the input layout belong to the shader patch (2232); in 2231 KZ3_VTX_NATIVE=1 is refused and
++ * only the verify mode runs (shadow repack + decode compare against the float4 payload).
++ *
++ * Format codes (u8 per slot; by attribute in the format vector):
++ *   0 F4      float4 as today: FLOAT n=4 (identical bytes), SINT16, UINT8, disabled, divided, inline, unknown   16 B
++ *   1-3 F32_n FLOAT n=1..3, byte-swapped                                                                          4n B
++ *   4 H16_2   HALF n<=2 (pad y 0)                                                                                 4 B
++ *   5 H16_4   HALF n=3-4 (pad z 0, w 0x3C00 = 1.0)                                                                8 B
++ *   6 S16N_2  SNORM16 n<=2 (pad y 0; table index 256 + u)                                                         4 B
++ *   7 S16N_4  SNORM16 n=3-4 (pad w 0x7FFF: 32767/32767.0f = 1.0f exactly)                                         8 B
++ *   8 U8N_4   UNORM8 n=1-4 (pads 0, 0, 255: 255/255.0f = 1.0f exactly; table index u)                             4 B
++ *   9 CMP     CMP32 word, byte-swapped; x/y index 65792 + 11-bit field, z 67840 + 10-bit field                    4 B
++ * HALF denormals are flushed to a signed zero in the repack, as rsx_compact_be_f16 does (the input assembler would
++ * widen them exactly).
++ */
++#ifndef PS3RECOMP_RSX_VTX_NATIVE_H
++#define PS3RECOMP_RSX_VTX_NATIVE_H
++
++#include "rsx_vertex_compact.h"
++#include <stdint.h>
++#include <string.h>
++
++enum {
++    RSX_VN_F4 = 0, RSX_VN_F32_1, RSX_VN_F32_2, RSX_VN_F32_3, RSX_VN_H16_2, RSX_VN_H16_4,
++    RSX_VN_S16N_2, RSX_VN_S16N_4, RSX_VN_U8N_4, RSX_VN_CMP, RSX_VN_CODES
++};
++/* Input classes of the shader side: float (copied bits), unsigned + table, CMP word. */
++enum { RSX_VN_CLASS_F4 = 0, RSX_VN_CLASS_FLOAT, RSX_VN_CLASS_UTAB, RSX_VN_CLASS_CMP };
++/* KZ3_VTX_NATIVE values (0 off, verify, 1 on = refused until the shader patch). */
++enum { RSX_VN_MODE_OFF = 0, RSX_VN_MODE_VERIFY = 1, RSX_VN_MODE_ON = 2 };
++
++static const u8 rsx_vn_bytes[RSX_VN_CODES] = { 16, 4, 8, 12, 4, 8, 4, 8, 4, 4 };
++static const u8 rsx_vn_class[RSX_VN_CODES] = {
++    RSX_VN_CLASS_F4, RSX_VN_CLASS_FLOAT, RSX_VN_CLASS_FLOAT, RSX_VN_CLASS_FLOAT, RSX_VN_CLASS_FLOAT, RSX_VN_CLASS_FLOAT,
++    RSX_VN_CLASS_UTAB, RSX_VN_CLASS_UTAB, RSX_VN_CLASS_UTAB, RSX_VN_CLASS_CMP };
++
++/* rsx_vertex_freq_plain without rsx_vertex_formats.h. */
++static inline int rsx_vn_plain(u32 frequency, u32 modulo) { return frequency == 0 || (frequency == 1 && !modulo); }
++
++/* The code of one attribute. mode 0 = always F4 (the off path never sees another code). */
++static inline u8 rsx_vn_code(u32 type, u32 size, u32 frequency, u32 modulo, int is_inline, int mode)
++{
++    if (!mode || is_inline || !size || !rsx_vn_plain(frequency, modulo)) return RSX_VN_F4;
++    const u32 n = size < 4u ? size : 4u;
++    switch (type) {
++    case 2u /* FLOAT */:   return n == 4u ? RSX_VN_F4 : (u8)(RSX_VN_F32_1 + n - 1u);
++    case 3u /* HALF */:    return n <= 2u ? RSX_VN_H16_2 : RSX_VN_H16_4;
++    case 1u /* SNORM16 */: return n <= 2u ? RSX_VN_S16N_2 : RSX_VN_S16N_4;
++    case 4u /* UNORM8 */:  return RSX_VN_U8N_4;
++    case 6u /* CMP32 */:   return RSX_VN_CMP;
++    default:               return RSX_VN_F4;   /* SINT16, UINT8 (exact integers, no gain yet), unknown */
++    }
++}
++
++/* The PSO key of a native variant: an all-F4 vector keeps the float4 key (off mode keys are unchanged). */
++static inline u64 rsx_vn_key(u64 f4key, const u8* fmt, u32 count)
++{
++    u32 any = 0;
++    for (u32 i = 0; i < count; i++) any |= fmt[i];
++    if (!any) return f4key;
++    u64 h = 0xcbf29ce484222325ull ^ f4key;
++    static const u8 tag[4] = { 'N', 'A', 'T', '1' };
++    for (u32 i = 0; i < 4; i++) { h ^= tag[i]; h *= 0x100000001b3ull; }
++    for (u32 i = 0; i < count; i++) { h ^= fmt[i]; h *= 0x100000001b3ull; }
++    return h;
++}
++
++/* Native slot offsets: off[slot] running sum of the codes' widths (all multiples of 4), stride = the sum. */
++static inline void rsx_vn_layout(rsx_vertex_layout_plan* plan, const u8 fmt_by_attr[16])
++{
++    u32 off = 0;
++    for (u32 s = 0; s < plan->count; s++) {
++        const u8 code = fmt_by_attr ? fmt_by_attr[plan->attrs[s]] : 0;
++        plan->fmt[s] = code < RSX_VN_CODES ? code : 0;
++        plan->off[s] = (u16)off;
++        off += rsx_vn_bytes[plan->fmt[s]];
++    }
++    plan->stride = off;
++}
++
++/* ---- repack (CPU side) ---- */
++static inline u32 rsx_vn_be32(const u8* p) { return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3]; }
++static inline u32 rsx_vn_be16(const u8* p) { return ((u32)p[0] << 8) | p[1]; }
++static inline void rsx_vn_st32(u8* d, u32 w) { memcpy(d, &w, 4); }   /* host (little-endian) order */
++static inline void rsx_vn_st16(u8* d, u32 h) { const uint16_t v = (uint16_t)h; memcpy(d, &v, 2); }
++
++/* One element: `src` the guest bytes (big-endian), n = min(size, 4) >= 1, dst rsx_vn_bytes[code] bytes. */
++static inline void rsx_vn_repack_one(u32 code, const u8* src, u32 n, u8* dst)
++{
++    switch (code) {
++    case RSX_VN_F32_1: case RSX_VN_F32_2: case RSX_VN_F32_3:
++        for (u32 c = 0; c < code; c++) rsx_vn_st32(dst + c * 4u, rsx_vn_be32(src + c * 4u));
++        return;
++    case RSX_VN_H16_2: case RSX_VN_H16_4: {
++        const u32 k = code == RSX_VN_H16_2 ? 2u : 4u;
++        for (u32 c = 0; c < k; c++) {
++            u32 h = c < n ? rsx_vn_be16(src + c * 2u) : (c == 3u ? 0x3C00u : 0u);
++            h = (h & 0x7C00u) ? h : (h & 0x8000u);   /* denormal -> signed zero, as rsx_compact_be_f16 */
++            rsx_vn_st16(dst + c * 2u, h);
++        }
++        return;
++    }
++    case RSX_VN_S16N_2: case RSX_VN_S16N_4: {
++        const u32 k = code == RSX_VN_S16N_2 ? 2u : 4u;
++        for (u32 c = 0; c < k; c++)
++            rsx_vn_st16(dst + c * 2u, c < n ? rsx_vn_be16(src + c * 2u) : (c == 3u ? 0x7FFFu : 0u));
++        return;
++    }
++    case RSX_VN_U8N_4:
++        for (u32 c = 0; c < 4u; c++) dst[c] = c < n ? src[c] : (c == 3u ? 255u : 0u);
++        return;
++    case RSX_VN_CMP:
++        rsx_vn_st32(dst, rsx_vn_be32(src));
++        return;
++    default:
++        return;
++    }
++}
++
++/* One attribute of `count` vertices into out + i * stride + off. Every element must lie in the attribute's stable
++ * span (prepare computed first/last from the same refs, so it does) and the frequency must be plain; returns 0
++ * otherwise (counted by the caller as nat_span_bad), 1 when done. */
++static inline int rsx_vn_repack_slot(const rsx_vertex_fetch_attr* f, u32 modulo, u32 code, const rsx_vertex_ref* refs,
++                                     u32 count, u8* out, u32 stride, u32 off)
++{
++    if (!f->stable_base || !rsx_vn_plain(f->desc.frequency, modulo) || code == RSX_VN_F4 || code >= RSX_VN_CODES) return 0;
++    const u8* base = f->stable_base;
++    const u32 first = f->stable_first, span = f->stable_last - first, fstride = f->stride;
++    const u32 n = f->desc.size < 4u ? f->desc.size : 4u;
++    if (!n) return 0;
++    for (u32 i = 0; i < count; i++) {
++        const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
++        if (el - first > span) return 0;
++        rsx_vn_repack_one(code, base + (u64)(el - first) * fstride, n, out + (size_t)i * stride + off);
++    }
++    return 1;
++}
++
++/* Every slot with a native code has its whole span mapped (stable_base): else the draw keeps the float4 layout. */
++static inline int rsx_vn_ready(const rsx_vertex_fetch_plan* p)
++{
++    for (u32 s = 0; s < p->layout.count; s++)
++        if (p->layout.fmt[s] && !p->attr[p->layout.attrs[s]].stable_base) return 0;
++    return 1;
++}
++
++/* ---- shader side ----
++ * The prologue, in the C/HLSL common subset (the RSX_VG_SHARED pattern). The includer defines VN_FN, VN_UINT,
++ * VN_LUT(i) (float i of the patch 2076 table) and VN_ASFLOAT(w). rc = the input assembler's component c of the slot,
++ * r0 its component 0 (the CMP word). Offsets: UNORM8 0, SNORM16 256, CMP x/y 65792, CMP z 67840 (RSX_VG_LUT_*;
++ * the host test checks them). */
++#define RSX_VN_SHARED(X) X( \
++VN_FN float vn_comp(VN_UINT code, VN_UINT rc, VN_UINT r0, VN_UINT c) { \
++    if (code == 9u) { \
++        if (c == 0u) return VN_LUT(65792u + (r0 & 0x7FFu)); \
++        if (c == 1u) return VN_LUT(65792u + ((r0 >> 11u) & 0x7FFu)); \
++        if (c == 2u) return VN_LUT(67840u + (r0 >> 22u)); \
++        return 1.0f; \
++    } \
++    if (code == 6u && c >= 2u) return c == 3u ? 1.0f : 0.0f; \
++    if (code == 6u || code == 7u) return VN_LUT(256u + rc); \
++    if (code == 8u) return VN_LUT(rc); \
++    return VN_ASFLOAT(rc); \
++} )
++#define RSX_VN_CODE(...) __VA_ARGS__
++#define RSX_VN_TEXT(...) #__VA_ARGS__
++
++/* C model of the input assembler for one native slot: the raw 32-bit lanes a vertex shader input would hold.
++ * Float formats: the bits (half widened exactly, denormals included: ASSUMPTION, the D3D float16 -> float32 rule;
++ * GPU probe pending), missing components (0, 0, 0, 1.0f). Unsigned formats: the integers, missing (0, 0, 0, 1). */
++static inline u32 rsx_vn_half_to_f32(u32 h)
++{
++    const u32 s = (h & 0x8000u) << 16, e = (h >> 10) & 0x1Fu;
++    u32 m = h & 0x3FFu;
++    if (e == 31u) return s | 0x7F800000u | (m << 13);
++    if (e) return s | ((e + 112u) << 23) | (m << 13);
++    if (!m) return s;
++    u32 x = 113u;   /* denormal: normalise */
++    while (!(m & 0x400u)) { m <<= 1; x--; }
++    return s | (x << 23) | ((m & 0x3FFu) << 13);
++}
++static inline void rsx_vn_ia_model(u32 code, const u8* b, u32 out[4])
++{
++    out[0] = out[1] = out[2] = 0u;
++    out[3] = rsx_vn_class[code < RSX_VN_CODES ? code : 0] == RSX_VN_CLASS_FLOAT ? 0x3F800000u : 1u;
++    uint16_t h[4];
++    switch (code) {
++    case RSX_VN_F32_1: case RSX_VN_F32_2: case RSX_VN_F32_3:
++        memcpy(out, b, (size_t)code * 4u);
++        return;
++    case RSX_VN_H16_2: case RSX_VN_H16_4:
++        memcpy(h, b, code == RSX_VN_H16_2 ? 4u : 8u);
++        for (u32 c = 0; c < (code == RSX_VN_H16_2 ? 2u : 4u); c++) out[c] = rsx_vn_half_to_f32(h[c]);
++        return;
++    case RSX_VN_S16N_2: case RSX_VN_S16N_4:
++        memcpy(h, b, code == RSX_VN_S16N_2 ? 4u : 8u);
++        for (u32 c = 0; c < (code == RSX_VN_S16N_2 ? 2u : 4u); c++) out[c] = h[c];
++        return;
++    case RSX_VN_U8N_4:
++        for (u32 c = 0; c < 4u; c++) out[c] = b[c];
++        return;
++    case RSX_VN_CMP:
++        memcpy(out, b, 4u);
++        return;
++    default:
++        memcpy(out, b, 16u);
++        return;
++    }
++}
++
++#ifndef RSX_VN_NO_C_REFERENCE
++/* The prologue as C (the verify mode and the host test): set the table with rsx_vn_set_lut first. */
++static const float* rsx_vn_lut_p;
++static inline void rsx_vn_set_lut(const float* lut) { rsx_vn_lut_p = lut; }
++static inline float rsx_vn_asfloat(u32 w) { float f; memcpy(&f, &w, sizeof f); return f; }
++#define VN_FN static inline
++#define VN_UINT u32
++#define VN_LUT(i) rsx_vn_lut_p[(i)]
++#define VN_ASFLOAT(w) rsx_vn_asfloat(w)
++RSX_VN_SHARED(RSX_VN_CODE)
++#undef VN_FN
++#undef VN_UINT
++#undef VN_LUT
++#undef VN_ASFLOAT
++/* Input assembler model + prologue: the float4 the vertex shader sees for one native slot. */
++static inline void rsx_vn_decode_slot(u32 code, const u8* bytes, float out[4])
++{
++    if (code == RSX_VN_F4 || code >= RSX_VN_CODES) { memcpy(out, bytes, 16); return; }
++    u32 r[4];
++    rsx_vn_ia_model(code, bytes, r);
++    for (u32 c = 0; c < 4u; c++) out[c] = vn_comp(code, r[c], r[0], c);
++}
++
++/* ---- verify mode (KZ3_VTX_NATIVE=verify): the draw keeps the float4 payload; a private snapshot of the native
++ * slots' source bytes is fetched both ways (float4, native repack + decode) and the bits compared. ---- */
++
++/* The format vector of a prepared plan, by attribute (registers the layout does not feed stay 0). Returns 1 when some
++ * used slot gets a native code. */
++static inline int rsx_vn_fmt_vector(const rsx_vertex_fetch_plan* p, u8 fmt[16])
++{
++    int any = 0;
++    memset(fmt, 0, 16);
++    for (u32 s = 0; s < p->layout.count; s++) {
++        const u32 a = p->layout.attrs[s];
++        const rsx_vertex_fetch_attr* f = &p->attr[a];
++        fmt[a] = (f->desc.type && f->desc.size)
++            ? rsx_vn_code(f->desc.type, f->desc.size, f->desc.frequency, (p->divider_mask >> a) & 1u, p->inline_data != NULL,
++                          RSX_VN_MODE_VERIFY)
++            : 0;
++        any |= fmt[a] != 0;
++    }
++    return any;
++}
++
++/* Slot-vertices of the native buffer nat (layout pb) whose decode differs from the float4 buffer f4 (layout pa). */
++static inline unsigned long long rsx_vn_compare(const rsx_vertex_layout_plan* pb, const u8* nat, const rsx_vertex_layout_plan* pa,
++                                                const u8* f4, u32 count, u32* first_v, u32* first_s)
++{
++    unsigned long long bad = 0;
++    for (u32 i = 0; i < count; i++)
++        for (u32 s = 0; s < pb->count; s++) {
++            float got[4];
++            rsx_vn_decode_slot(pb->fmt[s], nat + (size_t)i * pb->stride + pb->off[s], got);
++            if (memcmp(got, f4 + (size_t)i * pa->stride + pa->off[s], 16)) {
++                if (!bad && first_v) { *first_v = i; *first_s = s; }
++                bad++;
++            }
++        }
++    return bad;
++}
++
++typedef struct rsx_vn_vres {
++    u32 nat_stride;               /* native vertex size of the draw (every slot, as 2232 would upload it) */
++    u32 nat_slots;                /* slots with a native code */
++    unsigned long long sv;        /* native slot-vertices compared (count x nat_slots) */
++    unsigned long long bad_sv;    /* of those, native decode != float4 decode of the same snapshot bytes: a decode fault */
++    unsigned long long racy_sv;   /* the draw's float4 payload != the float4 decode of the snapshot: the guest wrote the
++                                   * source between the draw's fetch and the snapshot (SPU skinning etc.), not a fault */
++    int racy;                     /* racy_sv != 0 */
++    long long f4_ticks, nat_ticks;   /* float4 fetch and native repack of the same snapshot, clock ticks */
++    u32 first_v, first_s;         /* first bad (else first racy) vertex and its slot in the draw's layout */
++} rsx_vn_vres;
++enum { RSX_VN_V_NONE = 0, RSX_VN_V_NOTREADY, RSX_VN_V_DONE, RSX_VN_V_FAILED };
++
++#ifdef RSX_VN_TEST_HOOKS
++/* Host test only: called on the native buffer after the repack (a persistent decode fault). */
++static void (*rsx_vn_test_after_repack)(u8* nat, u64 bytes);
++#endif
++
++/* rsx_vertex_compact.c: the census switch and the type timers, paused around the verify's own fetches so the census
++ * bins and the [perf-vtxtype] timers count the draw's fetch only. */
++extern long long (*rsx_vtx_prof_clock)(void);
++extern int rsx_vtx_census_on;
++
++/* pa: the prepared float4 plan whose rsx_vertex_fetch_many wrote f4 (count vertices). s1, s2, s3: scratch of at least
++ * count * pa->layout.stride bytes each; rs: scratch of count refs. clk: tick source or NULL.
++ * Both decodes run from ONE private snapshot of the native slots' source bytes (s2), so a guest write during the verify
++ * cannot be counted as a fault: bad_sv compares the native repack (s1) with the float4 fetch (s3) of the same bytes.
++ * racy_sv compares the snapshot's float4 decode with the draw's payload f4 (a guest write between the two reads).
++ * The snapshot plan has no guest_ptr and only the native slots (all within their stable spans), so the verify never
++ * calls the plan's guest_ptr (fcap / o0 read recording sees no extra reads).
++ * Returns RSX_VN_V_NONE (no native slot), _NOTREADY (a native slot without stable_base: the draw would keep float4),
++ * _FAILED (an element outside its span, rsx_vn_span_bad; or count > 2^20), _DONE (r filled). */
++static inline int rsx_vn_verify(const rsx_vertex_fetch_plan* pa, const rsx_vertex_ref* refs, u32 count, const u8* f4,
++                                u8* s1, u8* s2, u8* s3, rsx_vertex_ref* rs, long long (*clk)(void), rsx_vn_vres* r)
++{
++    u8 fmt[16];
++    memset(r, 0, sizeof *r);
++    if (!count || !rsx_vn_fmt_vector(pa, fmt)) return RSX_VN_V_NONE;
++    rsx_vertex_fetch_plan pb = *pa;
++    rsx_vn_layout(&pb.layout, fmt);
++    r->nat_stride = pb.layout.stride;
++    if (!rsx_vn_ready(&pb)) return RSX_VN_V_NOTREADY;
++    if (count > 0x00100000u) return RSX_VN_V_FAILED;   /* snapshot element ids are masked to 20 bits */
++    const int census = rsx_vtx_census_on;
++    long long (*const tclk)(void) = rsx_vtx_prof_clock;
++    rsx_vtx_census_on = 0; rsx_vtx_prof_clock = NULL;
++    /* the snapshot plan: native slots only, slot j's element i at s2 + (j * count + i) * 16 */
++    rsx_vertex_fetch_plan ps;
++    memset(&ps, 0, sizeof ps);
++    memset(ps.layout.slot_by_attr, -1, sizeof ps.layout.slot_by_attr);
++    u8 full_slot[RSX_DSP_NUM_VERTEX_ATTR] = {0};
++    int rc = RSX_VN_V_DONE;
++    for (u32 s = 0; s < pb.layout.count && rc == RSX_VN_V_DONE; s++) {
++        if (!pb.layout.fmt[s]) continue;
++        const u32 a = pb.layout.attrs[s], j = ps.layout.count++;
++        const rsx_vertex_fetch_attr* f = &pa->attr[a];
++        rsx_vertex_fetch_attr* g = &ps.attr[a];
++        *g = *f;
++        u8* snap = s2 + (size_t)j * count * 16u;
++        const u32 first = f->stable_first, span = f->stable_last - first, es = f->elem_size < 16u ? f->elem_size : 16u;
++        for (u32 i = 0; i < count; i++) {
++            const u32 el = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
++            if (el - first > span) { rsx_vn_span_bad++; rc = RSX_VN_V_FAILED; break; }
++            memset(snap + (size_t)i * 16u, 0, 16);
++            memcpy(snap + (size_t)i * 16u, f->stable_base + (u64)(el - first) * f->stride, es);
++        }
++        g->stable_base = snap; g->stable_first = 0; g->stable_last = count - 1u; g->stride = 16u;
++        ps.layout.attrs[j] = (u8)a; ps.layout.slot_by_attr[a] = (s8)j; ps.layout.mask |= 1u << a;
++        full_slot[j] = (u8)s;
++    }
++    if (rc == RSX_VN_V_DONE) {
++        for (u32 i = 0; i < count; i++) { rs[i].vertex_id = i; rs[i].base_index = 0; }
++        ps.divider_mask = pa->divider_mask;   /* native slots are plain (rsx_vn_code), so it changes nothing */
++        rsx_vertex_fetch_plan pf = ps, pn = ps;
++        for (u32 j = 0; j < ps.layout.count; j++) { pf.layout.fmt[j] = 0; pf.layout.off[j] = (u16)(j * 16u); }
++        pf.layout.stride = ps.layout.count * 16u;
++        rsx_vn_layout(&pn.layout, fmt);
++        const long long t0 = clk ? clk() : 0;
++        const int ok_f = rsx_vertex_fetch_many(&pf, rs, count, s3);
++        const long long t1 = clk ? clk() : 0;
++        const int ok_n = ok_f && rsx_vertex_fetch_many(&pn, rs, count, s1);
++        const long long t2 = clk ? clk() : 0;
++        r->f4_ticks = t1 - t0; r->nat_ticks = t2 - t1;
++        if (!ok_n) rc = RSX_VN_V_FAILED;
++        else {
++#ifdef RSX_VN_TEST_HOOKS
++            if (rsx_vn_test_after_repack) rsx_vn_test_after_repack(s1, (u64)count * pn.layout.stride);
++#endif
++            r->nat_slots = ps.layout.count;
++            r->sv = (unsigned long long)count * ps.layout.count;
++            u32 fv = 0, fs = 0;
++            r->bad_sv = rsx_vn_compare(&pn.layout, s1, &pf.layout, s3, count, &fv, &fs);
++            if (r->bad_sv) { r->first_v = fv; r->first_s = full_slot[fs]; }
++            for (u32 i = 0; i < count; i++)
++                for (u32 j = 0; j < ps.layout.count; j++)
++                    if (memcmp(f4 + (size_t)i * pa->layout.stride + pa->layout.off[full_slot[j]], s3 + (size_t)i * pf.layout.stride + j * 16u, 16)) {
++                        if (!r->bad_sv && !r->racy_sv) { r->first_v = i; r->first_s = full_slot[j]; }
++                        r->racy_sv++;
++                    }
++            r->racy = r->racy_sv != 0;
++        }
++    }
++    rsx_vtx_census_on = census; rsx_vtx_prof_clock = tclk;
++    return rc;
++}
++#endif
++
++#endif /* PS3RECOMP_RSX_VTX_NATIVE_H */

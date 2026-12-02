@@ -1,0 +1,1106 @@
+KZ3 patch 2235 (walker plan item 3, vertex width: native inputs that draw): KZ3_VTX_NATIVE=1 (default off; was refused in 2231) draws native-width vertex slots: native input layout and vertex-shader prologue, the patch 2076 table as root SRV t21, and its own pipeline files (pso_keys_vn.bin, pso_library_vn.bin).
+
+Cause (read from the code and the s124h run log, NOT measured with this patch): rsx_vertex_fetch_many widens every used attribute to a float4 slot (16 bytes per slot-vertex). The 2231 census/verify (s124h-vtx, steady window of 151 flips) saw 1.176 M native-eligible slot-vertices per flip: 18.9 MB per flip as float4 against about 9.3 MB native (byte ratio 0.491 = 6.54/13.32 GB, so about 9.6 MB/flip saved), and the verify proved the native repack + prologue bit-exact (bad=0). Mode 1 could not draw: no input layout, translator, key, root slot or binding took the native layout.
+
+Change:
+- rsx_vtx_native.h: HALF (codes 4, 5) is now an integer-input class. The repack no longer flushes half denormals (byte swap + pad, as SNORM16); the input assembler reads R16G16_UINT / R16G16B16A16_UINT and vn_comp decodes with rsx_compact_be_f16's integer rule (exponent 0 -> signed zero, 31 -> Inf/NaN payload kept), so the GPU does no float16 conversion and its value is the CPU float4 bits by construction (the 2231 IA model's half widening and its "denormals: D3D rule" ASSUMPTION are gone). rsx_vn_ia_model copies the half integers. New: rsx_vn_dxgi (DXGI number per code, RSX_VN_DXGI_* macros; rsx_live_draw.c static-asserts each against dxgiformat.h), rsx_vn_is_uint, rsx_vn_sig (exact: 4 bits per slot), rsx_vn_key_stride (a native layout keys as its float4 twin, count*16), rsx_vn_il (pure input-layout builder), RSX_VN_HLSL (t21 ByteAddressBuffer + the VN_* macros + RSX_VN_SHARED as text).
+- rsx_vp_decompiler.c/.h: rsx_vp_decompile_native_ex(..., fmt_by_attr, ...). FLOAT n<4 slots keep "float4 aN:ATTRN" and v[N]=input.aN; HALF/SNORM16/UNORM8/CMP slots are "uint4 aN:ATTRN" with v[N]=float4(vn_comp(code,input.aN.c,input.aN.x,c)...) and RSX_VN_HLSL emitted once. NULL, all-zero or FLOAT-only vectors give rsx_vp_decompile_compact_ex's text byte for byte (same shader hash, same pipeline key).
+- rsx_live_draw.c: ld_vn_mode "1" = RSX_VN_MODE_ON (same forced-off list: CPU-payload tools, LD_VTX_GPU=1, RSX_VTX_BATCH=0, LD_CEIL=vtx, vertex mode not C), read at device init before the root signature; the GPU table (upload heap) is created then, a failure turns the mode off with a log line. Root signature: in mode on one extra root SRV t21 (vertex stage) after the others (exclusive with 2076's pair); the off root signature is byte for byte the old one. Per draw: right after ld_current_vertex_layout the slot codes come from the attribute registers (ld_vn_reg_fmt: type, size, frequency, divider bit, inline) and rsx_vn_layout gives native offsets and stride, before ld_vc_lookup, so the vertex-cache key (mode on adds 0x2235, sig lo/hi and its size bound grows by those 3 words; the mode 0 bound is unchanged) and the stride follow. fetch_batches_hoisted takes a non-const layout: after prepare, rsx_vn_fmt_vector of the prepared plan must equal the layout's codes (fmt_mismatch, must be 0) and rsx_vertex_native_ready must hold, else the draw is demoted to the float4 plan of the same mask (dc.layout, fetch plan and the caller's used_layout) and vc_fill is dropped so a float4 payload never fills a native key. The repack is 2231's (rsx_vertex_fetch_many, off[slot]). ld_pso_desc_fill fills the input layout from rsx_vn_il with the formats by slot (four callers: preload worker from ld_pl_rec.fmt, template build, build_pso, async build from the job's layout copy). ld_xlate calls the native translator for a layout with a non-zero signature. ld_pso_key_tail hashes rsx_vn_key_stride, returns the float4 key through a new out pointer and appends rsx_vn_key(f4, fmt, count) (all-F4 = unchanged key: mode 0 keys identical). PSO key memo: rsx_pkm_in.lay_fmt (rsx_vn_sig) in the layout test. Binding: a native draw binds t21 (direct path) or carries have_vn/vn_root/vn_va in the split packet (rsx_draw_packet.h, bound by the emit, hashed by the null backend's bind_state only when set). dc_vertex_attr/_canonical read at off[slot] and decode native slots with rsx_vn_decode_slot. ld_pl_rec gains fmt[16]; mode on uses pso_keys_vn.bin / pso_library_vn.bin (the arms' pipelines never evict each other; the record size change starts the key files over once, as any libs/video change does through RSX_TRANSLATOR_ID).
+- Template v3 (rsx_pso_template.h): rsx_pt_rec gains attr_fmt[16] and f4_key; RSX_PT_FLAG_NATIVE (bit 24); version 3, key version 1. The reader also takes v2 files (record size 560) with both fields zero. Export (both modes): the float4 record (key = the float4 key) plus, when the registers give a native slot, a NATIVE twin (key = rsx_vn_key(f4, attr_fmt), f4_key, float4 layout_stride). So a mode 0 export also writes v3 files with NATIVE records, which builds before this patch and older tools cannot read. ld_pt_rec_ok refuses a NATIVE record whose codes are invalid, whose layout is not packed/masked, whose stride is not count*16 or whose key is not rsx_vn_key(f4_key, attr_fmt); a float4 record must have no formats. Prewarm: mode 0 drops NATIVE records (counted pt_nat_skip); mode on keeps every float4 record (the float4 key carries no attribute types, so draws sharing it still draw float4: inline arrays, FLOAT size 4 / SINT16 / UINT8 / divided slots, demote_nobase draws) and adds the NATIVE ones; a NATIVE record checks its f4_key against the rebuilt float4 key, then builds with the native layout and checks the native key. tools/smoke/pso_template.py reads v2 and v3 and writes v3.
+
+Counters (every 5 s from the flip, mode on): [vtx-native] t= flips= mode=on draws= nat_draws= f4_draws= demote_nobase= fmt_mismatch= nat_span_bad= failed= slots_nat= slots_f4= natB= f4B_equiv= vc_nat_hits= pso_nat_new= pso_nat_fail= pt_nat_built= pt_nat_skip= files=_vn (f4B_equiv = n_refs x count x 16, so natB/f4B_equiv is the byte ratio). A run passes when fmt_mismatch, nat_span_bad, failed and pso_nat_fail are all 0 AND nat_draws > 0 (natB/f4B_equiv well under 1); all-zero gates with nat_draws=0 mean nothing drew native (the A/B would be float4 against float4).
+
+Expected effect (ESTIMATE, from the census run and the baseline run; not measured): fetch 1.176 M x (4.04 - 2.90) ns ~ -1.3 ms/flip (+-30 %, hot-snapshot ns figures); copy 2.10 ms/flip x 0.51 ~ -1.1 ms/flip at most (the copy figure includes index writes); walker -1.5 to -2.4 ms/flip. GPU: about 9.6 MB/flip less read from the upload heap, maybe 0.3-0.8 ms, against slightly more shader decode; unmeasured. fps: not projected; read it off 3+ alternating warm pairs (each arm needs its own warm-up run per build: separate _vn pipeline files, about 338 native pipelines on K4). In mode 1 the _vn key file holds float4 and native records, which lengthens the linear g.psos scan until the PSO index lands (biases against mode 1).
+
+NOT verified: no game run, no exe built, no GPU. MinGW -fsyntax-only of rsx_live_draw.c, rsx_vp_decompiler.c and rsx_vertex_compact.c: 0 errors, no new warnings. ASSUMPTION: the generated HLSL (uint4 inputs, ByteAddressBuffer Load, asfloat, the stringified prologue) compiles under D3DCompile and Wine's vkd3d-shader; the host has no HLSL compiler; the vg path relies on the same constructs. A failed compile leaves a NULL pipeline and the draw dropped: gate pso_nat_fail=0; no runtime fallback. The replay-gate A/B (mode 1 vs mode 0 framebuffer hashes, expected equal since the vertex-shader inputs are bit-identical) is not run. W6 note: the format vector must go into the packet snapshot with the attribute registers. Host tests: tools/smoke/test_vtx_native2.sh (translator, input layout, keys, signature, memo, HALF through the integer prologue for all 65,536 halves, template v2/v3; eight negative controls). The live-draw wiring (ld_pso_key_tail, ld_pt_rec_ok, ld_pt_note, the prewarm filter, ld_vn_prepare, ld_vn_reg_fmt, the vertex-cache key bound) is only SOURCE-CHECKED (grep, with three mutation controls), not run by any host test; tools/smoke/test_vtx_native.sh (2231, NC3 retargeted at the prologue's flush); tools/smoke/test_pso_template.sh (v3 sizes).
+
+diff --git a/libs/video/rsx_draw_packet.h b/libs/video/rsx_draw_packet.h
+index 0f8123f..f87f500 100644
+--- a/libs/video/rsx_draw_packet.h
++++ b/libs/video/rsx_draw_packet.h
+@@ -98,6 +98,7 @@ typedef struct ldp_packet {
+     int      db_on; float db_lo, db_hi;   /* depth bounds requested by the guest; emit applies them only if the list has the cap */
+     int      have_vb; uint64_t vb_va; uint32_t vb_stride, vb_size;
+     int      have_vg; uint32_t vg_root; uint64_t vg_va0, vg_va1;
++    int      have_vn; uint32_t vn_root; uint64_t vn_va;   /* patch 2235: a native draw's t21 table (root SRV) */
+     /* LDP_OP_DRAW */
+     uint32_t n_tri; int indexed; uint64_t ib_va; uint32_t ib_size;
+     /* the ring offsets latched at commit (cursor latch) and the bytes this packet consumed */
+@@ -108,7 +109,7 @@ static inline void ldp_reset(ldp_packet* p, uint64_t seq, uint32_t list_id, uint
+ {
+     /* only the header and the op count: ops are filled on append, and the bind/draw fields are written by prepare */
+     p->seq = seq; p->list_id = list_id; p->chunk = chunk; p->view_gen = view_gen; p->n_ops = 0; p->n_xf = 0;
+-    p->n_mrt = 0; p->have_dsv = 0; p->have_ps_cb = 0; p->have_vtex = 0; p->db_on = 0; p->have_vb = 0; p->have_vg = 0;
++    p->n_mrt = 0; p->have_dsv = 0; p->have_ps_cb = 0; p->have_vtex = 0; p->db_on = 0; p->have_vb = 0; p->have_vg = 0; p->have_vn = 0;
+     p->indexed = 0; p->n_tri = 0; p->vb_off = p->ib_off = 0; p->vb_bytes = p->ib_bytes = 0;
+ }
+ static inline ldp_op* ldp_add(ldp_packet* p, int kind)
+@@ -311,11 +312,12 @@ static void ldp_nb_bind_state(void* u, const ldp_packet* p, const ldp_list_caps*
+     h = ldp_fnv(h, &p->stencil_front, 4); h = ldp_fnv(h, &p->stencil_back, 4); h = ldp_fnv(h, p->blend, 16);
+     h = ldp_fnv(h, &p->vb_va, 8); h = ldp_fnv(h, &p->vb_stride, 4); h = ldp_fnv(h, &p->vb_size, 4);
+     h = ldp_fnv(h, &p->vg_va0, 8); h = ldp_fnv(h, &p->vg_va1, 8);
++    if (p->have_vn) { h = ldp_fnv(h, &p->vn_root, 4); h = ldp_fnv(h, &p->vn_va, 8); }   /* patch 2235 */
+     z->last_caps_depth_bounds = (uint32_t)(c->depth_bounds != 0); z->last_caps_per_face = (uint32_t)(c->per_face_stencil != 0);
+     /* depth bounds and the per-face reference count only where the list can take them (what the D3D12 backend does) */
+     const uint32_t db = (uint32_t)(p->db_on && c->depth_bounds), pf = (uint32_t)(p->stencil_back != p->stencil_front && c->per_face_stencil);
+     if (db) { h = ldp_fnv(h, &p->db_lo, 4); h = ldp_fnv(h, &p->db_hi, 4); }
+-    ldp_null_put(z, LDP_OP_BIND_STATE, db, pf, (uint32_t)p->have_vtex | ((uint32_t)p->have_vg << 1), h);
++    ldp_null_put(z, LDP_OP_BIND_STATE, db, pf, (uint32_t)p->have_vtex | ((uint32_t)p->have_vg << 1) | ((uint32_t)p->have_vn << 2), h);
+ }
+ static void ldp_nb_oq_pred_state(void* u, int cd) { ldp_null_put((ldp_null*)u, LDP_OP_OQ_PRED_STATE, (uint32_t)cd, 0, 0, 0); }
+ static void ldp_nb_oq_resolve(void* u, uint32_t s, uint32_t i) { ldp_null_put((ldp_null*)u, LDP_OP_OQ_RESOLVE, s, i, 0, 0); }
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index e695d9f..26dca4a 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -1059,9 +1059,23 @@ static void ld_surface_note_write(u32 target, u32 kind)
+ #include "rsx_vtx_native.h"
+ #include "rsx_vtx_census.h"
+ extern long long (*rsx_vtx_prof_clock)(void);
++/* KZ3 patch 2235: KZ3_VTX_NATIVE=1 draws native (input layout + vertex-shader prologue, t21 table, _vn pipeline files). */
++_Static_assert(RSX_VN_DXGI_R32G32B32A32_FLOAT == DXGI_FORMAT_R32G32B32A32_FLOAT, "rsx_vn_dxgi");
++_Static_assert(RSX_VN_DXGI_R32G32B32_FLOAT == DXGI_FORMAT_R32G32B32_FLOAT, "rsx_vn_dxgi");
++_Static_assert(RSX_VN_DXGI_R16G16B16A16_UINT == DXGI_FORMAT_R16G16B16A16_UINT, "rsx_vn_dxgi");
++_Static_assert(RSX_VN_DXGI_R32G32_FLOAT == DXGI_FORMAT_R32G32_FLOAT, "rsx_vn_dxgi");
++_Static_assert(RSX_VN_DXGI_R8G8B8A8_UINT == DXGI_FORMAT_R8G8B8A8_UINT, "rsx_vn_dxgi");
++_Static_assert(RSX_VN_DXGI_R16G16_UINT == DXGI_FORMAT_R16G16_UINT, "rsx_vn_dxgi");
++_Static_assert(RSX_VN_DXGI_R32_FLOAT == DXGI_FORMAT_R32_FLOAT, "rsx_vn_dxgi");
++_Static_assert(RSX_VN_DXGI_R32_UINT == DXGI_FORMAT_R32_UINT, "rsx_vn_dxgi");
+ static struct {
+     int mode;                     /* -1 unread, else RSX_VN_MODE_* */
+     int census;
++    UINT root;                    /* patch 2235 (mode on): root parameter of the t21 table */
++    ID3D12Resource* lut_res;      /* patch 2235: the patch 2076 table on the GPU (upload heap, read-only) */
++    u64 lut_va;
++    unsigned long long f4_draws, fmt_mismatch, f4B_equiv, vc_nat_hits, pso_nat_new, pso_nat_fail;   /* patch 2235 */
++    volatile LONG pt_nat_built, pt_nat_skip;                                                      /* patch 2235 */
+     float* lut;
+     u8 *s1, *s2, *s3; u64 cap; rsx_vertex_ref* rs; u64 rs_cap;
+     unsigned long long draws, nat_draws, none_draws, demote_nobase, failed, slots_nat, slots_f4, f4B, natB, verify_sv, bad, racy, racy_sv;
+@@ -1089,7 +1103,7 @@ static int ld_vn_mode(void)
+     int m = RSX_VN_MODE_OFF;
+     const char* why = "none";
+     if (e && !strcmp(e, "verify")) m = RSX_VN_MODE_VERIFY;
+-    else if (e && !strcmp(e, "1")) why = "mode 1 needs the native vertex shader (patch 2232)";
++    else if (e && !strcmp(e, "1")) m = RSX_VN_MODE_ON;   /* patch 2235 */
+     else if (e && e[0] && strcmp(e, "0")) why = "unknown value";
+     if (m) {
+         if (getenv("RSX_DRAW_CSV") || getenv("LD_DRAW_INPUTS") || getenv("LD_DRAW_DUMP") || getenv("RSX_A010_GEOM") ||
+@@ -1105,10 +1119,29 @@ static int ld_vn_mode(void)
+         else { m = 0; why = "no memory for the table"; }
+     }
+     g_vn.mode = m;
+-    fprintf(stderr, "[vtx-native] mode=%s (KZ3_VTX_NATIVE=%s) forced_off=%s census=%d (KZ3_VTX_CENSUS=%s) patch 2231\n",
+-            m == RSX_VN_MODE_VERIFY ? "verify" : "off", e ? e : "unset", why, g_vn.census, c ? c : "unset");
++    fprintf(stderr, "[vtx-native] mode=%s (KZ3_VTX_NATIVE=%s) forced_off=%s census=%d (KZ3_VTX_CENSUS=%s) patch 2231/2235\n",
++            m == RSX_VN_MODE_VERIFY ? "verify" : m == RSX_VN_MODE_ON ? "on" : "off", e ? e : "unset", why, g_vn.census,
++            c ? c : "unset");
+     return m;
+ }
++/* Patch 2235: the format codes the attribute registers give a layout's slots (by attribute and by slot; 0 = float4).
++ * Same inputs as rsx_vn_fmt_vector on the prepared plan (type, size, frequency, divider bit 0x1FC0, inline). */
++static int ld_vn_reg_fmt(const rsx_vertex_layout_plan* l, int inl, u8 by_attr[16], u8 by_slot[16])
++{
++    const u32 div = rsx_dsp_reg(&g.rsx, 0x1FC0);
++    int any = 0;
++    memset(by_attr, 0, 16); memset(by_slot, 0, 16);
++    for (u32 s = 0; s < l->count && s < 16u; s++) {
++        const u32 a = l->attrs[s];
++        rsx_dsp_vertex_attr d;
++        rsx_dsp_get_vertex_attr(&g.rsx, a, &d);
++        const u8 code = (d.type && d.size) ? rsx_vn_code(d.type, d.size, d.frequency, (div >> a) & 1u, inl, 1) : 0;
++        by_attr[a] = by_slot[s] = code;
++        any |= code != 0;
++    }
++    return any;
++}
++static int ld_vn_dc_inline(void);   /* patch 2235: the current draw is an INLINE_ARRAY one (after draw_ctx) */
+ static int ld_vn_grow(u64 need, u32 refs)
+ {
+     if (refs > g_vn.rs_cap) {
+@@ -1223,6 +1256,13 @@ static void ld_vn_flip(void)   /* at each flip: the two lines every 5 s */
+                 g_vn.slots_nat, g_vn.slots_f4, g_vn.f4B, g_vn.natB, g_vn.verify_sv, g_vn.bad, g_vn.racy, g_vn.racy_sv,
+                 g_vn.verify_sv ? (double)g_vn.f4_t * tms * 1e6 / (double)g_vn.verify_sv : 0.0,
+                 g_vn.verify_sv ? (double)g_vn.nat_t * tms * 1e6 / (double)g_vn.verify_sv : 0.0);
++    if (g_vn.mode == RSX_VN_MODE_ON)   /* patch 2235; a clean run: fmt_mismatch = nat_span_bad = failed = pso_nat_fail = 0 */
++        fprintf(stderr, "[vtx-native] t=%u flips=%u mode=on draws=%llu nat_draws=%llu f4_draws=%llu demote_nobase=%llu "
++                        "fmt_mismatch=%llu nat_span_bad=%llu failed=%llu slots_nat=%llu slots_f4=%llu natB=%llu f4B_equiv=%llu "
++                        "vc_nat_hits=%llu pso_nat_new=%llu pso_nat_fail=%llu pt_nat_built=%ld pt_nat_skip=%ld files=_vn\n",
++                t, g_vn.flips, g_vn.draws, g_vn.nat_draws, g_vn.f4_draws, g_vn.demote_nobase, g_vn.fmt_mismatch,
++                rsx_vn_span_bad, g_vn.failed, g_vn.slots_nat, g_vn.slots_f4, g_vn.natB, g_vn.f4B_equiv, g_vn.vc_nat_hits,
++                g_vn.pso_nat_new, g_vn.pso_nat_fail, (long)g_vn.pt_nat_built, (long)g_vn.pt_nat_skip);
+     if (g_vn.census) {
+         static const char* nm[RSX_VC_TYPES] = { "slow", "SNORM16", "FLOAT", "HALF", "UNORM8", "SINT16", "CMP32", "UINT8", "default", "unk" };
+         char line[6144];
+@@ -9609,6 +9649,7 @@ typedef struct {
+     u64 key, vs_hash, ps_hash;
+     u32 vs_len, ps_len, flags, layout_mask, layout_stride, layout_count;
+     u8  attrs[RSX_DSP_NUM_VERTEX_ATTR];
++    u8  fmt[RSX_DSP_NUM_VERTEX_ATTR];   /* patch 2235: by slot, the native format codes (0 = float4) */
+     render_state_t rs;
+ } ld_pl_rec;
+ typedef struct { u64 key; ID3D12PipelineState* pso; u8 src; } ld_pl_staged;   /* src: 1 preload, 2 template (patch 2071) */
+@@ -9664,8 +9705,10 @@ static void ld_pl_open(void)
+     { LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_ld_pl.qpf = f.QuadPart; }
+     InitializeCriticalSection(&g_ld_pl.cs);
+     if (!shader_disk_cache_prepare()) { fprintf(stderr, "[pso-preload] off: no shader disk cache\n"); return; }
+-    snprintf(g_ld_pl.path, sizeof g_ld_pl.path, "%s\\pso_keys.bin", g_ld_shader_disk_dir);
+-    snprintf(g_ld_pl.lib_path, sizeof g_ld_pl.lib_path, "%s\\pso_library.bin", g_ld_shader_disk_dir);
++    /* patch 2235: mode 1 has its own root signature, so its own files (the two arms of an A/B never evict each other) */
++    const char* vn_sfx = g_vn.mode == RSX_VN_MODE_ON ? "_vn" : "";
++    snprintf(g_ld_pl.path, sizeof g_ld_pl.path, "%s\\pso_keys%s.bin", g_ld_shader_disk_dir, vn_sfx);
++    snprintf(g_ld_pl.lib_path, sizeof g_ld_pl.lib_path, "%s\\pso_library%s.bin", g_ld_shader_disk_dir, vn_sfx);
+     FILE* f = fopen(g_ld_pl.path, "rb");
+     if (!f) return;
+     ld_pl_hdr h; memset(&h, 0, sizeof h);
+@@ -9716,6 +9759,7 @@ static void ld_pl_record(u64 key, const render_state_t* rs, const rsx_vertex_lay
+     if (layout) {
+         r.layout_mask = layout->mask; r.layout_stride = layout->stride; r.layout_count = layout->count;
+         memcpy(r.attrs, layout->attrs, sizeof r.attrs);
++        if (packed) memcpy(r.fmt, layout->fmt, sizeof r.fmt);   /* patch 2235 */
+     }
+     r.rs = *rs;
+     FILE* f = fopen(g_ld_pl.path, "ab");
+@@ -9756,22 +9800,24 @@ static ID3DBlob* ld_pl_load_blob(u32 stage, u64 hash, u32 len)
+ /* The PSO description build_pso used before the preload, shared with the workers. */
+ static void ld_pso_desc_fill(D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, D3D12_INPUT_ELEMENT_DESC il[16],
+                              ID3DBlob* vs, ID3DBlob* ps, const render_state_t* rs,
+-                             u32 input_count, const u8* attrs, int masked, int packed_offsets, int has_depth)
++                             u32 input_count, const u8* attrs, int masked, int packed_offsets, int has_depth,
++                             const u8* fmt)
+ {
+     if (masked && packed_offsets == 2) {   /* patch 2076: GPU fetch, the element index only */
+         const D3D12_INPUT_ELEMENT_DESC e = { "VGIDX", 0, DXGI_FORMAT_R32_UINT, 0, 0,
+                                              D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
+         il[0] = e;
+         input_count = 1;
+-    } else
+-    for (u32 slot = 0; slot < input_count; slot++) {
+-        const u32 attr = masked ? attrs[slot] : slot;
+-        D3D12_INPUT_ELEMENT_DESC e = {
+-            "ATTR", attr, DXGI_FORMAT_R32G32B32A32_FLOAT, 0,
+-            masked && !packed_offsets ? attr * 16u : slot * 16u,
+-            D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0
+-        };
+-        il[slot] = e;
++    } else {   /* patch 2235: rsx_vn_il (fmt by slot, NULL = float4: the old elements exactly) */
++        rsx_vn_ie ie[16];
++        input_count = rsx_vn_il(input_count, attrs, fmt, masked, packed_offsets != 0, ie);
++        for (u32 slot = 0; slot < input_count; slot++) {
++            D3D12_INPUT_ELEMENT_DESC e = {
++                "ATTR", ie[slot].sem, (DXGI_FORMAT)ie[slot].dxgi, 0, ie[slot].off,
++                D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0
++            };
++            il[slot] = e;
++        }
+     }
+     memset(pd, 0, sizeof *pd);
+     pd->pRootSignature = g.rootsig_x;
+@@ -9913,7 +9959,7 @@ static DWORD WINAPI ld_pl_worker(LPVOID arg)
+         D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
+         const int masked = (r->flags & LD_PL_FLAG_LAYOUT) != 0;
+         ld_pso_desc_fill(&pd, il, vs, ps, &r->rs, masked ? r->layout_count : RSX_DSP_NUM_VERTEX_ATTR, r->attrs,
+-                         masked, (r->flags & LD_PL_FLAG_PACKED) != 0, (r->flags & LD_PL_FLAG_DEPTH) != 0);
++                         masked, (r->flags & LD_PL_FLAG_PACKED) != 0, (r->flags & LD_PL_FLAG_DEPTH) != 0, r->fmt);
+         ID3D12PipelineState* pso = NULL;
+         int lib_hit = 0;
+         const LONGLONG tc = ld_pl_qpc();
+@@ -10140,6 +10186,13 @@ static int ld_wpos_aa_apply(char* hlsl, size_t size, u32 wpos_aa)
+     if (logs++ < 8) fprintf(stderr, "[wpos-aa] %u WPOS read(s) scaled to pixels (%ux%u samples per pixel)\n", (u32)n, ax, ay);
+     return (int)n;
+ }
++/* Patch 2235: a native layout's vertex shader (format codes by register, from the slots). */
++static int ld_vn_decompile(const u8* vp_uc, u32 vp_instrs, u32 vtex_mask, const rsx_vertex_layout_plan* l, char* out, size_t sz)
++{
++    u8 fba[16] = {0};
++    for (u32 s = 0; s < l->count && s < 16u; s++) fba[l->attrs[s]] = l->fmt[s];
++    return rsx_vp_decompile_native_ex(vp_uc, vp_instrs * 16, vtex_mask, l->mask, fba, out, (u32)sz);
++}
+ static void ld_xlate(const ld_xl_in* in, char* vs_hlsl, size_t vs_sz, char* ps_hlsl, size_t ps_sz, int* vi_out, int* fi_out)
+ {
+     const u8* vp_uc = in->vp_uc; const u32 vp_instrs = in->vp_instrs; const u32 vtex_mask = in->vtex_mask;
+@@ -10156,6 +10209,8 @@ static void ld_xlate(const ld_xl_in* in, char* vs_hlsl, size_t vs_sz, char* ps_h
+         ? rsx_vp_decompile_vgpu_ex(
+             vp_uc, vp_instrs * 16, vtex_mask, masked_layout->mask,
+             vs_hlsl, vs_sz)
++        : masked_layout && rsx_vn_sig(masked_layout)   /* patch 2235 */
++        ? ld_vn_decompile(vp_uc, vp_instrs, vtex_mask, masked_layout, vs_hlsl, vs_sz)
+         : masked_layout
+         ? rsx_vp_decompile_compact_ex(
+             vp_uc, vp_instrs * 16, vtex_mask, masked_layout->mask,
+@@ -10230,7 +10285,7 @@ static void ld_xlate(const ld_xl_in* in, char* vs_hlsl, size_t vs_sz, char* ps_h
+  * vertex layout, the render state), shared by get_pso and the template prewarm, which recomputes each record's key
+  * from the programs it found and refuses a record whose stored key disagrees (a stale, edited or mismatched file never
+  * stands in for the wrong pipeline). key in = FNV chain after the vertex and fragment program hashes. */
+-static u64 ld_pso_key_tail(u64 key, const ld_xl_in* xi, int packed_payload, u64* kl_pre_rs)
++static u64 ld_pso_key_tail(u64 key, const ld_xl_in* xi, int packed_payload, u64* kl_pre_rs, u64* f4_out)
+ {
+     const u32 fp_ctrl = xi->fp_ctrl, cube_mask = xi->cube_mask, vtex_mask = xi->vtex_mask, srgb_out = xi->srgb_out;
+     const u64 gamma_mask = xi->gamma_mask;
+@@ -10276,7 +10331,7 @@ static u64 ld_pso_key_tail(u64 key, const ld_xl_in* xi, int packed_payload, u64*
+     if (masked_layout) {
+         static const u32 masked_layout_tag = 0x314B534Du; /* "MSK1" */
+         const u32 payload_stride =
+-            packed_payload ? masked_layout->stride : VERT_STRIDE;
++            packed_payload ? rsx_vn_key_stride(masked_layout) : VERT_STRIDE;   /* patch 2235: a native layout keys as float4 */
+         key = fnv1a(
+             &masked_layout_tag, sizeof(masked_layout_tag), key);
+         key = fnv1a(
+@@ -10291,6 +10346,10 @@ static u64 ld_pso_key_tail(u64 key, const ld_xl_in* xi, int packed_payload, u64*
+         key = ld_hash_structural_render_state(&rs, key);
+     else
+         key = fnv1a(&rs, sizeof(rs), key);
++    /* patch 2235: the float4 key (what a float4 layout of the same draw keys as), then the native variant's key; an
++     * all-float4 layout keeps its key (rsx_vn_key), so mode 0 keys are unchanged */
++    if (f4_out) *f4_out = key;
++    if (masked_layout && packed_payload) key = rsx_vn_key(key, masked_layout->fmt, masked_layout->count);
+     return key;
+ }
+ 
+@@ -10335,7 +10394,8 @@ static LONGLONG ld_pt_qpc(void) { LARGE_INTEGER q; QueryPerformanceCounter(&q);
+ static double ld_pt_secs(void) { return (double)(ld_pt_qpc() - g_pt.t0) / (double)(g_pt.qpf ? g_pt.qpf : 1); }
+ 
+ /* ---- export (walker thread) ---- */
+-static void ld_pt_note(u64 key, const ld_xl_in* xi, int packed, int depth)
++/* nat_fmt != NULL (patch 2235): the NATIVE twin of float4 key f4 (key = rsx_vn_key(f4, nat_fmt, count)). */
++static void ld_pt_note_one(u64 key, const ld_xl_in* xi, int packed, int depth, const u8* nat_fmt, u64 f4)
+ {
+     if (!rsx_pt_set_add(&g_pt.seen, key)) return;
+     if (!ld_fp_constants_buffered()) return;
+@@ -10363,9 +10423,14 @@ static void ld_pt_note(u64 key, const ld_xl_in* xi, int packed, int depth)
+                (depth ? RSX_PT_FLAG_DEPTH : 0u) |
+                ((xi->wpos_aa & 0xFFFFu) << RSX_PT_WPOS_AA_SHIFT);   /* patch 2088 */
+     if (xi->layout) {
+-        r->layout_mask = xi->layout->mask; r->layout_stride = xi->layout->stride; r->layout_count = xi->layout->count;
++        r->layout_mask = xi->layout->mask; r->layout_stride = rsx_vn_key_stride(xi->layout); r->layout_count = xi->layout->count;
+         memcpy(r->attrs, xi->layout->attrs, sizeof r->attrs);
+     }
++    if (nat_fmt) {   /* patch 2235 */
++        r->flags |= RSX_PT_FLAG_NATIVE;
++        memcpy(r->attr_fmt, nat_fmt, sizeof r->attr_fmt);
++        r->f4_key = f4;
++    }
+     r->rs_words = (u32)(sizeof(render_state_t) / 4u);
+     /* Canonical record (v2 merge normalisation): alpha_ref_raw/_format are not pipeline state on the buffered path
+      * (the reference is a pixel-shader constant, and the key leaves them out), so store zero, not the last M_ALPHA_REF. */
+@@ -10376,6 +10441,15 @@ static void ld_pt_note(u64 key, const ld_xl_in* xi, int packed, int depth)
+     g_pt.n_out++;
+     g_pt.dirty = 1;
+ }
++/* Patch 2235: in both modes, the float4 record (key f4) and, when the attribute registers give the layout a native slot,
++ * its NATIVE twin, so a template exported in either mode prewarms both arms. */
++static void ld_pt_note(u64 f4, const ld_xl_in* xi, int packed, int depth)
++{
++    ld_pt_note_one(f4, xi, packed, depth, NULL, 0);
++    u8 ba[16], bs[16];
++    if (packed && xi->layout && ld_vn_reg_fmt(xi->layout, ld_vn_dc_inline(), ba, bs))
++        ld_pt_note_one(rsx_vn_key(f4, bs, xi->layout->count), xi, packed, depth, bs, f4);
++}
+ 
+ static void ld_pt_write_out(const char* why)
+ {
+@@ -10400,6 +10474,19 @@ static int ld_pt_rec_ok(const rsx_pt_rec* r)
+     if (r->fp_size < 16u || r->fp_size > 0x10000u || (r->fp_size & 15u)) return 0;
+     if (r->layout_count > RSX_DSP_NUM_VERTEX_ATTR) return 0;
+     for (u32 i = 0; i < r->layout_count; i++) if (r->attrs[i] >= RSX_DSP_NUM_VERTEX_ATTR) return 0;
++    {   /* patch 2235: a float4 record has no formats; a NATIVE one has valid codes on a packed masked layout's slots
++         * only, the float4 stride, and key = rsx_vn_key(f4_key, attr_fmt) (a stale or edited twin is refused) */
++        u8 fmt[16]; int any = 0, bad = 0;
++        memcpy(fmt, r->attr_fmt, sizeof fmt);
++        for (u32 i = 0; i < 16u; i++) {
++            any |= fmt[i] != 0;
++            bad |= fmt[i] >= RSX_VN_CODES || (fmt[i] && i >= r->layout_count);
++        }
++        if (!(r->flags & RSX_PT_FLAG_NATIVE)) return !any && !r->f4_key;
++        if (bad || !any || !(r->flags & RSX_PT_FLAG_LAYOUT) || !(r->flags & RSX_PT_FLAG_PACKED) ||
++            r->layout_stride != r->layout_count * 16u || !r->f4_key || rsx_vn_key(r->f4_key, fmt, r->layout_count) != r->key)
++            return 0;
++    }
+     return 1;
+ }
+ 
+@@ -10477,16 +10564,23 @@ static void ld_pt_build(u32 ri, char* vs_hlsl, char* ps_hlsl, rsx_fp_constant_bl
+     xi.fp_const_count = (u32)fc; xi.fp_alpha_ref = 0;
+     /* patch 2088: the walker keys pipelines of antialiased targets by their sample grid; the record carries it. */
+     xi.wpos_aa = ld_wpos_aa_on() ? (r->flags >> RSX_PT_WPOS_AA_SHIFT) & 0xFFFFu : 0u;
+-    u64 key = r->key;
++    const int nat = (r->flags & RSX_PT_FLAG_NATIVE) != 0;   /* patch 2235 */
++    u64 key = nat ? r->f4_key : r->key;
+     int packed = (r->flags & RSX_PT_FLAG_PACKED) != 0;
+     {   /* the record's key must be what the walker derives from these programs and this state */
+         const u64 fh = rsx_fp_structural_hash(fp->bytes, fp->size, r->vp_hash);
+-        if (!fh || ld_pso_key_tail(fh, &xi, packed, NULL) != r->key) {
++        if (!fh || ld_pso_key_tail(fh, &xi, packed, NULL, NULL) != key) {   /* patch 2235: a NATIVE record checks its float4 key */
+             InterlockedIncrement(&g_pt.failed_key); return;
+         }
+-        if (masked && packed && ld_vtx_gpu_on()) {   /* patch 2076: build the GPU-fetch variant the walker will use */
++        if (nat) {   /* patch 2235: the native layout (rec_ok checked key = rsx_vn_key(f4_key, attr_fmt)) */
++            u8 fba[RSX_DSP_NUM_VERTEX_ATTR] = {0};
++            for (u32 s = 0; s < lay.count; s++) fba[lay.attrs[s]] = r->attr_fmt[s];
++            rsx_vn_layout(&lay, fba);
++            key = ld_pso_key_tail(fh, &xi, packed, NULL, NULL);
++            if (key != r->key) { InterlockedIncrement(&g_pt.failed_key); return; }
++        } else if (masked && packed && ld_vtx_gpu_on()) {   /* patch 2076: build the GPU-fetch variant the walker will use */
+             packed = 2; xi.vgpu = 1;
+-            key = ld_pso_key_tail(fh, &xi, packed, NULL);
++            key = ld_pso_key_tail(fh, &xi, packed, NULL, NULL);
+         }
+     }
+     const LONGLONG t0 = ld_pt_qpc();
+@@ -10504,7 +10598,7 @@ static void ld_pt_build(u32 ri, char* vs_hlsl, char* ps_hlsl, rsx_fp_constant_bl
+     D3D12_INPUT_ELEMENT_DESC il[16];
+     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
+     ld_pso_desc_fill(&pd, il, vs, ps, &rs, masked ? r->layout_count : RSX_DSP_NUM_VERTEX_ATTR, r->attrs,
+-                     masked, packed, (r->flags & RSX_PT_FLAG_DEPTH) != 0);
++                     masked, packed, (r->flags & RSX_PT_FLAG_DEPTH) != 0, lay.fmt);
+     ID3D12PipelineState* pso = NULL;
+     int lib_hit = 0;
+     const LONGLONG tc = ld_pt_qpc();
+@@ -10517,6 +10611,7 @@ static void ld_pt_build(u32 ri, char* vs_hlsl, char* ps_hlsl, rsx_fp_constant_bl
+     if (FAILED(hr) || !pso) { InterlockedIncrement(&g_pt.failed_pso); return; }
+     if (lib_hit) InterlockedIncrement(&g_pt.lib_hits);
+     InterlockedIncrement(&g_pt.built);
++    if (nat) InterlockedIncrement(&g_vn.pt_nat_built);   /* patch 2235 */
+     ld_pl_stage(key, pso, 2);
+     InterlockedIncrement(&g_pt.staged);
+ }
+@@ -10772,13 +10867,26 @@ static void ld_pt_start(void)
+     if (!g_ld_pl.opened || !g_ld_pl.on) { fprintf(stderr, "[pso-template] off: the PSO preload is off (LD_PSO_PRELOAD=0)\n"); return; }
+     uint32_t flags = 0;
+     const int rc = rsx_pt_read(g_pt.in_path, &g_pt.in, &g_pt.n_in, &g_pt.n_dropped, &flags);
+-    if (rc) { fprintf(stderr, "[pso-template] cannot use '%s' (%s)\n", g_pt.in_path, rc == -1 ? "missing" : "another format version (this build reads template v2; v1 files predate patch 2165: re-export with LD_PSO_TEMPLATE_OUT) or key version"); return; }
++    if (rc) { fprintf(stderr, "[pso-template] cannot use '%s' (%s)\n", g_pt.in_path, rc == -1 ? "missing" : "another format version (this build reads template v2 and v3; v1 files predate patch 2165: re-export with LD_PSO_TEMPLATE_OUT) or key version"); return; }
+     /* Records of another render-state layout cannot be rebuilt. */
+     { u32 k = 0;
+       for (u32 j = 0; j < g_pt.n_in; j++)
+           if (ld_pt_rec_ok(&g_pt.in[j])) g_pt.in[k++] = g_pt.in[j];
+           else g_pt.n_dropped++;
+       g_pt.n_in = k; }
++    {   /* patch 2235: NATIVE records only with KZ3_VTX_NATIVE=1 (pt_nat_skip counts the ones mode 0 drops). Every
++         * float4 record stays in both modes: the float4 key carries no attribute types, so a float4 record that has a
++         * NATIVE twin is still the pipeline of the draws sharing that key that draw float4 in mode on (inline arrays,
++         * FLOAT size 4 / SINT16 / UINT8 / divided slots, draws demoted for want of a stable base). A twin and its float4
++         * record have different keys and never displace each other. */
++        const int on = g_vn.mode == RSX_VN_MODE_ON;
++        u32 k = 0;
++        for (u32 j = 0; j < g_pt.n_in; j++) {
++            if ((g_pt.in[j].flags & RSX_PT_FLAG_NATIVE) && !on) { InterlockedIncrement(&g_vn.pt_nat_skip); continue; }
++            g_pt.in[k++] = g_pt.in[j];
++        }
++        g_pt.n_in = k;
++    }
+     g_pt.rec_vp = (u32*)calloc(g_pt.n_in + 1u, sizeof(u32));
+     g_pt.rec_fp = (u32*)calloc(g_pt.n_in + 1u, sizeof(u32));
+     g_pt.rec_state = (u8*)calloc(g_pt.n_in + 1u, 1);
+@@ -11004,7 +11112,7 @@ static ID3D12PipelineState* build_pso(
+         masked_layout ? masked_layout->count : RSX_DSP_NUM_VERTEX_ATTR;
+     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;   /* patch 2031: shared with the preload workers */
+     ld_pso_desc_fill(&pd, il, vs, ps, rs, input_count, masked_layout ? masked_layout->attrs : NULL,
+-                     masked_layout != NULL, packed_offsets, g.depth != NULL);
++                     masked_layout != NULL, packed_offsets, g.depth != NULL, masked_layout ? masked_layout->fmt : NULL);
+     g_ld_pl_last_vs_hash = vs_hash; g_ld_pl_last_vs_len = vs_length;
+     g_ld_pl_last_ps_hash = ps_hash; g_ld_pl_last_ps_len = ps_length;
+     ID3D12PipelineState* pso = NULL;
+@@ -11146,7 +11254,8 @@ static DWORD WINAPI ld_apso_worker(LPVOID arg)
+             D3D12_INPUT_ELEMENT_DESC il[16];
+             D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
+             ld_pso_desc_fill(&pd, il, j->vs, j->ps, &j->rs, j->masked ? j->layout.count : RSX_DSP_NUM_VERTEX_ATTR,
+-                             j->masked ? j->layout.attrs : NULL, j->masked, j->packed, j->depth);
++                             j->masked ? j->layout.attrs : NULL, j->masked, j->packed, j->depth,
++                             j->masked ? j->layout.fmt : NULL);
+             int lib_hit = 0;
+             if (FAILED(ld_pl_create(&pd, &j->rs, j->key, &j->pso, &lib_hit))) j->pso = NULL;
+         }
+@@ -11244,7 +11353,10 @@ static void ld_apso_drain(void)
+             g_ld_pl_last_vs_hash = j->vs_hash; g_ld_pl_last_vs_len = j->vs_len;
+             g_ld_pl_last_ps_hash = j->ps_hash; g_ld_pl_last_ps_len = j->ps_len;
+             ld_pl_record(j->key, &j->rs, j->masked ? &j->layout : NULL, j->packed, j->depth);
+-        } else g_apso.failed++;
++        } else {
++            g_apso.failed++;
++            if (j->masked && j->packed == 1 && rsx_vn_sig(&j->layout)) g_vn.pso_nat_fail++;   /* patch 2235 */
++        }
+         int merged = 0;
+         RSX_APSO_MERGE(g.psos, g.n_psos, j->key, j->pso, merged);
+         if (merged) g_apso.merged++;
+@@ -11870,7 +11982,8 @@ static ID3D12PipelineState* get_pso(
+             pkm_in.cube_mask = cube_mask; pkm_in.shadow_mask = shadow_mask; pkm_in.argb_mask = argb_mask;
+             pkm_in.unnorm_mask = unnorm_mask; pkm_in.gamma_mask = gamma_mask;
+             pkm_in.lay_on = masked_layout != NULL;
+-            if (masked_layout) { pkm_in.lay_mask = masked_layout->mask; pkm_in.lay_stride = masked_layout->stride; }
++            if (masked_layout) { pkm_in.lay_mask = masked_layout->mask; pkm_in.lay_stride = masked_layout->stride;
++                                 pkm_in.lay_fmt = rsx_vn_sig(masked_layout); }   /* patch 2235 */
+             pkm_in.packed = packed_payload;
+             for (u32 uu = 0; uu < 16; uu++) { pkm_in.unnorm_dim[uu][0] = unnorm_dim[uu][0]; pkm_in.unnorm_dim[uu][1] = unnorm_dim[uu][1]; }
+             memcpy(pkm_in.argb_remap, argb_remap, sizeof pkm_in.argb_remap);
+@@ -12043,8 +12156,8 @@ static ID3D12PipelineState* get_pso(
+         rsx_dsp_get_surface(&g.rsx, &wsf);
+         if (wsf.aa_sx != 1u || wsf.aa_sy != 1u) xi.wpos_aa = wsf.aa_sx | (wsf.aa_sy << 8);
+     }
+-    u64 kl_pre_rs = 0;
+-    key = ld_pso_key_tail(key, &xi, packed_payload, &kl_pre_rs);   /* patch 2071: shared with the prewarm */
++    u64 kl_pre_rs = 0, f4key = 0;
++    key = ld_pso_key_tail(key, &xi, packed_payload, &kl_pre_rs, &f4key);   /* patch 2071: shared with the prewarm */
+     if (pkm_pred) {   /* patch 2215, KZ3_PSO_KEYMEMO=2: everything the memo would have reused must match the full build */
+         g_ld_pkm.verified++;
+         if (key != g_ld_pkm.key || vp_h != g_ld_pkm.vp_h || vtex_mask != g_ld_pkm.vtex_mask || txl_mask != g_ld_pkm.txl_mask ||
+@@ -12061,7 +12174,7 @@ static ID3D12PipelineState* get_pso(
+         fp_uc, fp_size, fp_ctrl_key, cube_mask, &rs);
+ #endif
+     if (g_pt.out_on && packed_payload != 2)   /* patch 2076: the template holds the packed record */
+-        ld_pt_note(key, &xi, masked_layout && packed_payload, g.depth != NULL);
++        ld_pt_note(f4key, &xi, masked_layout && packed_payload, g.depth != NULL);   /* patch 2235: the float4 record */
+     LDW_ADD(RSX_PERF_W_PSO_KEY_T, gp_t2);
+     LDW_T0(gp_t3);
+     g_ld_current_pso.valid = 1;
+@@ -12244,6 +12357,10 @@ static ID3D12PipelineState* get_pso(
+         g_ld_pstat.over4 += us > 4000; g_ld_pstat.over16 += us > 16000; g_ld_pstat.over50 += us > 50000;
+     }
+     g_ld_cov.miss[packed_payload < 0 ? 0 : packed_payload > 2 ? 2 : packed_payload]++;   /* patch 2187: new key by form (cheap, always counted) */
++    if (masked_layout && packed_payload == 1 && rsx_vn_sig(masked_layout)) {   /* patch 2235 */
++        g_vn.pso_nat_new++;
++        if (!pso && !apso_pending) g_vn.pso_nat_fail++;
++    }
+     g.psos[g.n_psos].key = key;
+     g.psos[g.n_psos].pso = pso;
+     g.psos[g.n_psos].pending = (u8)apso_pending;   /* patch 2048 */
+@@ -12388,9 +12505,11 @@ typedef struct {
+     u32*    cuts; u32 n_cuts, cap_cuts;
+     int vg;              /* patch 2076: this draw's vertices are fetched on the GPU (payload = u32 element) */
+     rsx_vg_draw vg_d;    /* patch 2076: its table and raw spans */
++    int vn_demoted;      /* patch 2235: this draw's native layout went back to float4 (its payload must not fill the cache) */
+ } draw_ctx;
+ 
+ static draw_ctx dc;
++static int ld_vn_dc_inline(void) { return dc.inl != NULL; }   /* patch 2235 */
+ 
+ /* ---------------------------------------------------------------------------
+  * KZ3 patch 2076: GPU-side vertex fetch (LD_VTX_GPU=1, default off; rsx_vtx_gpu.h). A covered draw uploads the raw
+@@ -12680,9 +12799,38 @@ static int s7_ft_failed;   /* patch 2204: a fetch failure inside the s_ft region
+ static long long s7_fetch_t;   /* patch 2204: walker only, the fetch ticks of the current draw (read by ld_s7_draw) */
+ /* Patch 2204: close the plan/fetch pair of one fetch_batches_hoisted call (s7_t0, s7_tp, s7on are its locals); s7_fetch_t = this draw's fetch ticks */
+ #define S7_FT_END() do { if (s7on) { const long long s7_n = rsx_s7p_now(&g_rsx_s7p); rsx_s7p_t_add(&g_rsx_s7p, RSX_S7P_T_PLAN, s7_tp - s7_t0); rsx_s7p_t_add(&g_rsx_s7p, RSX_S7P_T_FETCH, s7_n - s7_tp); s7_fetch_t = s7_n - s7_tp; if (!dc.fetch_ok) s7_ft_failed = 1; } } while (0)
++/* KZ3 patch 2235 (KZ3_VTX_NATIVE=1): the draw's layout with native widths, from the attribute registers, before the
++ * vertex-cache lookup (so its key and stride follow it). */
++static void ld_vn_native_layout(rsx_vertex_layout_plan* l)
++{
++    u8 by_attr[16], by_slot[16];
++    if (ld_vn_reg_fmt(l, ld_vn_dc_inline(), by_attr, by_slot)) rsx_vn_layout(l, by_attr);
++}
++/* After prepare: the prepared plan must give the same codes (fmt_mismatch, must stay 0) and every native slot must be
++ * mapped (rsx_vertex_native_ready); else the draw goes back to its float4 layout (dc.layout, the plan and the caller's). */
++static void ld_vn_prepare(rsx_vertex_layout_plan* layout)
++{
++    g_vn.draws++;
++    if (!rsx_vn_sig(layout)) { g_vn.f4_draws++; g_vn.slots_f4 += layout->count; return; }
++    u8 fv[16];
++    rsx_vn_fmt_vector(&dc.fetch_plan, fv);
++    int same = 1;
++    for (u32 s = 0; s < layout->count; s++) same &= fv[layout->attrs[s]] == layout->fmt[s];
++    if (same && rsx_vertex_native_ready(&dc.fetch_plan)) {
++        g_vn.nat_draws++;
++        for (u32 s = 0; s < layout->count; s++) { if (layout->fmt[s]) g_vn.slots_nat++; else g_vn.slots_f4++; }
++        return;
++    }
++    if (!same) g_vn.fmt_mismatch++; else g_vn.demote_nobase++;
++    ld_layout_plan_get(layout->mask, layout);   /* the float4 plan of the same mask */
++    dc.layout = *layout; dc.fetch_plan.layout = *layout;
++    dc.vn_demoted = 1;
++    g_vn.f4_draws++; g_vn.slots_f4 += layout->count;
++}
+ static void fetch_batches_hoisted(
+-    const rsx_vertex_layout_plan* layout, int packed_payload)
++    rsx_vertex_layout_plan* layout, int packed_payload)   /* patch 2235: a native layout may be demoted in place */
+ {
++    dc.vn_demoted = 0;   /* patch 2235 */
+     LDW_T0(refs_t0);   /* patch 2033: vertex-fetch split */
+     for (u32 batch = 0; batch < dc.n_arr && dc.fetch_ok; batch++)
+         for (u32 i = 0; i < dc.arr[batch].count && dc.fetch_ok; i++)
+@@ -12793,6 +12941,7 @@ static void fetch_batches_hoisted(
+         if (dc.fetch_plan.attr[attr].desc.frequency >= 2)
+             g_ld_divider_fetches += dc.n_refs;
+     }
++    if (vn_mode == RSX_VN_MODE_ON && packed_payload == 1) ld_vn_prepare(layout);   /* patch 2235: before `required` */
+     if (s7on) s7_tp = rsx_s7p_now(&g_rsx_s7p);   /* patch 2204 */
+     if (packed_payload && ld_vtx_gpu_on()) {   /* patch 2076 */
+         const int why = rsx_vg_plan(&dc.fetch_plan, g_vg.max_block, &dc.vg_d);
+@@ -12824,10 +12973,15 @@ static void fetch_batches_hoisted(
+         if (ld_vtx_batch_on() && layout->stride) {   /* KZ3 patch 2040 */
+             if (!rsx_vertex_fetch_many(
+                     &dc.fetch_plan, dc.refs, dc.n_refs, dc.compact_verts)) {
++                if (vn_mode == RSX_VN_MODE_ON && rsx_vn_sig(layout)) g_vn.failed++;   /* patch 2235 */
+                 dc.fetch_ok = 0; S7_FT_END();
+                 return;
+             }
+             vn_check = vn_mode == RSX_VN_MODE_VERIFY;   /* patch 2231: verified below, after the fetch timers */
++            if (vn_mode == RSX_VN_MODE_ON) {   /* patch 2235 */
++                g_vn.natB += (u64)dc.n_refs * layout->stride;
++                g_vn.f4B_equiv += (u64)dc.n_refs * layout->count * 16u;
++            }
+         } else
+         for (u32 i = 0; i < dc.n_refs; i++) {
+             u8* destination = layout->stride
+@@ -12997,10 +13151,14 @@ static u64 ld_vc_budget(void)
+ static u32 ld_vc_key(u32 prim, const rsx_vertex_layout_plan* layout)
+ {
+     if (dc.inl || dc.inl_bytes) { g_vc_st.inel_inline++; return 0; }
+-    if (2u * (dc.n_arr + dc.n_idx) + 16u * 10u + 32u > LD_VC_KEY_MAX) { g_vc_st.inel_other++; return 0; }
++    if (2u * (dc.n_arr + dc.n_idx) + 16u * 10u + (g_vn.mode == RSX_VN_MODE_ON ? 35u : 32u) > LD_VC_KEY_MAX) { g_vc_st.inel_other++; return 0; }   /* 2235: +3 words in mode on only (mode 0 bound unchanged) */
+     u32 n = 0;
+     u32* k = ld_scr()->vc_key;
+     k[n++] = 0x2047u; k[n++] = prim; k[n++] = layout->mask; k[n++] = layout->stride; k[n++] = layout->count;
++    if (g_vn.mode == RSX_VN_MODE_ON) {   /* patch 2235: the slot formats (mode 0 keys unchanged) */
++        const u64 sg = rsx_vn_sig(layout);
++        k[n++] = 0x2235u; k[n++] = (u32)sg; k[n++] = (u32)(sg >> 32);
++    }
+     k[n++] = rsx_dsp_vertex_data_base_offset(&g.rsx);
+     k[n++] = rsx_dsp_vertex_data_base_index(&g.rsx);
+     k[n++] = rsx_dsp_reg(&g.rsx, 0x1FC0);
+@@ -13536,10 +13694,12 @@ static const float* dc_vertex_attr(
+     if (!ld_vertex_compact_payload())
+         return dc.verts[vertex].a[attr];
+     const s8 slot = dc.layout.slot_by_attr[attr];
+-    if (slot >= 0 && vertex < dc.n_verts)
+-        return (const float*)(
+-            dc.compact_verts + (u64)vertex * dc.layout.stride +
+-            (u32)slot * 16u);
++    if (slot >= 0 && vertex < dc.n_verts) {   /* patch 2235: at off[slot]; a native slot decoded as the shader does */
++        const u8* p = dc.compact_verts + (u64)vertex * dc.layout.stride + dc.layout.off[slot];
++        if (!dc.layout.fmt[slot]) return (const float*)p;
++        rsx_vn_decode_slot(dc.layout.fmt[slot], p, fallback);
++        return fallback;
++    }
+     memcpy(fallback, dc.fetch_plan.attr[attr].default_value, 16);
+     return fallback;
+ }
+@@ -13555,10 +13715,12 @@ static const float* dc_vertex_attr_canonical(
+     if (!ld_vertex_compact_payload())
+         return dc.verts[vertex].a[attr];
+     const s8 slot = dc.layout.slot_by_attr[attr];
+-    if (slot >= 0 && vertex < dc.n_verts)
+-        return (const float*)(
+-            dc.compact_verts + (u64)vertex * dc.layout.stride +
+-            (u32)slot * 16u);
++    if (slot >= 0 && vertex < dc.n_verts) {   /* patch 2235: at off[slot]; a native slot decoded as the shader does */
++        const u8* p = dc.compact_verts + (u64)vertex * dc.layout.stride + dc.layout.off[slot];
++        if (!dc.layout.fmt[slot]) return (const float*)p;
++        rsx_vn_decode_slot(dc.layout.fmt[slot], p, fallback);
++        return fallback;
++    }
+ 
+     const rsx_vertex_fetch_attr* fetch = &dc.fetch_plan.attr[attr];
+     if (vertex < dc.n_verts && fetch->desc.type && fetch->desc.size &&
+@@ -16488,6 +16650,7 @@ static void ldb_bind_state(void* u, const ldp_packet* p, const ldp_list_caps* ca
+         g.list->lpVtbl->SetGraphicsRootShaderResourceView(g.list, p->vg_root, p->vg_va0);
+         g.list->lpVtbl->SetGraphicsRootShaderResourceView(g.list, p->vg_root + 1, p->vg_va1);
+     }
++    if (p->have_vn) g.list->lpVtbl->SetGraphicsRootShaderResourceView(g.list, p->vn_root, p->vn_va);   /* patch 2235 */
+     g.list->lpVtbl->IASetPrimitiveTopology(g.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+ }
+ static void ldb_oq_pred_state(void* u, int copy_dest)
+@@ -17283,6 +17446,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         ? PRIM_TRIANGLE_FAN : g.rsx.current_primitive;
+     rsx_vertex_layout_plan used_layout;
+     ld_current_vertex_layout(&used_layout);
++    if (__builtin_expect(g_vn.mode == RSX_VN_MODE_ON, 0)) ld_vn_native_layout(&used_layout);   /* patch 2235: before the cache key */
+ #if defined(YZ_PERF_PROFILE)
+     g_ld_profile.total.used_attribute_draws++;
+     g_ld_profile.total.used_attribute_sum += used_layout.count;
+@@ -17310,8 +17474,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     if (vc_hit) {   /* patch 2047: replay the bytes uploaded when the entry was filled */
+         dc.n_verts = vc_hit->n_verts; dc.n_source_refs = vc_hit->n_source_refs;
+         dc.layout = used_layout; dc.fetch_ok = 1;
++        if (__builtin_expect(g_vn.mode == RSX_VN_MODE_ON, 0) && rsx_vn_sig(&used_layout)) g_vn.vc_nat_hits++;   /* patch 2235 */
+     } else if (ld_vertex_compact_payload()) {
+         fetch_batches_hoisted(&used_layout, 1);
++        if (dc.vn_demoted) vc_fill = NULL;   /* patch 2235: a demoted (float4) payload never fills the native key */
+         if (vc_fill && !vc_verify && dc.fetch_ok) g_vc_st.miss_verts += dc.n_verts;
+     } else if (ld_vertex_hoist_fetch()) {
+         rsx_vertex_layout_plan legacy_layout;
+@@ -18548,6 +18714,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     }
+     }
+ 
++    const int vn_bind = g_vn.mode == RSX_VN_MODE_ON && !dc.vg && rsx_vn_sig(&dc.layout) != 0;   /* patch 2235: t21 */
+     D3D12_VERTEX_BUFFER_VIEW vbv;
+     ID3D12Resource* vb_src = vd_hit ? NULL : vertex_stride ? ld_vbd_vb(vb_cur, draw_vb_bytes) : g.vb;   /* 2053 */
+     vbv.BufferLocation = vd_hit ? g_vd.va + vc_hit->dev_off   /* patch 2092 */
+@@ -18557,12 +18724,16 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     if (split) {
+         pk->have_vb = vertex_stride != 0; pk->vb_va = vbv.BufferLocation; pk->vb_stride = vbv.StrideInBytes; pk->vb_size = vbv.SizeInBytes;
+         pk->have_vg = dc.vg != 0;
++        pk->have_vn = vn_bind;   /* patch 2235 */
++        if (vn_bind) { pk->vn_root = (u32)g_vn.root; pk->vn_va = g_vn.lut_va; }
+         if (dc.vg) { pk->vg_root = (u32)g_vg.root; pk->vg_va0 = vbv.BufferLocation + vg_block_off;
+                      pk->vg_va1 = g_vg.lut->lpVtbl->GetGPUVirtualAddress(g_vg.lut); }
+         ldp_add(pk, LDP_OP_BIND_STATE);
+     } else {
+     if (vertex_stride)
+         g.list->lpVtbl->IASetVertexBuffers(g.list, 0, 1, &vbv);
++    if (vn_bind)   /* patch 2235: the native prologue's table */
++        g.list->lpVtbl->SetGraphicsRootShaderResourceView(g.list, g_vn.root, g_vn.lut_va);
+     if (dc.vg) {   /* patch 2076: t20 = this draw's table + raw spans, t21 = the decode table */
+         g.list->lpVtbl->SetGraphicsRootShaderResourceView(g.list, g_vg.root, vbv.BufferLocation + vg_block_off);
+         g.list->lpVtbl->SetGraphicsRootShaderResourceView(g.list, g_vg.root + 1,
+@@ -19178,6 +19349,15 @@ static int make_root_signature(void)
+         }
+         g_vg.root = rsd.NumParameters;
+         rsd.NumParameters += 2; rsd.pParameters = xp9;
++    } else if (g_vn.mode == RSX_VN_MODE_ON) {   /* patch 2235: one root SRV, t21 = the decode table (exclusive with 2076) */
++        memcpy(xp9, rsd.pParameters, rsd.NumParameters * sizeof xp9[0]);
++        D3D12_ROOT_PARAMETER* p = &xp9[rsd.NumParameters];
++        memset(p, 0, sizeof *p);
++        p->ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
++        p->Descriptor.ShaderRegister = 21;
++        p->ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
++        g_vn.root = rsd.NumParameters;
++        rsd.NumParameters += 1; rsd.pParameters = xp9;
+     }
+     /* Patch 2011: comparison samplers for shadow-compare units at s16 + F,
+      * F = RSX texture zfunc. RPCS3 reverses the function (VKDraw.cpp
+@@ -20156,6 +20336,21 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+             g_vg.lut->lpVtbl->Unmap(g_vg.lut, 0, NULL);
+         }
+     }
++    if (ld_vn_mode() == RSX_VN_MODE_ON) {   /* patch 2235: read here, before the root signature and the pipeline files */
++        float* lut = NULL;
++        bd.Width = RSX_VG_LUT_WORDS * 4u;
++        if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
++                D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&g_vn.lut_res)) ||
++            FAILED(g_vn.lut_res->lpVtbl->Map(g_vn.lut_res, 0, &rr, (void**)&lut))) {
++            fprintf(stderr, "[vtx-native] decode table (t21) failed: mode off\n");
++            if (g_vn.lut_res) { g_vn.lut_res->lpVtbl->Release(g_vn.lut_res); g_vn.lut_res = NULL; }
++            g_vn.mode = RSX_VN_MODE_OFF;
++        } else {
++            rsx_vg_lut_build(lut);
++            g_vn.lut_res->lpVtbl->Unmap(g_vn.lut_res, 0, NULL);
++            g_vn.lut_va = g_vn.lut_res->lpVtbl->GetGPUVirtualAddress(g_vn.lut_res);
++        }
++    }
+ 
+     bd.Width = INDEX_BUFFER_SIZE;
+     g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
+diff --git a/libs/video/rsx_pso_keymemo.h b/libs/video/rsx_pso_keymemo.h
+index 5485a28..ec1e57b 100644
+--- a/libs/video/rsx_pso_keymemo.h
++++ b/libs/video/rsx_pso_keymemo.h
+@@ -84,6 +84,7 @@ typedef struct rsx_pkm_in {
+     uint32_t pad0;
+     uint64_t gamma_mask;
+     uint64_t pv, pf;                        /* rsx_pm entries (patch 2163) as integers, 0 without the memo table */
++    uint64_t lay_fmt;                       /* patch 2235: rsx_vn_sig of the layout (0 = float4) */
+     uint32_t unnorm_dim[16][2];
+     uint16_t argb_remap[16];
+     uint8_t shadow_zfunc[16];
+@@ -103,7 +104,8 @@ static inline int rsx_pkm_classify(const rsx_pkm_in* m, int m_valid, const rsx_p
+         m->fp_units != c->fp_units || m->fp_ctrl != c->fp_ctrl || m->fp_hmode != c->fp_hmode) return RSX_PKM_MISS_FP;
+     if (m->gen != c->gen) return RSX_PKM_MISS_GEN;
+     if (m->vp_start != c->vp_start || m->vp_instrs != c->vp_instrs || m->pv != c->pv) return RSX_PKM_MISS_VP;
+-    if (m->lay_on != c->lay_on || m->lay_mask != c->lay_mask || m->lay_stride != c->lay_stride || m->packed != c->packed)
++    if (m->lay_on != c->lay_on || m->lay_mask != c->lay_mask || m->lay_stride != c->lay_stride || m->packed != c->packed ||
++        m->lay_fmt != c->lay_fmt)
+         return RSX_PKM_MISS_LAYOUT;
+     return RSX_PKM_MISS_TEX;
+ }
+diff --git a/libs/video/rsx_pso_template.h b/libs/video/rsx_pso_template.h
+index 89ee7d9..1f48e47 100644
+--- a/libs/video/rsx_pso_template.h
++++ b/libs/video/rsx_pso_template.h
+@@ -20,13 +20,16 @@
+ #ifndef RSX_PSO_TEMPLATE_H
+ #define RSX_PSO_TEMPLATE_H
+ 
++#include <stddef.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+ #define RSX_PT_MAGIC     0x54505A4Bu   /* bytes "KZPT" */
+-#define RSX_PT_VERSION   2u   /* v2 (patch 2165): rsx_pt_rec has vp_branch_bits; v1 files are another format and are refused */
++#define RSX_PT_VERSION   3u   /* v3 (patch 2235): rsx_pt_rec ends with attr_fmt[16], f4_key; v2 files (patch 2165, vp_branch_bits) are
++                               * read with both zero (float4 records); v1 files are another format and are refused */
++#define RSX_PT_VERSION_V2 2u
+ /* Bump when the meaning of a record or the way the walker derives the pipeline key changes: a file with another
+  * key version is ignored (its keys would never match, its records would build pipelines nothing asks for). */
+ #define RSX_PT_KEYVER    1u
+@@ -35,6 +38,7 @@
+ #define RSX_PT_FLAG_PACKED 2u    /* packed payload offsets */
+ #define RSX_PT_FLAG_DEPTH  4u    /* a depth surface was bound when the pipeline was first seen */
+ #define RSX_PT_FLAG_BUFFERED 8u  /* fragment constants in a constant buffer (the only mode the prewarm builds) */
++#define RSX_PT_FLAG_NATIVE (1u << 24)   /* v3 (patch 2235): the native-width variant (attr_fmt, f4_key); built with KZ3_VTX_NATIVE=1 only */
+ #define RSX_PT_WPOS_AA_SHIFT 8u  /* patch 2088: flags bits 8-23 = sample grid of the target (aa_sx | aa_sy << 8),
+                                   * 0 = 1x1; the walker keys WPOS-in-pixels pipelines by it */
+ #define RSX_PT_FP_SEED   0x4B5A50545F465031ull   /* seed of the template's fragment-program structural hash */
+@@ -60,8 +64,14 @@ typedef struct {
+     uint32_t unnorm_dim[16][2];
+     uint8_t  attrs[16];
+     uint32_t rs[RSX_PT_RS_WORDS];
++    /* v3 (patch 2235). A NATIVE record (RSX_PT_FLAG_NATIVE) is the native-width variant of a float4 pipeline: key =
++     * rsx_vn_key(f4_key, attr_fmt, layout_count), every other field as its float4 record (layout_stride = the float4
++     * stride, count * 16), attr_fmt by slot (rsx_vtx_native.h codes). Float4 records have attr_fmt 0 and f4_key 0. */
++    uint8_t  attr_fmt[16];
++    uint64_t f4_key;
+ } rsx_pt_rec;
+ #pragma pack(pop)
++#define RSX_PT_REC_V2_SIZE ((uint32_t)offsetof(rsx_pt_rec, attr_fmt))
+ 
+ /* Fingerprint of 16 bytes (never 0). */
+ static inline uint64_t rsx_pt_quick(const uint8_t* p)
+@@ -116,15 +126,18 @@ static inline int rsx_pt_write(const char* path, const rsx_pt_rec* recs, uint32_
+ }
+ 
+ /* Read a template: 0 = ok (*out malloc'ed, *n records with duplicate keys dropped, *dropped counts them and the
+- * records another layout or key version made unusable), -1 = missing file, -2 = header mismatch. */
++ * records another layout or key version made unusable), -1 = missing file, -2 = header mismatch. Patch 2235: a v2
++ * file (record size RSX_PT_REC_V2_SIZE) is read with attr_fmt and f4_key zero (float4 records, as v2 meant). */
+ static inline int rsx_pt_read(const char* path, rsx_pt_rec** out, uint32_t* n, uint32_t* dropped, uint32_t* flags)
+ {
+     *out = NULL; *n = 0; if (dropped) *dropped = 0;
+     FILE* f = fopen(path, "rb");
+     if (!f) return -1;
+     rsx_pt_hdr h;
+-    if (fread(&h, sizeof h, 1, f) != 1 || h.magic != RSX_PT_MAGIC || h.version != RSX_PT_VERSION ||
+-        h.rec_size != sizeof(rsx_pt_rec) || h.key_version != RSX_PT_KEYVER || h.count > RSX_PT_MAX_RECS) {
++    if (fread(&h, sizeof h, 1, f) != 1 || h.magic != RSX_PT_MAGIC ||
++        !((h.version == RSX_PT_VERSION && h.rec_size == sizeof(rsx_pt_rec)) ||
++          (h.version == RSX_PT_VERSION_V2 && h.rec_size == RSX_PT_REC_V2_SIZE)) ||
++        h.key_version != RSX_PT_KEYVER || h.count > RSX_PT_MAX_RECS) {
+         fclose(f); return -2;
+     }
+     if (flags) *flags = h.flags;
+@@ -134,7 +147,8 @@ static inline int rsx_pt_read(const char* path, rsx_pt_rec** out, uint32_t* n, u
+     uint32_t k = 0, drop = 0;
+     for (uint32_t i = 0; i < h.count; i++) {
+         rsx_pt_rec t;
+-        if (fread(&t, sizeof t, 1, f) != 1) break;
++        memset(&t, 0, sizeof t);
++        if (fread(&t, h.rec_size, 1, f) != 1) break;
+         if (t.rs_words > RSX_PT_RS_WORDS || t.layout_count > 16u || !t.key || !rsx_pt_set_add(&seen, t.key)) { drop++; continue; }
+         r[k++] = t;
+     }
+diff --git a/libs/video/rsx_vp_decompiler.c b/libs/video/rsx_vp_decompiler.c
+index 75e9666..aa72007 100644
+--- a/libs/video/rsx_vp_decompiler.c
++++ b/libs/video/rsx_vp_decompiler.c
+@@ -30,6 +30,8 @@
+  */
+ #include "rsx_vp_decompiler.h"
+ #include "rsx_vtx_gpu.h"   /* KZ3 patch 2076 */
++#define RSX_VN_NO_C_REFERENCE 1   /* KZ3 patch 2235: only the codes and the HLSL text */
++#include "rsx_vtx_native.h"
+ #include <stdio.h>
+ #include <string.h>
+ 
+@@ -305,7 +307,7 @@ int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
+ 
+ static int rsx_vp_decompile_impl(
+     const u8* ucode, u32 max_bytes, u32 vtex_mask, int compact_inputs,
+-    u32 input_mask, char* out, u32 out_size);
++    u32 input_mask, const u8* fmt_by_attr, char* out, u32 out_size);
+ 
+ int rsx_vp_decompile(const u8* ucode, u32 max_bytes, char* out, u32 out_size)
+ {
+@@ -316,22 +318,35 @@ int rsx_vp_decompile_ex(const u8* ucode, u32 max_bytes, u32 vtex_mask,
+                         char* out, u32 out_size)
+ {
+     return rsx_vp_decompile_impl(
+-        ucode, max_bytes, vtex_mask, 0, 0xFFFFu, out, out_size);
++        ucode, max_bytes, vtex_mask, 0, 0xFFFFu, NULL, out, out_size);
+ }
+ 
+-int rsx_vp_decompile_compact_ex(
+-    const u8* ucode, u32 max_bytes, u32 vtex_mask, u32 input_mask,
+-    char* out, u32 out_size)
++/* The compact variants' input mask: the program's exact analysis when it fits in the layout's mask, else all 16. */
++static u32 rsx_vp_compact_mask(const u8* ucode, u32 max_bytes, u32 input_mask)
+ {
+     rsx_vp_input_analysis analysis;
+     if (rsx_vp_analyze_inputs(ucode, max_bytes, &analysis) < 0 ||
+         !analysis.exact ||
+         (analysis.input_mask & ~(input_mask & 0xFFFFu)) != 0)
+-        input_mask = 0xFFFFu;
+-    else
+-        input_mask = analysis.input_mask;
++        return 0xFFFFu;
++    return analysis.input_mask;
++}
++
++int rsx_vp_decompile_compact_ex(
++    const u8* ucode, u32 max_bytes, u32 vtex_mask, u32 input_mask,
++    char* out, u32 out_size)
++{
+     return rsx_vp_decompile_impl(
+-        ucode, max_bytes, vtex_mask, 1, input_mask, out, out_size);
++        ucode, max_bytes, vtex_mask, 1, rsx_vp_compact_mask(ucode, max_bytes, input_mask), NULL, out, out_size);
++}
++
++/* KZ3 patch 2235: see rsx_vp_decompiler.h. An all-zero (or NULL) vector is rsx_vp_decompile_compact_ex byte for byte. */
++int rsx_vp_decompile_native_ex(
++    const u8* ucode, u32 max_bytes, u32 vtex_mask, u32 input_mask,
++    const u8 fmt_by_attr[16], char* out, u32 out_size)
++{
++    return rsx_vp_decompile_impl(
++        ucode, max_bytes, vtex_mask, 1, rsx_vp_compact_mask(ucode, max_bytes, input_mask), fmt_by_attr, out, out_size);
+ }
+ 
+ /* KZ3 patch 2076: GPU-side vertex fetch. Same input analysis as the compact variant; the shader's only vertex
+@@ -349,7 +364,7 @@ int rsx_vp_decompile_vgpu_ex(
+     else
+         input_mask = analysis.input_mask;
+     return rsx_vp_decompile_impl(
+-        ucode, max_bytes, vtex_mask, 2, input_mask, out, out_size);
++        ucode, max_bytes, vtex_mask, 2, input_mask, NULL, out, out_size);
+ }
+ 
+ /* KZ3 patch 2216: see rsx_vp_decompiler.h. */
+@@ -389,7 +404,7 @@ all:
+ 
+ static int rsx_vp_decompile_impl(
+     const u8* ucode, u32 max_bytes, u32 vtex_mask, int compact_inputs,
+-    u32 input_mask, char* out, u32 out_size)
++    u32 input_mask, const u8* fmt_by_attr, char* out, u32 out_size)
+ {
+     if (!ucode || !out || out_size < 256) return -1;
+ 
+@@ -681,14 +696,18 @@ static int rsx_vp_decompile_impl(
+         emit(&o, "struct VSInput {\n");
+         if (!(input_mask & 0xFFFFu))
+             emit(&o, "    uint vertex_id:SV_VertexID;\n");
++        int any_uint = 0;   /* patch 2235: a native integer/CMP slot (uint4 input, vn_comp prologue) */
+         for (u32 attr = 0; attr < 16; attr++) {
+             if (!(input_mask & (1u << attr))) continue;
++            const int u = fmt_by_attr && rsx_vn_is_uint(fmt_by_attr[attr]);
++            any_uint |= u;
+             char declaration[64];
+             snprintf(declaration, sizeof(declaration),
+-                     "    float4 a%u:ATTR%u;\n", attr, attr);
++                     u ? "    uint4 a%u:ATTR%u;\n" : "    float4 a%u:ATTR%u;\n", attr, attr);
+             emit(&o, declaration);
+         }
+         emit(&o, "};\n");
++        if (any_uint) emit(&o, RSX_VN_HLSL);
+     }
+     emit(&o,
+         "struct VSOutput {\n"
+@@ -742,11 +761,17 @@ static int rsx_vp_decompile_impl(
+             "    [unroll] for (int _k=0;_k<16;_k++) v[_k]=float4(0,0,0,1);\n");
+         for (u32 attr = 0; attr < 16; attr++) {
+             if (!(input_mask & (1u << attr))) continue;
+-            char assignment[64];
++            char assignment[320];
+             if (compact_inputs == 2)   /* patch 2076 */
+                 snprintf(assignment, sizeof(assignment),
+                          "    v[%u]=vg_attr(%uu, input.vg_e);\n", attr, attr);
+-            else
++            else if (fmt_by_attr && rsx_vn_is_uint(fmt_by_attr[attr])) {   /* patch 2235: decode the native slot */
++                const u32 c = fmt_by_attr[attr];
++                snprintf(assignment, sizeof(assignment),
++                         "    v[%u]=float4(vn_comp(%uu,input.a%u.x,input.a%u.x,0u),vn_comp(%uu,input.a%u.y,input.a%u.x,1u),"
++                         "vn_comp(%uu,input.a%u.z,input.a%u.x,2u),vn_comp(%uu,input.a%u.w,input.a%u.x,3u));\n",
++                         attr, c, attr, attr, c, attr, attr, c, attr, attr, c, attr, attr);
++            } else
+             snprintf(assignment, sizeof(assignment),
+                      "    v[%u]=input.a%u;\n", attr, attr);
+             emit(&o, assignment);
+diff --git a/libs/video/rsx_vp_decompiler.h b/libs/video/rsx_vp_decompiler.h
+index ca2eaa6..5835ad7 100644
+--- a/libs/video/rsx_vp_decompiler.h
++++ b/libs/video/rsx_vp_decompiler.h
+@@ -116,6 +116,15 @@ int rsx_vp_decompile_vgpu_ex(
+     const u8* ucode, u32 max_bytes, u32 vtex_mask, u32 input_mask,
+     char* out, u32 out_size);
+ 
++/* KZ3 patch 2235: native-width vertex inputs (KZ3_VTX_NATIVE=1). rsx_vp_decompile_compact_ex with a format code per
++ * register (rsx_vtx_native.h, by ATTR index): FLOAT n=1..3 slots stay "float4 aN:ATTRN" (the input assembler pads
++ * them as the float4 path does), integer and CMP slots are declared uint4 and decoded by the RSX_VN_SHARED prologue
++ * (t21 = the patch 2076 table). NULL or an all-zero vector gives rsx_vp_decompile_compact_ex's text byte for byte. */
++#define RSX_VP_PATCH_2235 1
++int rsx_vp_decompile_native_ex(
++    const u8* ucode, u32 max_bytes, u32 vtex_mask, u32 input_mask,
++    const u8 fmt_by_attr[16], char* out, u32 out_size);
++
+ /* Mnemonics for the vector / scalar opcode fields ("?" if unknown). */
+ const char* rsx_vp_vec_name(u32 op);
+ const char* rsx_vp_sca_name(u32 op);
+diff --git a/libs/video/rsx_vtx_native.h b/libs/video/rsx_vtx_native.h
+index e0aa418..e9edd7b 100644
+--- a/libs/video/rsx_vtx_native.h
++++ b/libs/video/rsx_vtx_native.h
+@@ -20,8 +20,13 @@
+  *   7 S16N_4  SNORM16 n=3-4 (pad w 0x7FFF: 32767/32767.0f = 1.0f exactly)                                         8 B
+  *   8 U8N_4   UNORM8 n=1-4 (pads 0, 0, 255: 255/255.0f = 1.0f exactly; table index u)                             4 B
+  *   9 CMP     CMP32 word, byte-swapped; x/y index 65792 + 11-bit field, z 67840 + 10-bit field                    4 B
+- * HALF denormals are flushed to a signed zero in the repack, as rsx_compact_be_f16 does (the input assembler would
+- * widen them exactly).
++ * Patch 2235: HALF slots are read by the input assembler as UINT (R16G16_UINT / R16G16B16A16_UINT) and decoded in the
++ * prologue with rsx_compact_be_f16's integer rule (denormals to a signed zero, Inf/NaN payloads kept), so the GPU does
++ * no float16 conversion at all and the repack is a plain byte swap + pad (it no longer flushes).
++ *
++ * Patch 2235 (KZ3_VTX_NATIVE=1 draws native): the DXGI format of each code (rsx_vn_dxgi), the input layout builder
++ * (rsx_vn_il), the exact slot signature (rsx_vn_sig), the key stride (rsx_vn_key_stride) and the HLSL text the
++ * translator pastes (RSX_VN_HLSL: the t21 table + RSX_VN_SHARED).
+  */
+ #ifndef PS3RECOMP_RSX_VTX_NATIVE_H
+ #define PS3RECOMP_RSX_VTX_NATIVE_H
+@@ -36,13 +41,31 @@ enum {
+ };
+ /* Input classes of the shader side: float (copied bits), unsigned + table, CMP word. */
+ enum { RSX_VN_CLASS_F4 = 0, RSX_VN_CLASS_FLOAT, RSX_VN_CLASS_UTAB, RSX_VN_CLASS_CMP };
+-/* KZ3_VTX_NATIVE values (0 off, verify, 1 on = refused until the shader patch). */
++/* KZ3_VTX_NATIVE values (0 off, verify, 1 on: draws native since patch 2235). */
+ enum { RSX_VN_MODE_OFF = 0, RSX_VN_MODE_VERIFY = 1, RSX_VN_MODE_ON = 2 };
+ 
+ static const u8 rsx_vn_bytes[RSX_VN_CODES] = { 16, 4, 8, 12, 4, 8, 4, 8, 4, 4 };
++/* Patch 2235: HALF (4, 5) is an integer-input class (UINT format, decoded in the prologue without the table). */
+ static const u8 rsx_vn_class[RSX_VN_CODES] = {
+-    RSX_VN_CLASS_F4, RSX_VN_CLASS_FLOAT, RSX_VN_CLASS_FLOAT, RSX_VN_CLASS_FLOAT, RSX_VN_CLASS_FLOAT, RSX_VN_CLASS_FLOAT,
++    RSX_VN_CLASS_F4, RSX_VN_CLASS_FLOAT, RSX_VN_CLASS_FLOAT, RSX_VN_CLASS_FLOAT, RSX_VN_CLASS_UTAB, RSX_VN_CLASS_UTAB,
+     RSX_VN_CLASS_UTAB, RSX_VN_CLASS_UTAB, RSX_VN_CLASS_UTAB, RSX_VN_CLASS_CMP };
++/* Patch 2235: the DXGI_FORMAT number of each code (rsx_live_draw.c checks each against dxgiformat.h with a static
++ * assert): F4 R32G32B32A32_FLOAT, F32_1..3 R32_FLOAT / R32G32_FLOAT / R32G32B32_FLOAT, H16_2 and S16N_2 R16G16_UINT,
++ * H16_4 and S16N_4 R16G16B16A16_UINT, U8N_4 R8G8B8A8_UINT, CMP R32_UINT. Byte sizes = rsx_vn_bytes. */
++#define RSX_VN_DXGI_R32G32B32A32_FLOAT 2
++#define RSX_VN_DXGI_R32G32B32_FLOAT    6
++#define RSX_VN_DXGI_R16G16B16A16_UINT  12
++#define RSX_VN_DXGI_R32G32_FLOAT       16
++#define RSX_VN_DXGI_R8G8B8A8_UINT      30
++#define RSX_VN_DXGI_R16G16_UINT        36
++#define RSX_VN_DXGI_R32_FLOAT          41
++#define RSX_VN_DXGI_R32_UINT           42
++static const u8 rsx_vn_dxgi[RSX_VN_CODES] = {
++    RSX_VN_DXGI_R32G32B32A32_FLOAT, RSX_VN_DXGI_R32_FLOAT, RSX_VN_DXGI_R32G32_FLOAT, RSX_VN_DXGI_R32G32B32_FLOAT,
++    RSX_VN_DXGI_R16G16_UINT, RSX_VN_DXGI_R16G16B16A16_UINT, RSX_VN_DXGI_R16G16_UINT, RSX_VN_DXGI_R16G16B16A16_UINT,
++    RSX_VN_DXGI_R8G8B8A8_UINT, RSX_VN_DXGI_R32_UINT };
++/* Patch 2235: 1 when the slot is declared uint4 in the vertex shader (and decoded by vn_comp). */
++static inline int rsx_vn_is_uint(u32 code) { return code < RSX_VN_CODES && rsx_vn_class[code] >= RSX_VN_CLASS_UTAB; }
+ 
+ /* rsx_vertex_freq_plain without rsx_vertex_formats.h. */
+ static inline int rsx_vn_plain(u32 frequency, u32 modulo) { return frequency == 0 || (frequency == 1 && !modulo); }
+@@ -75,6 +98,39 @@ static inline u64 rsx_vn_key(u64 f4key, const u8* fmt, u32 count)
+     return h;
+ }
+ 
++/* Patch 2235: the exact slot signature of a layout, 4 bits per slot (slot s at bits 4s..4s+3; codes < 16, so no two
++ * format vectors of the same slot count share it). 0 = every slot float4. */
++static inline u64 rsx_vn_sig(const rsx_vertex_layout_plan* l)
++{
++    u64 s = 0;
++    for (u32 i = 0; i < l->count && i < 16u; i++) s |= (u64)(l->fmt[i] & 15u) << (4u * i);
++    return s;
++}
++/* Patch 2235: the stride the pipeline key hashes. A native layout keys as its float4 twin (count * 16), and
++ * rsx_vn_key then adds the format vector, so the float4 key of a native draw is the off path's key. */
++static inline u32 rsx_vn_key_stride(const rsx_vertex_layout_plan* l)
++{
++    return rsx_vn_sig(l) ? (u32)l->count * 16u : l->stride;
++}
++/* Patch 2235: the input layout of a pipeline, pure. count slots; attrs[slot] = the ATTR semantic index (masked) or
++ * slot = attr (not masked); fmt_by_slot NULL or all 0 = float4. Offsets: not masked attr * 16; masked, unpacked
++ * attr * 16; masked, packed slot * 16 for float4, the running sum of rsx_vn_bytes for a native layout. Returns count. */
++typedef struct rsx_vn_ie { u8 sem; u8 dxgi; u16 off; } rsx_vn_ie;
++static inline u32 rsx_vn_il(u32 count, const u8* attrs, const u8* fmt_by_slot, int masked, int packed, rsx_vn_ie out[16])
++{
++    u32 off = 0;
++    if (count > 16u) count = 16u;
++    for (u32 s = 0; s < count; s++) {
++        const u32 attr = masked ? attrs[s] : s;
++        const u8 code = masked && packed && fmt_by_slot && fmt_by_slot[s] < RSX_VN_CODES ? fmt_by_slot[s] : 0;
++        out[s].sem = (u8)attr;
++        out[s].dxgi = rsx_vn_dxgi[code];
++        out[s].off = (u16)(masked && !packed ? attr * 16u : masked ? off : s * 16u);
++        off += rsx_vn_bytes[code];
++    }
++    return count;
++}
++
+ /* Native slot offsets: off[slot] running sum of the codes' widths (all multiples of 4), stride = the sum. */
+ static inline void rsx_vn_layout(rsx_vertex_layout_plan* plan, const u8 fmt_by_attr[16])
+ {
+@@ -104,9 +160,8 @@ static inline void rsx_vn_repack_one(u32 code, const u8* src, u32 n, u8* dst)
+     case RSX_VN_H16_2: case RSX_VN_H16_4: {
+         const u32 k = code == RSX_VN_H16_2 ? 2u : 4u;
+         for (u32 c = 0; c < k; c++) {
+-            u32 h = c < n ? rsx_vn_be16(src + c * 2u) : (c == 3u ? 0x3C00u : 0u);
+-            h = (h & 0x7C00u) ? h : (h & 0x8000u);   /* denormal -> signed zero, as rsx_compact_be_f16 */
+-            rsx_vn_st16(dst + c * 2u, h);
++            /* patch 2235: no flush here; the prologue's integer decode maps a denormal to a signed zero */
++            rsx_vn_st16(dst + c * 2u, c < n ? rsx_vn_be16(src + c * 2u) : (c == 3u ? 0x3C00u : 0u));
+         }
+         return;
+     }
+@@ -158,7 +213,8 @@ static inline int rsx_vn_ready(const rsx_vertex_fetch_plan* p)
+  * The prologue, in the C/HLSL common subset (the RSX_VG_SHARED pattern). The includer defines VN_FN, VN_UINT,
+  * VN_LUT(i) (float i of the patch 2076 table) and VN_ASFLOAT(w). rc = the input assembler's component c of the slot,
+  * r0 its component 0 (the CMP word). Offsets: UNORM8 0, SNORM16 256, CMP x/y 65792, CMP z 67840 (RSX_VG_LUT_*;
+- * the host test checks them). */
++ * the host test checks them). Patch 2235: HALF (4, 5) is the raw half from a UINT format, decoded with
++ * rsx_compact_be_f16's integer rule (exponent 0 -> signed zero, 31 -> Inf/NaN with the payload kept). */
+ #define RSX_VN_SHARED(X) X( \
+ VN_FN float vn_comp(VN_UINT code, VN_UINT rc, VN_UINT r0, VN_UINT c) { \
+     if (code == 9u) { \
+@@ -167,6 +223,12 @@ VN_FN float vn_comp(VN_UINT code, VN_UINT rc, VN_UINT r0, VN_UINT c) { \
+         if (c == 2u) return VN_LUT(67840u + (r0 >> 22u)); \
+         return 1.0f; \
+     } \
++    if (code == 4u && c >= 2u) return c == 3u ? 1.0f : 0.0f; \
++    if (code == 4u || code == 5u) { \
++        VN_UINT x = rc & 0x7C00u; \
++        VN_UINT mag = ((rc & 0x7FFFu) << 13u) + (x == 0x7C00u ? (224u << 23u) : (112u << 23u)); \
++        return VN_ASFLOAT(((rc & 0x8000u) << 16u) | (x != 0u ? mag : 0u)); \
++    } \
+     if (code == 6u && c >= 2u) return c == 3u ? 1.0f : 0.0f; \
+     if (code == 6u || code == 7u) return VN_LUT(256u + rc); \
+     if (code == 8u) return VN_LUT(rc); \
+@@ -174,21 +236,19 @@ VN_FN float vn_comp(VN_UINT code, VN_UINT rc, VN_UINT r0, VN_UINT c) { \
+ } )
+ #define RSX_VN_CODE(...) __VA_ARGS__
+ #define RSX_VN_TEXT(...) #__VA_ARGS__
++/* Patch 2235: the prologue as HLSL (the translator emits it once into a shader with a native slot). t21 = the patch
++ * 2076 table (root SRV, bound by the walker per native draw). Plain Load only, as RSX_VG_HLSL (Wine's vkd3d-shader). */
++#define RSX_VN_HLSL \
++    "ByteAddressBuffer vn_lut : register(t21);\n" \
++    "#define VN_FN\n" \
++    "#define VN_UINT uint\n" \
++    "#define VN_LUT(i) asfloat(vn_lut.Load((i) * 4u))\n" \
++    "#define VN_ASFLOAT(w) asfloat(w)\n" \
++    RSX_VN_SHARED(RSX_VN_TEXT) "\n"
+ 
+ /* C model of the input assembler for one native slot: the raw 32-bit lanes a vertex shader input would hold.
+- * Float formats: the bits (half widened exactly, denormals included: ASSUMPTION, the D3D float16 -> float32 rule;
+- * GPU probe pending), missing components (0, 0, 0, 1.0f). Unsigned formats: the integers, missing (0, 0, 0, 1). */
+-static inline u32 rsx_vn_half_to_f32(u32 h)
+-{
+-    const u32 s = (h & 0x8000u) << 16, e = (h >> 10) & 0x1Fu;
+-    u32 m = h & 0x3FFu;
+-    if (e == 31u) return s | 0x7F800000u | (m << 13);
+-    if (e) return s | ((e + 112u) << 23) | (m << 13);
+-    if (!m) return s;
+-    u32 x = 113u;   /* denormal: normalise */
+-    while (!(m & 0x400u)) { m <<= 1; x--; }
+-    return s | (x << 23) | ((m & 0x3FFu) << 13);
+-}
++ * Float formats (FLOAT n=1..3): the bits, missing components (0, 0, 0, 1.0f). Unsigned formats (patch 2235: HALF
++ * too): the integers, missing (0, 0, 0, 1); D3D's UINT formats convert nothing. */
+ static inline void rsx_vn_ia_model(u32 code, const u8* b, u32 out[4])
+ {
+     out[0] = out[1] = out[2] = 0u;
+@@ -199,13 +259,12 @@ static inline void rsx_vn_ia_model(u32 code, const u8* b, u32 out[4])
+         memcpy(out, b, (size_t)code * 4u);
+         return;
+     case RSX_VN_H16_2: case RSX_VN_H16_4:
+-        memcpy(h, b, code == RSX_VN_H16_2 ? 4u : 8u);
+-        for (u32 c = 0; c < (code == RSX_VN_H16_2 ? 2u : 4u); c++) out[c] = rsx_vn_half_to_f32(h[c]);
+-        return;
+-    case RSX_VN_S16N_2: case RSX_VN_S16N_4:
+-        memcpy(h, b, code == RSX_VN_S16N_2 ? 4u : 8u);
+-        for (u32 c = 0; c < (code == RSX_VN_S16N_2 ? 2u : 4u); c++) out[c] = h[c];
++    case RSX_VN_S16N_2: case RSX_VN_S16N_4: {
++        const u32 k = (code == RSX_VN_S16N_2 || code == RSX_VN_H16_2) ? 2u : 4u;
++        memcpy(h, b, (size_t)k * 2u);
++        for (u32 c = 0; c < k; c++) out[c] = h[c];
+         return;
++    }
+     case RSX_VN_U8N_4:
+         for (u32 c = 0; c < 4u; c++) out[c] = b[c];
+         return;

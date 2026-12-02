@@ -57,7 +57,7 @@ mkdir -p "$AN" "$OUT"
 # ppu_loader.py names its outputs after the ELF (EBOOT-114.elf -> EBOOT-114.imports.json); the existing 1.14
 # analysis dir predates that and holds EBOOT.*.json. Use whichever exists, the ELF stem first (a fresh 1.14
 # lift failed with "No such file: EBOOT.imports.json", 2026-11-24).
-STEM="$(basename "$ELF" .elf)"; [[ -f "$AN/$STEM.imports.json" || ! -f "$AN/$STEM.imports.json" ]] || STEM=EBOOT
+STEM="$(basename "$ELF" .elf)"; [[ -f "$AN/$STEM.imports.json" || ! -f "$AN/EBOOT.imports.json" ]] || STEM=EBOOT
 if [[ ! -f "$AN/functions.json" ]]; then
   python3 "$PT/tools/ppu_loader.py" "$ELF" -o "$AN/"
   STEM="$(basename "$ELF" .elf)"

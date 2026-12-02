@@ -1,0 +1,1368 @@
+KZ3 patch 2217: code motion in the live-draw walker. No switch, no intended behaviour change; one new perf line.
+
+Cause (read from the 2213 source, NOT measured in the game): the submit of g.list existed twice (ld_flush_body and ld_submit_nowait), the fence wait twice (ld_wait_fence and an inline copy in ld_flush_body), the ring-cursor reset at eight sites each with its own list of stores and side effects (2148 cbr memo, 2045 SRV memo generation, 2204 s7p reset, 2213 sampler-only wrap), about 35 draw-path switches were read lazily in "static x = -1" guards at first use, and every new texture malloc'ed and freed one buffer per decoded mip level. None of these costs measurable time per flip (guarded branches about 0.02-0.05 ms/flip, ESTIMATE; submit and wait make the same D3D12 calls), but each one is a seam later walker work (W5 call-log equality, W6/W7 walker threads, the RING_RESET op N-M4) has to cut through.
+
+Change (rsx_live_draw.c, two new pure headers):
+ A. ld_submit_core(sfx, &v): the one Close/Execute/Signal sequence (ld_gt_close, Close, ld_vbd_submit, ExecuteCommandLists, ++fence_value, ld_gm_note, ld_rm_note_submit, ld_smp_note_submit, Signal, ld_rb_stamp). sfx = "" or " (chunk)" keeps each caller's [d3d-fail] text byte for byte. The callers keep their own parts (flush: g_ld_unsubmitted, s7p barrier, ld_oq_close; chunk: the open-query refusal, list Reset, counters) and their LDS/LDW tags.
+ B. ld_wait_fence_ex(v, lds_tag, ws_site, strict, reason): strict=1 is the old ld_wait_fence (now a one-line wrapper); strict=0 is the old inline flush wait (no all-ones/wait_rc check, wait sites 6/7, W_WAIT_RB/OTHER, YZ_PERF_PROFILE). The two error policies are kept apart on purpose (unifying them changes behaviour on device removal).
+ C. rsx_ring_reset.h: one bit per ring (RR_UPLOAD, VB, IB, CB (+ld_cbr_invalidate), PSCB, SRV (+g_srv_desc_gen++), SMP, S7P (rsx_s7p_ring_reset, called first; it reads no walker cursor)); ld_ring_reset(site, mask) at the eight sites with exactly the set each reset before (descriptor wrap: rsx_rr_desc_mask(smp_only) keeps 2213). ld_rm_clear_slot, depth_cleared and ld_rb_drain stay at their call sites. Per-site counters g_rr_n.
+ D. ld_cfg_init(): the switches of decode_render_state, tex_zalias_kind, the 2044 zeta-ARGB preference, texture_srv_slot_entry, get_pso (and its HLSL debug tweaks), ld_gamma_log, sink_end_impl and rsx_live_draw_method are read once into g_ld_cfg, at the enable gate (rsx_live_draw_enabled, which every entry point passes first, so a method that arrives before rsx_live_draw_init sees the same values) and idempotently from rsx_live_draw_init. Same parse, same values; the three first-use lines [depth-clip], [pso-key], [srgb-out] keep their text but now print at the gate, i.e. earlier in the log and also in runs that never reach those paths. No tool in tools/ parses them (grepped). Thread-safe once (Interlocked + ready flag). Left lazy: LD_PSO_KEYLOG (opens a file), LD_PSO_DBG, the LD_ZPROBE probe function, KZ3_HUD_169_* and other diagnostic-only reads.
+ E. struct ld_scratch g_ld_scr0 / ld_scr(): the morton tables (2046), the last decode's raw-ARGB flag (2046), the vertex-cache key (2092) and get_pso's two 256 KB HLSL buffers (were function statics) in one walker scratch; a second walker thread later changes only ld_scr(). Not moved yet: the draw context `dc` (313 uses) and the 2039 keycap kind/signature g_ld_kc_kind/_sig (patches 4012/4013 edit those lines after this patch, so moving them here would break their context); both move with the walker split. New: the decode mip-level arena (rsx_tex_arena.h, scr->tex_lv) replaces the malloc/free pair per level in decode_guest_texture_3d, _float, the B8/ARGB direct paths, the cube and the 2D chain: reset at decode_guest_texture entry, grow-only chunks between resets (pointers never move), folded into one chunk of the high-water size at the next reset. Safe because create_texture_mipped/_cube/_3d memcpy every level into the upload ring before they return (read from the source: ld_upload_take + memcpy per row) and all decodes run on the walker thread (decode_guest_texture_profiled has three callers, all in the texture slot path). The vertex-cache key and device-fill source mallocs are cache storage with eviction lifetime: left alone, only counted.
+ Counters: [o5-motion] every 256 flips under RSX_PERF: t, win, flips, rr_present/flush/pscb/movie/vtx/vcb/desc/frame (resets per site, also the W0 "flushes/seals per flip by reason" probe), submit_flush/submit_chunk, wait_strict/wait_flush (calls that blocked), texlv_reuse/texlv_grow/texlv_hw_MB, vckey_malloc, vdsrc_malloc. Per window; the first call (frame 255) only takes the baselines and prints nothing.
+
+Expected effect: about 0 ms/flip for A-D (code motion); E 0 to -0.3 ms/flip (ESTIMATE; ceiling = the measured 1.03 ms/flip new-texture bucket of [perf-walk] t=175, malloc share unmeasured; LD_VTX_DEV_PROF=1 times the vertex half without this patch). Memory: the arena holds the largest texture chain seen (texlv_hw_MB; about 85 MB worst case for a 4096x4096 RGBA8 chain) instead of returning it to the heap.
+
+NOT verified: no game run, no GPU, no Windows build (MinGW -fsyntax-only of rsx_live_draw.c with the Windows build's flags only: no new warning). Runtime gate for the maintainer: one boot, then one K4 run with LD_WB_HASH=1 RSX_PERF=1 against a same-day baseline: [wb-hash] equal, [perf-flush] reason counts and the rr_* counts per flip within the no-change spread, texlv_grow ~0 after warm-up. A byte-equal D3D12 call-log check is not possible yet (no call-log proxy; W5 builds it, re-run this equality there). Host test: tools/smoke/test_o5_motion.sh (golden table of the eight sites from the 2213 source, arena lifetime with a poison build, source checks on the submit core order / one wait / cfg at init / no raw reset / the flush's non-strict wait with sites 6/7, and ld_cfg_init extracted and run against the pre-2217 parse of all 36 fields under 10 environments, test_o5_motion_cfg.c; 17 negative controls).
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -1823,6 +1823,76 @@
+ static u64 live_legacy_pso_key(void);
+ static void ld_vertex_diag_emit(const char* reason, int dump_surface);
+ 
++/* Patch 2217: the walker's draw-path switches are read once, here, instead of in a "static x = -1"
++ * guard at their first use (decode_render_state, tex_zalias_kind, the zeta-ARGB preference, texture_srv_slot_entry, get_pso and
++ * its HLSL tweaks, ld_gamma_log, sink_end_impl, rsx_live_draw_method). Same parse, same value, same first-use log lines (now
++ * printed here, so earlier in the log); nothing reads a switch per draw any more, and the walker's later threads (W6/W7) do not
++ * race on the lazy stores. Called from rsx_live_draw_enabled() (the gate every entry point passes first, so even a method that
++ * arrives before rsx_live_draw_init sees the values) and from rsx_live_draw_init; runs once. Switches are process
++ * environment: none is set after start (ASSUMPTION: no tool sets one at run time; none found). */
++static struct ld_cfg {
++    int no_depth, depth_clip;                                  /* decode_render_state */
++    int no_zalias, no_zeta_argb_prefer;                        /* tex_zalias_kind, zeta ARGB alias preference (2044) */
++    int tex_refresh, tex_race, fbdbg, sf_log;                  /* texture_srv_slot_entry */
++    int pso_all_units, ctrl_auto, no_gamma, gamma_no_surf, gamma_log, srgb_out;   /* get_pso, ld_gamma_log */
++    int force_green, force_col0; u64 force_green_key, force_col0_key; const char* hlsl_dump;   /* get_pso HLSL debug */
++    int64_t skip_sampling; u64 trace_pso, skip_pso; long trace_pso_from;               /* sink_end_impl debug */
++    int force_va, no_zself_snap, units, ps1_buf0, no_zeta_prefer, no_self_exact, uvdbg, alias_dbg;
++    int rs_log; u32 rs_log_want; int h169_skip256, zprobe;
++    int vertex_state_trace;                                    /* rsx_live_draw_method */
++    volatile int ready;
++} g_ld_cfg;
++static volatile LONG g_ld_cfg_once;
++static void ld_cfg_init(void)
++{
++    if (InterlockedCompareExchange(&g_ld_cfg_once, 1, 0) != 0) {
++        while (!g_ld_cfg.ready) YieldProcessor();   /* a second thread waits for the first to finish */
++        return;
++    }
++    const char* e;
++    g_ld_cfg.no_depth = getenv("LD_NO_DEPTH") ? 1 : 0;
++    e = getenv("LD_DEPTH_CLIP"); g_ld_cfg.depth_clip = (e && e[0] == '0') ? 0 : 1;
++    fprintf(stderr, "[depth-clip] %s (LD_DEPTH_CLIP)\n", g_ld_cfg.depth_clip ? "on" : "off");
++    g_ld_cfg.no_zalias = getenv("LD_NO_ZALIAS") ? 1 : 0;
++    g_ld_cfg.no_zeta_argb_prefer = getenv("LD_NO_ZETA_ARGB_PREFER") ? 1 : 0;
++    g_ld_cfg.tex_refresh = getenv("RSX_NO_TEX_REFRESH") ? 0 : 1;
++    g_ld_cfg.tex_race = getenv("LD_TEX_RACE") ? 1 : 0;
++    g_ld_cfg.fbdbg = getenv("LD_FBDBG") ? 1 : 0;
++    e = getenv("RSX_TEX_SAMEF_LOG"); g_ld_cfg.sf_log = e && *e && *e != '0';
++    e = getenv("LD_PSO_ALL_UNITS"); g_ld_cfg.pso_all_units = (e && e[0] == '1') ? 1 : 0;
++    fprintf(stderr, "[pso-key] %s\n", g_ld_cfg.pso_all_units ? "all texture units (LD_PSO_ALL_UNITS=1)" : "sampled units only");
++    g_ld_cfg.ctrl_auto = getenv("RSX_FP_CTRL_AUTO") ? 1 : 0;
++    g_ld_cfg.no_gamma = getenv("LD_NO_GAMMA") ? 1 : 0;
++    g_ld_cfg.gamma_no_surf = getenv("LD_GAMMA_NO_SURF") ? 1 : 0;
++    g_ld_cfg.gamma_log = getenv("LD_GAMMA_LOG") ? 1 : 0;
++    e = getenv("LD_SRGB_OUT"); g_ld_cfg.srgb_out = (e && e[0] == '0') ? 0 : 1;
++    fprintf(stderr, "[srgb-out] %s (LD_SRGB_OUT)\n", g_ld_cfg.srgb_out ? "on" : "off");
++    e = getenv("LD_FORCE_GREEN"); g_ld_cfg.force_green = e ? 1 : 0;
++    { u64 k = e ? _strtoui64(e, 0, 16) : 0; if (k == 1) k = 0; g_ld_cfg.force_green_key = k; }
++    e = getenv("LD_FORCE_COL0"); g_ld_cfg.force_col0 = e ? 1 : 0;
++    { u64 k = e ? _strtoui64(e, 0, 16) : 0; if (k == 1) k = 0; g_ld_cfg.force_col0_key = k; }
++    g_ld_cfg.hlsl_dump = getenv("LD_HLSL_DUMP");
++    e = getenv("LD_SKIP_SAMPLING"); g_ld_cfg.skip_sampling = e ? (int64_t)strtoul(e, 0, 16) : -1;
++    e = getenv("LD_TRACE_PSO"); g_ld_cfg.trace_pso = e ? _strtoui64(e, 0, 16) : 0;
++    e = getenv("LD_TRACE_PSO_FROM"); g_ld_cfg.trace_pso_from = e ? atol(e) : 0;
++    g_ld_cfg.force_va = getenv("LD_FORCE_VA") ? 1 : 0;
++    e = getenv("LD_SKIP_PSO"); g_ld_cfg.skip_pso = e ? _strtoui64(e, 0, 16) : 0;
++    g_ld_cfg.no_zself_snap = getenv("LD_NO_ZSELF_SNAP") ? 1 : 0;
++    g_ld_cfg.units = getenv("LD_UNITS") ? 1 : 0;
++    g_ld_cfg.ps1_buf0 = getenv("LD_PS1_BUF0") ? 1 : 0;
++    g_ld_cfg.no_zeta_prefer = getenv("LD_NO_ZETA_PREFER") ? 1 : 0;
++    g_ld_cfg.no_self_exact = getenv("LD_NO_SELF_EXACT") ? 1 : 0;
++    g_ld_cfg.uvdbg = getenv("LD_UVDBG") ? 1 : 0;
++    g_ld_cfg.alias_dbg = getenv("LD_ALIAS_DBG") != NULL;
++    e = getenv("LD_RS_LOG"); g_ld_cfg.rs_log = e ? 1 : 0;
++    g_ld_cfg.rs_log_want = e ? (u32)strtoul(e, NULL, 16) : 0;
++    e = getenv("KZ3_H169_SKIP256"); g_ld_cfg.h169_skip256 = (e && e[0] == '1') ? 1 : 0;
++    g_ld_cfg.zprobe = getenv("LD_ZPROBE") != NULL;
++    g_ld_cfg.vertex_state_trace = getenv("RSX_VERTEX_STATE_TRACE") ? 1 : 0;
++    MemoryBarrier();
++    g_ld_cfg.ready = 1;
++}
++
+ /* ---------------------------------------------------------------------------
+  * enable gate
+  * -----------------------------------------------------------------------*/
+@@ -1836,6 +1906,7 @@
+          * to be asked for. (The YZ_RSX_DRAW alias his scripts used went with
+          * the title-hack drain; RSX_LIVE_DRAW is the one spelling.) */
+         const char* e = getenv("RSX_LIVE_DRAW");
++        if (e && e[0] != '0') ld_cfg_init();   /* patch 2217: before any walker path can run */
+         cached = (e && e[0] != '0') ? 1 : 0;
+     }
+     return cached;
+@@ -2019,7 +2090,7 @@
+     /* LD_NO_DEPTH=1: disable the depth test on every draw. A probe for draws
+      * that vanish -- Tornado Outbreak's UI text fails its depth test here (not
+      * yet understood), and this is how its menus are readable meanwhile. */
+-    { static int nd = -1; if (nd < 0) nd = getenv("LD_NO_DEPTH") ? 1 : 0; if (nd) rs->depth_test = 0; }
++    if (g_ld_cfg.no_depth) rs->depth_test = 0;   /* patch 2217: read at init */
+     rs->depth_write = rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE) & 1;
+     rs->depth_func  = rsx_dsp_reg(&g.rsx, M_DEPTH_FUNC);
+     rs->cull_enable = rsx_dsp_reg(&g.rsx, M_CULL_FACE_ENABLE) & 1;
+@@ -2087,9 +2158,7 @@
+      * off, so bit 0 alone decides DepthClipEnable. KZ3 sets 1 on almost every draw and 0x10 (clamp) on a few
+      * (K2 capture: 2101 / 27). Before, the zeroed PSO desc left clipping off for every draw. LD_DEPTH_CLIP=0 = old.
+      * Never written by the guest: off, as before. */
+-    { static int on = -1;
+-      if (on < 0) { const char* e = getenv("LD_DEPTH_CLIP"); on = (e && e[0] == '0') ? 0 : 1;
+-                    fprintf(stderr, "[depth-clip] %s (LD_DEPTH_CLIP)\n", on ? "on" : "off"); }
++    { const int on = g_ld_cfg.depth_clip;   /* patch 2217: read (and logged) at init */
+       if (on && g.rsx.seen[0x1D78 >> 2]) rs->depth_clip = rsx_dsp_reg(&g.rsx, 0x1D78) & 1u; }
+ }
+ 
+@@ -2518,6 +2587,25 @@
+ static struct { u32 slots[SRV_TABLE_SIZE]; u32 base; u32 gen; } g_srvtbl_memo[LD_SRVTBL_MEMO];
+ static u32 g_srvtbl_memo_next;
+ static u32 g_srv_desc_gen = 1;
++/* Patch 2217: every ring-cursor reset goes through ld_ring_reset (rsx_ring_reset.h names the rings as mask bits).
++ * Code motion: each site passes the mask of exactly the cursors it reset before. g_rr_n counts resets per site ([o5-motion]). */
++#include "rsx_ring_reset.h"
++static unsigned long long g_rr_n[RR_SITE_N];
++static void ld_rr_s7p(void* ctx)
++{
++    (void)ctx;
++    if (g_rsx_s7p.on) rsx_s7p_ring_reset(&g_rsx_s7p);   /* patch 2204: the s7p fill-stream reset of every site that resets the vertex rings */
++}
++static const rsx_rr_cursors g_ld_rr = {
++    &g.upload_used, &g.vb_used, &g.ib_used, &g.cb_used, &g.ps_cb_used, &g.srv_ring_used, &g.smp_ring_used,
++    &g_ld_cbr, &g_srv_desc_gen, ld_rr_s7p, NULL,
++    &g_ld_cd, &g_ld_cd_pcb_gen,   /* patch 2216: RR_CB also drops the const-delta record, RR_PSCB bumps the pixel ring generation */
++};
++static void ld_ring_reset(int site, u32 mask)
++{
++    g_rr_n[site]++;
++    rsx_rr_apply(&g_ld_rr, mask);
++}
+ static int ld_srvtbl_memo_on(void)
+ {
+     static int on = -1;
+@@ -3010,17 +3098,33 @@
+ }
+ #define LD_FX_T0(name) const long long name = rsx_perf_x_on() ? rsx_perf_now() : 0
+ 
+-/* Block until the queue fence reaches v. 0 on a D3D12 failure. */
+-static int ld_wait_fence(u64 v)
++/* Patch 2217: counters of the code-motion sites, printed as [o5-motion] once per perf window (rsx_perf_enabled). */
++static struct {
++    unsigned long long submit_flush, submit_chunk;   /* ld_submit_core callers */
++    unsigned long long wait_strict, wait_flush;      /* ld_wait_fence_ex calls that blocked */
++    unsigned long long texlv_reuse, texlv_grow;      /* decode mip-level arena (ld_scr_tex_lv) */
++    unsigned long long vc_allocs, vdsrc_malloc;   /* vertex-cache key / device-fill source snapshots (cache storage, unchanged) */
++} g_o5m;
++/* Patch 2217: the one fence wait. strict=1 is the old ld_wait_fence (v == 0 is free, an all-ones completed value
++ * or a wait that did not reach v fails closed, patch 2157; no wait-site add, ld_wait_fence_s does that). strict=0 is the inline wait
++ * ld_flush_body held: no all-ones or wait_rc check (unchanged error policy on device removal, not unified here), the wait is booked
++ * under lds_tag, wait site ws_site (2211: 6 readback, 7 other) and RSX_PERF_W_WAIT_RB/OTHER (2029); reason feeds YZ_PERF_PROFILE.
++ * 0 on a D3D12 failure (g.ready = 0). */
++static int ld_wait_fence_ex(u64 v, int lds_tag, int ws_site, int strict, int reason)
+ {
+-    if (!v) return 1;
++    (void)reason;
++    if (strict && !v) return 1;
+     const u64 done0 = g.fence->lpVtbl->GetCompletedValue(g.fence);
+-    if (done0 == ~(u64)0) {   /* patch 2157: D3D12 reports a removed device as an all-ones completed value */
++    if (strict && done0 == ~(u64)0) {   /* patch 2157: D3D12 reports a removed device as an all-ones completed value */
+         fprintf(stderr, "[d3d-fail] fence completed value is all ones (device removed) frame=%u\n", g_ld_frames);
+         g.ready = 0;
+         return 0;
+     }
+     if (done0 >= v) return 1;
++    if (strict) g_o5m.wait_strict++; else g_o5m.wait_flush++;
++#if defined(YZ_PERF_PROFILE)
++    const LONGLONG wait_begin = ld_profile_qpc();
++#endif
+     const HRESULT event_hr =
+         g.fence->lpVtbl->SetEventOnCompletion(g.fence, v, g.fence_event);
+     if (FAILED(event_hr)) {
+@@ -3032,10 +3136,22 @@
+         return 0;
+     }
+     const long long w0 = rsx_perf_now();
+-    LDS_PUSH(s_fw2, RSX_SB_X_WAITO);   /* patch 2188 */
++    LDS_PUSH(s_fw2, lds_tag);   /* patch 2188 */
+     const DWORD wait_rc = WaitForSingleObject(g.fence_event, INFINITE);
+     LDS_POP(s_fw2);
+     rsx_perf_add(RSX_PERF_GPUWAIT_T, rsx_perf_now() - w0);
++    if (!strict) {
++        rsx_perf_add(RSX_PERF_WS_T0 + ws_site, rsx_perf_now() - w0); rsx_perf_add(RSX_PERF_WS_N0 + ws_site, 1);   /* patch 2211 */
++        if (rsx_perf_walk_on())   /* patch 2029: which flushes wait */
++            rsx_perf_add(ws_site == 6 ? RSX_PERF_W_WAIT_RB_T : RSX_PERF_W_WAIT_OTHER_T,
++                         rsx_perf_now() - w0);
++#if defined(YZ_PERF_PROFILE)
++        const u64 wait_ticks = (u64)(ld_profile_qpc() - wait_begin);
++        g_ld_profile.total.fence_wait_qpc += wait_ticks;
++        g_ld_profile.total.fence_reason_qpc[reason] += wait_ticks;
++#endif
++        return 1;
++    }
+     /* patch 2157: a wait that did not signal, or a fence that did not reach v (device removal completes the event
+      * with an all-ones value), is a failure: the caller must not treat the range as free. */
+     const u64 done1 = g.fence->lpVtbl->GetCompletedValue(g.fence);
+@@ -3047,6 +3163,8 @@
+     }
+     return 1;
+ }
++/* Block until the queue fence reaches v. 0 on a D3D12 failure. */
++static int ld_wait_fence(u64 v) { return ld_wait_fence_ex(v, RSX_SB_X_WAITO, 0, 1, 0); }
+ /* Patch 2211: site ids are RSX_WS_* of rsx_wait_split.h (kept as numbers here: that header is only included by cellGcmSys.c). */
+ static int ld_wait_fence_s(int site, u64 v)
+ {
+@@ -3613,29 +3731,20 @@
+     else { if (off < g.ib_lo) g.ib_lo = off; if (off + (u32)bytes > g.ib_hi) g.ib_hi = off + (u32)bytes; }
+     return g.ibd;
+ }
+-static void ld_flush_body(ld_flush_reason reason)
++/* Patch 2217: the one submit of g.list, shared by ld_flush_body and ld_submit_nowait (they held two copies of
++ * this sequence). Same D3D12 calls in the same order: close the GPU-timestamp pair, Close, the device-VB copy, Execute, a new fence
++ * value, the submit hooks (2051 GPU marks, 2153 ring marks, 2213 sampler stamps), Signal, the readback stamp. sfx keeps the
++ * [d3d-fail] text of each caller byte for byte ("" = flush, " (chunk)" = no-wait submit). 0 after a D3D12 failure (g.ready = 0). */
++static int ld_submit_core(const char* sfx, u64* out_v)
+ {
+-    g_ld_unsubmitted = 0;
+-    if (g_rsx_s7p.on) rsx_s7p_barrier(&g_rsx_s7p, RSX_S7P_CLS_CHUNK, -1);   /* patch 2204: a full flush cuts the fill stream */
+-    LDW_T0(submit_t0);
+-    LDS_PUSH(s_sub, RSX_SB_SUBMIT);   /* patch 2188 */
+-#if defined(YZ_PERF_PROFILE)
+-    const LONGLONG flush_begin = ld_profile_qpc();
+-    g_ld_profile.total.flush_reason[reason]++;
+-    ld_profile_note_ring_highwater();
+-#else
+-    (void)reason;
+-#endif
+-    ld_oq_close();   /* patch 2025: a query must end in the list it began in */
+     ld_gt_close();   /* patch 2052 */
+     const HRESULT close_hr = g.list->lpVtbl->Close(g.list);
+     if (FAILED(close_hr)) {
+-        fprintf(stderr,
+-                "[d3d-fail] command-list Close hr=0x%08lX frame=%u\n",
+-                (unsigned long)close_hr, g_ld_frames);
++        fprintf(stderr, "[d3d-fail] command-list Close%s hr=0x%08lX frame=%u\n",
++                sfx, (unsigned long)close_hr, g_ld_frames);
+         ld_dump_dred("Close", close_hr);
+         g.ready = 0;
+-        return;
++        return 0;
+     }
+     ID3D12CommandList* lists[] = {(ID3D12CommandList*)g.list};
+     ld_vbd_submit();   /* patch 2053 */
+@@ -3644,17 +3753,35 @@
+     ld_gm_note(v);   /* patch 2051 */
+     ld_rm_note_submit(v);   /* patch 2153 */
+     ld_smp_note_submit(v);   /* patch 2213 */
+-    const HRESULT signal_hr =
+-        g.queue->lpVtbl->Signal(g.queue, g.fence, v);
++    const HRESULT signal_hr = g.queue->lpVtbl->Signal(g.queue, g.fence, v);
+     if (FAILED(signal_hr)) {
+-        fprintf(stderr,
+-                "[d3d-fail] queue Signal hr=0x%08lX frame=%u\n",
+-                (unsigned long)signal_hr, g_ld_frames);
++        fprintf(stderr, "[d3d-fail] queue Signal%s hr=0x%08lX frame=%u\n",
++                sfx, (unsigned long)signal_hr, g_ld_frames);
+         ld_dump_dred("Signal", signal_hr);
+         g.ready = 0;
+-        return;
++        return 0;
+     }
+-    ld_rb_stamp(v);   /* patch 2027 */
++    ld_rb_stamp(v);   /* patch 2027: queued report copies complete with this fence */
++    *out_v = v;
++    return 1;
++}
++static void ld_flush_body(ld_flush_reason reason)
++{
++    g_ld_unsubmitted = 0;
++    if (g_rsx_s7p.on) rsx_s7p_barrier(&g_rsx_s7p, RSX_S7P_CLS_CHUNK, -1);   /* patch 2204: a full flush cuts the fill stream */
++    LDW_T0(submit_t0);
++    LDS_PUSH(s_sub, RSX_SB_SUBMIT);   /* patch 2188 */
++#if defined(YZ_PERF_PROFILE)
++    const LONGLONG flush_begin = ld_profile_qpc();
++    g_ld_profile.total.flush_reason[reason]++;
++    ld_profile_note_ring_highwater();
++#else
++    (void)reason;
++#endif
++    ld_oq_close();   /* patch 2025: a query must end in the list it began in */
++    u64 v;
++    if (!ld_submit_core("", &v)) return;   /* patch 2217 */
++    g_o5m.submit_flush++;
+     LDS_POP(s_sub);
+     LDW_ADD(RSX_PERF_W_SUBMIT_T, submit_t0);
+     if (g.fif_n > 1 && reason == LD_FLUSH_PRESENT) {
+@@ -3681,46 +3808,15 @@
+           g.list->lpVtbl->Reset(g.list, g.alloc, NULL); LD_SM_INVALIDATE(); ld_gt_begin();   /* patches 2045, 2052 */
+           ld_fx_add(LD_FX_LIST, fx); }
+         ld_fx_frame_end();
+-        g.upload_used = 0;
+-        if (g_rsx_s7p.on) rsx_s7p_ring_reset(&g_rsx_s7p);   /* patch 2204: ring cursor reset (frame slot) */
+-        g.vb_used = 0; g.ib_used = 0; g.cb_used = 0; g.ps_cb_used = 0; g_ld_cd_pcb_gen++; ld_cbr_invalidate(&g_ld_cbr); ld_cd_invalidate(&g_ld_cd);
+-        g.srv_ring_used = 0; g_srv_desc_gen++;   /* patch 2045: the memo's bases are reused */ g.smp_ring_used = 0;
++        ld_ring_reset(RR_SITE_PRESENT, rsx_rr_site_mask(RR_SITE_PRESENT));   /* patch 2217: every ring + s7p (2204) + cbr (2148) + cd/pcb gen (2216) + srv gen (2045) */
+         ld_smpk_reset();   /* patch 2214 */
+         ld_rb_drain();   /* patch 2027: frame N-1 is done */
+         return;
+     }
+     LD_FX_T0(fx_fence);   /* patch 2125 */
+-    if (g.fence->lpVtbl->GetCompletedValue(g.fence) < v) {
+-#if defined(YZ_PERF_PROFILE)
+-        const LONGLONG wait_begin = ld_profile_qpc();
+-#endif
+-        const HRESULT event_hr =
+-            g.fence->lpVtbl->SetEventOnCompletion(
+-                g.fence, v, g.fence_event);
+-        if (FAILED(event_hr)) {
+-            fprintf(stderr,
+-                    "[d3d-fail] fence SetEventOnCompletion "
+-                    "hr=0x%08lX frame=%u\n",
+-                    (unsigned long)event_hr, g_ld_frames);
+-            ld_dump_dred("SetEventOnCompletion", event_hr);
+-            g.ready = 0;
+-            return;
+-        }
+-        { const long long w0 = rsx_perf_now();
+-          LDS_PUSH(s_fw, reason == LD_FLUSH_READBACK ? RSX_SB_RBWAIT : RSX_SB_X_WAITO);   /* patch 2188 */
+-          WaitForSingleObject(g.fence_event, INFINITE);
+-          LDS_POP(s_fw);
+-          rsx_perf_add(RSX_PERF_GPUWAIT_T, rsx_perf_now() - w0);
+-          rsx_perf_add(RSX_PERF_WS_T0 + (reason == LD_FLUSH_READBACK ? 6 : 7), rsx_perf_now() - w0); rsx_perf_add(RSX_PERF_WS_N0 + (reason == LD_FLUSH_READBACK ? 6 : 7), 1);   /* patch 2211 */
+-          if (rsx_perf_walk_on())   /* patch 2029: which flushes wait */
+-              rsx_perf_add(reason == LD_FLUSH_READBACK ? RSX_PERF_W_WAIT_RB_T : RSX_PERF_W_WAIT_OTHER_T,
+-                           rsx_perf_now() - w0); }
+-#if defined(YZ_PERF_PROFILE)
+-        const u64 wait_ticks = (u64)(ld_profile_qpc() - wait_begin);
+-        g_ld_profile.total.fence_wait_qpc += wait_ticks;
+-        g_ld_profile.total.fence_reason_qpc[reason] += wait_ticks;
+-#endif
+-    }
++    if (!ld_wait_fence_ex(v, reason == LD_FLUSH_READBACK ? RSX_SB_RBWAIT : RSX_SB_X_WAITO,
++                          reason == LD_FLUSH_READBACK ? 6 : 7, 0, (int)reason))   /* patch 2217: the flush wait (non-strict) */
++        return;
+     ld_fx_add(LD_FX_FENCE, fx_fence);
+     { LD_FX_T0(fx); ld_drain_info_queue("flush"); ld_fx_add(LD_FX_INFO, fx); }
+     /* Dynamic guest textures can replace a cached D3D resource while an
+@@ -3742,7 +3838,7 @@
+     g.list->lpVtbl->Reset(g.list, g.alloc, NULL); LD_SM_INVALIDATE(); ld_gt_begin();   /* patches 2045, 2052 */
+     ld_fx_add(LD_FX_LIST, fx); }
+     if (reason == LD_FLUSH_PRESENT) ld_fx_frame_end();
+-    g.upload_used = 0;
++    ld_ring_reset(RR_SITE_FLUSH, rsx_rr_site_mask(RR_SITE_FLUSH));   /* patch 2217: the upload ring */
+     ld_rm_clear_slot(g.fr_cur);   /* patch 2153: the queue drained, no range is in use */
+     ld_rb_drain();   /* patch 2027 */
+ #if defined(YZ_PERF_PROFILE)
+@@ -3808,11 +3904,29 @@
+  * position that depends only on (lw, lh) and the bit's index, never on the other coordinate, so
+  * morton_index(x, y) == morton_index(x, 0) | morton_index(0, y). The per-texel loop (one iteration per address bit,
+  * 16 for a 256x256 level) becomes one OR; the tables are built per level from morton_index itself. Walker only. */
+-static u32 g_ld_mx[4096], g_ld_my[4096];
++/* Patch 2217: the walker's per-thread scratch in one struct, reached through ld_scr(). Today there is one walker
++ * thread and one instance (g_ld_scr0); a later split of the walker (W6/W7) gives each thread its own and changes only ld_scr().
++ * Holds: the morton tables (2046), what the last decode made (2046 raw ARGB), the decode mip-level arena (2217, rsx_tex_arena.h,
++ * replaces a malloc/free pair per level), the vertex-cache key (2092) and get_pso's HLSL buffers.
++ * Not (yet) here: the draw context `dc` (313 uses) and the 2039 keycap kind/signature of the last decode (g_ld_kc_kind/_sig: patches
++ * 4012/4013 edit those lines after this one); both move when a second walker thread needs them. */
++#include "rsx_tex_arena.h"
++#define LD_VC_KEY_MAX 1200u   /* patch 2092 (was defined at the vertex cache) */
++struct ld_scratch {
++    u32 mx[4096], my[4096];          /* patch 2046: ld_morton_tables */
++    u32 tex_raw;                     /* patch 2046: 1 = the last decode made raw A,R,G,B bytes */
++    rsx_tex_arena tex_lv;            /* patch 2217: decoded mip levels of the texture being made */
++    u32 vc_key[LD_VC_KEY_MAX];       /* patch 2092: the draw's vertex-cache key */
++    char vs_hlsl[256 * 1024];        /* get_pso */
++    char ps_hlsl[256 * 1024];
++};
++static struct ld_scratch g_ld_scr0;
++static inline struct ld_scratch* ld_scr(void) { return &g_ld_scr0; }
+ static void ld_morton_tables(u32 mw, u32 mh, u32 lw, u32 lh)
+ {
+-    for (u32 x = 0; x < mw && x < 4096u; x++) g_ld_mx[x] = morton_index(x, 0, lw, lh);
+-    for (u32 y = 0; y < mh && y < 4096u; y++) g_ld_my[y] = morton_index(0, y, lw, lh);
++    struct ld_scratch* scr = ld_scr();
++    for (u32 x = 0; x < mw && x < 4096u; x++) scr->mx[x] = morton_index(x, 0, lw, lh);
++    for (u32 y = 0; y < mh && y < 4096u; y++) scr->my[y] = morton_index(0, y, lw, lh);
+ }
+ /* Patch 2011: swizzled 3D textures interleave x, y and z bits in that order
+  * while each axis still has bits left (the 2D order extended by one axis).
+@@ -3952,7 +4066,7 @@
+ static unsigned long long g_ld_b8_direct_n;   /* patch 2036 */
+ static unsigned long long g_ld_argb_direct_n;   /* patch 2046 */
+ static unsigned long long g_ld_tex_evict_n, g_ld_tex_recycle_n;   /* patch 2075: per [tex-hash] window */
+-static u32 g_ld_tex_raw;   /* patch 2046: what the last decode_guest_texture made (1 = raw A,R,G,B bytes) */
++/* patch 2217: the raw-ARGB flag moved to struct ld_scratch (tex_raw) */
+ static int ld_tex_inplace_on(void)
+ {
+     static int on = -1;
+@@ -4242,6 +4356,35 @@
+ static u32 g_ld_td_prev[2][LD_TD_WORDS];        /* pages written during the previous frame (walker) */
+ static u32 g_ld_pg_stamp[2][LD_TD_WORDS * 32u];  /* patch 2047: per 64 KB page, 1 + the last frame a tracked write hit it */
+ static void ld_vc_stat_print(void);              /* patch 2047 */
++/* Patch 2217: [o5-motion] every 256 flips under RSX_PERF: ring resets per site (they double as the W0 "flushes/seals per flip by
++ * reason" probe), submits and blocking fence waits per path, the decode-level arena (reuse/grow/high-water) and the two cache-storage
++ * mallocs left as they were (vertex-cache key, device-fill source snapshot). Counts are per window (since the previous line); the
++ * first call only takes the baselines and prints nothing, so no line carries the totals from process start or a zero window. */
++static void ld_o5m_print(void)
++{
++    static unsigned long long p_rr[RR_SITE_N], p_sf, p_sc, p_ws, p_wf, p_tr, p_tg, p_vk, p_vs;
++    static long long t0, tl; static u32 fl;
++    const long long now = rsx_perf_now();
++    LARGE_INTEGER qf; QueryPerformanceFrequency(&qf);
++    const double tps = (double)(qf.QuadPart ? qf.QuadPart : 1);
++    const int first = !t0;
++    if (first) { t0 = now; tl = now; fl = g_ld_frames; }
++    const u32 flips = g_ld_frames - fl;
++    const rsx_tex_arena* a = &ld_scr()->tex_lv;
++    unsigned long long d[RR_SITE_N];
++    for (int i = 0; i < RR_SITE_N; i++) { d[i] = g_rr_n[i] - p_rr[i]; p_rr[i] = g_rr_n[i]; }
++    if (!first)
++    fprintf(stderr, "[o5-motion] t=%.0fs win=%.1fs flips=%u rr_present=%llu rr_flush=%llu rr_pscb=%llu rr_movie=%llu rr_vtx=%llu"
++                    " rr_vcb=%llu rr_desc=%llu rr_frame=%llu submit_flush=%llu submit_chunk=%llu wait_strict=%llu wait_flush=%llu"
++                    " texlv_reuse=%llu texlv_grow=%llu texlv_hw_MB=%.1f vckey_malloc=%llu vdsrc_malloc=%llu\n",
++            (double)(now - t0) / tps, (double)(now - tl) / tps, flips,
++            d[RR_SITE_PRESENT], d[RR_SITE_FLUSH], d[RR_SITE_PSCB], d[RR_SITE_MOVIE], d[RR_SITE_VTX], d[RR_SITE_VCB], d[RR_SITE_DESC],
++            d[RR_SITE_FRAME], g_o5m.submit_flush - p_sf, g_o5m.submit_chunk - p_sc, g_o5m.wait_strict - p_ws, g_o5m.wait_flush - p_wf,
++            a->reuse - p_tr, a->grow - p_tg, (double)a->hw / 1048576.0, g_o5m.vc_allocs - p_vk, g_o5m.vdsrc_malloc - p_vs);
++    p_sf = g_o5m.submit_flush; p_sc = g_o5m.submit_chunk; p_ws = g_o5m.wait_strict; p_wf = g_o5m.wait_flush;
++    p_tr = a->reuse; p_tg = a->grow; p_vk = g_o5m.vc_allocs; p_vs = g_o5m.vdsrc_malloc;
++    tl = now; fl = g_ld_frames;
++}
+ static void ld_apso_stat_print(void);            /* patch 2048 */
+ static void ld_pso_cover_print(const char* when);   /* patch 2187 (RSX_ATTRIB=1) */
+ static void ld_pkm_print(const char* when);   /* patch 2215 (KZ3_PSO_KEYMEMO) */
+@@ -4629,6 +4772,7 @@
+         rsx_vd_reclaim(&g_vd.a, done); rsx_vd_reclaim(&g_vd.sa, done);
+     }
+     if (rsx_perf_enabled() && (g_ld_frames % 256u) == 255u) ld_vc_stat_print();   /* patch 2047 */
++    if (rsx_perf_enabled() && (g_ld_frames % 256u) == 255u) ld_o5m_print();   /* patch 2217 */
+     if ((g_ld_frames % 256u) == 255u) { ld_apso_stat_print(); ld_pso_cover_print("frame"); ld_pkm_print("frame"); }   /* patch 2048 (prints only once builds ran); 2187; 2215 */
+     if (rsx_perf_enabled() && (g_ld_frames % 256u) == 255u) {
+         fprintf(stderr, "[tex-hash] span=%d big=%u frame=%u hashes=%llu skipped=%llu bytes=%.1fMB changes=%llu tracked=%llu"
+@@ -5025,7 +5169,7 @@
+     const u8* src = span ? guest_ptr(t->location, t->offset, span) : NULL;
+     if (!src) return NULL;
+     const u32 pitch = (linear && t->pitch) ? t->pitch : w * texel_size;
+-    u8* rgba = (u8*)malloc((size_t)w * h * d * 4);
++    u8* rgba = (u8*)rsx_ta_alloc(&ld_scr()->tex_lv, (size_t)w * h * d * 4);   /* patch 2217 */
+     if (!rgba) return NULL;
+     const u32 lw = log2_u32(w), lh = log2_u32(h), ld = log2_u32(d);
+     for (u32 z = 0; z < d; z++)
+@@ -5036,8 +5180,7 @@
+                     : src + (size_t)morton_index3(x, y, z, lw, lh, ld) * texel_size;
+                 decode_texel(base_fmt, pixel, remap, rgba + (((size_t)z * h + y) * w + x) * 4);
+             }
+-    ID3D12Resource* tex = create_texture_3d(rgba, w, h, d);
+-    free(rgba);
++    ID3D12Resource* tex = create_texture_3d(rgba, w, h, d);   /* copies rgba before it returns; the arena keeps the block */
+     { static u32 n_log = 0;
+       if (n_log++ < 8)
+           fprintf(stderr, "[tex3d] src=%u:0x%08X fmt=0x%02X %ux%ux%u pitch=%u %s -> %s\n",
+@@ -5088,7 +5231,7 @@
+         u32 mw = w, mh = h, off = 0;
+         for (u32 m = 0; m < n_mips; m++) {
+             const u32 pitch = (m == 0 && linear && t->pitch) ? t->pitch : mw * texel;
+-            buf[n] = (u8*)malloc((size_t)mw * mh * texel);
++            buf[n] = (u8*)rsx_ta_alloc(&ld_scr()->tex_lv, (size_t)mw * mh * texel);   /* patch 2217 */
+             if (!buf[n]) { oom = 1; break; }
+             const u32 lw = log2_u32(mw), lh = log2_u32(mh);
+             const u8* level_src = src + (size_t)face * face_span + off;
+@@ -5097,7 +5240,7 @@
+                 for (u32 x = 0; x < mw; x++) {
+                     const u8* px = linear
+                         ? level_src + (size_t)y * pitch + (size_t)x * texel
+-                        : level_src + (size_t)(g_ld_mx[x] | g_ld_my[y]) * texel;
++                        : level_src + (size_t)(ld_scr()->mx[x] | ld_scr()->my[y]) * texel;
+                     u8* d = buf[n] + ((size_t)y * mw + x) * texel;
+                     for (u32 k = 0; k < texel; k += 2) { d[k] = px[k + 1]; d[k + 1] = px[k]; }
+                 }
+@@ -5112,8 +5255,7 @@
+     ID3D12Resource* res = NULL;
+     if (!oom)
+         res = faces == 6 ? create_texture_cube(dxgi, lv, n_mips)
+-                         : create_texture_mipped(dxgi, lv, n);
+-    for (u32 i = 0; i < n; i++) free(buf[i]);
++                         : create_texture_mipped(dxgi, lv, n);   /* both copy the levels; the arena keeps them (2217) */
+     return res;
+ }
+ 
+@@ -5198,7 +5340,8 @@
+     const u32 base_fmt = t->format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM;
+     const int linear = (t->format & TEX_FMT_LINEAR) != 0;
+     const u32 w = t->width, h = t->height;
+-    g_ld_tex_raw = 0;
++    ld_scr()->tex_raw = 0;
++    rsx_ta_reset(&ld_scr()->tex_lv);   /* patch 2217: the previous decode's levels were copied into the upload ring */
+     if (t->dimension == 3)
+         return decode_guest_texture_3d(t, remap, base_fmt, linear);
+     if (!w || !h || w > 4096 || h > 4096 || t->dimension != 2)
+@@ -5225,14 +5368,13 @@
+             if (src) {
+                 u8* tmp = NULL;
+                 if (pitch != w) {
+-                    tmp = (u8*)malloc((size_t)w * h);
++                    tmp = (u8*)rsx_ta_alloc(&ld_scr()->tex_lv, (size_t)w * h);   /* patch 2217 */
+                     if (!tmp) return NULL;
+                     for (u32 y = 0; y < h; y++) memcpy(tmp + (size_t)y * w, src + (size_t)y * pitch, w);
+                 }
+                 tex_level_t lv;
+                 lv.w = w; lv.h = h; lv.data = tmp ? tmp : src; lv.row_bytes = w; lv.rows = h;
+                 ID3D12Resource* r = create_texture_mipped(DXGI_FORMAT_R8_UNORM, &lv, 1);
+-                free(tmp);
+                 g_ld_b8_direct_n++;
+                 return r;
+             }
+@@ -5246,16 +5388,15 @@
+             if (src) {
+                 u8* tmp = NULL;
+                 if (pitch != w * 4u) {
+-                    tmp = (u8*)malloc((size_t)w * h * 4u);
++                    tmp = (u8*)rsx_ta_alloc(&ld_scr()->tex_lv, (size_t)w * h * 4u);   /* patch 2217 */
+                     if (!tmp) return NULL;
+                     for (u32 y = 0; y < h; y++) memcpy(tmp + (size_t)y * w * 4u, src + (size_t)y * pitch, (size_t)w * 4u);
+                 }
+                 tex_level_t lv;
+                 lv.w = w; lv.h = h; lv.data = tmp ? tmp : src; lv.row_bytes = w * 4u; lv.rows = h;
+                 ID3D12Resource* r = create_texture_mipped(DXGI_FORMAT_R8G8B8A8_UNORM, &lv, 1);
+-                free(tmp);
+                 g_ld_argb_direct_n++;
+-                g_ld_tex_raw = 1;
++                ld_scr()->tex_raw = 1;
+                 return r;
+             }
+         }
+@@ -5368,7 +5509,7 @@
+             for (u32 mip = 0; mip < n_mips; mip++) {
+                 const u32 pitch = (mip == 0 && linear && t->pitch)
+                     ? t->pitch : mw * texel_size;
+-                rgba[level] = (u8*)malloc((size_t)mw * mh * 4);
++                rgba[level] = (u8*)rsx_ta_alloc(&ld_scr()->tex_lv, (size_t)mw * mh * 4);   /* patch 2217 */
+                 if (!rgba[level]) {
+                     oom = 1;
+                     break;
+@@ -5383,7 +5524,7 @@
+                             ? level_src + (size_t)y * pitch +
+                                 (size_t)x * texel_size
+                             : level_src +
+-                                (size_t)(g_ld_mx[x] | g_ld_my[y]) *
++                                (size_t)(ld_scr()->mx[x] | ld_scr()->my[y]) *
+                                     texel_size;
+                         decode_texel(
+                             base_fmt, pixel, remap,
+@@ -5404,8 +5545,7 @@
+         ID3D12Resource* resource = (!oom && level == 6 * n_mips)
+             ? create_texture_cube(
+                 DXGI_FORMAT_R8G8B8A8_UNORM, cube_levels, n_mips)
+-            : NULL;
+-        for (u32 i = 0; i < level; i++) free(rgba[i]);
++            : NULL;   /* create_texture_cube copies the levels; the arena keeps them (2217) */
+         return resource;
+     }
+ 
+@@ -5416,7 +5556,7 @@
+     for (u32 m = 0; m < n_mips; m++) {
+         const u32 pitch = (m == 0 && linear && t->pitch)
+             ? t->pitch : mw * texel_size;
+-        rgba[n] = (u8*)malloc((size_t)mw * mh * 4);
++        rgba[n] = (u8*)rsx_ta_alloc(&ld_scr()->tex_lv, (size_t)mw * mh * 4);   /* patch 2217 */
+         if (!rgba[n]) { oom = 1; break; }
+         const u32 lw = log2_u32(mw), lh = log2_u32(mh);
+         const u8* level_src = src + off;
+@@ -5444,7 +5584,7 @@
+             for (u32 x = 0; x < mw; x++) {
+                 const u8* pixel = linear
+                     ? level_src + (size_t)y * pitch + (size_t)x * texel_size
+-                    : level_src + (size_t)(g_ld_mx[x] | g_ld_my[y]) * texel_size;
++                    : level_src + (size_t)(ld_scr()->mx[x] | ld_scr()->my[y]) * texel_size;
+                 decode_texel(base_fmt, pixel, remap,
+                              rgba[n] + ((size_t)y * mw + x) * 4);
+             }
+@@ -5502,8 +5642,7 @@
+         mh = mh > 1 ? mh >> 1 : 1;
+     }
+     ID3D12Resource* resource = (!oom && n)
+-        ? create_texture_mipped(DXGI_FORMAT_R8G8B8A8_UNORM, levels, n) : NULL;
+-    for (u32 m = 0; m < n; m++) free(rgba[m]);
++        ? create_texture_mipped(DXGI_FORMAT_R8G8B8A8_UNORM, levels, n) : NULL;   /* copies the levels; the arena keeps them (2217) */
+     return resource;
+ }
+ 
+@@ -5681,9 +5820,7 @@
+     const int zi = zdepth_index_at(t->location, t->offset);
+     if (t->dimension != 2 || t->cubemap || zi < 0)
+         return ZALIAS_NONE;
+-    static int off = -1;
+-    if (off < 0) off = getenv("LD_NO_ZALIAS") ? 1 : 0;   /* A/B switch */
+-    if (off) return ZALIAS_NONE;
++    if (g_ld_cfg.no_zalias) return ZALIAS_NONE;   /* A/B switch (patch 2217: read at init) */
+     if (base == TEX_FMT_X16) return ZALIAS_VALUE;
+     /* The byte rebuild is the Z24S8 layout; a Z16 zeta read as A8R8G8B8 (one
+      * 640x360 bind in the capture) packs two depths per texel: not handled. */
+@@ -5706,8 +5843,7 @@
+     u32 cg = 0; int ci = -1;
+     if (cg_out) *cg_out = 0;
+     if (ci_out) *ci_out = -1;
+-    static int aoff = -1;
+-    if (aoff < 0) aoff = getenv("LD_NO_ZETA_ARGB_PREFER") ? 1 : 0;   /* patch 2044: colour alias first */
++    const int aoff = g_ld_cfg.no_zeta_argb_prefer;   /* patch 2044: colour alias first (2217: read at init) */
+     const int zi = zdepth_index_at(t->location, t->offset);
+     if (aoff || zi < 0) return 0;
+     for (u32 i = 0; i < g.n_surfaces; i++)
+@@ -6292,9 +6428,7 @@
+     if (__builtin_expect(g_rsx_lpb.on, 0) && ld_lpb_block(t)) ld_lpb_bind(t);   /* patch 2208 */
+     if (g_rsx_o0.on) rsx_o0_tex_bind(&g_rsx_o0, t->location ? 1u : 0u, t->offset);   /* patch 2188 */
+     const u32 remap = t->remap & 0xFFFF;
+-    static int refresh_enabled = -1;
+-    if (refresh_enabled < 0)
+-        refresh_enabled = getenv("RSX_NO_TEX_REFRESH") ? 0 : 1;
++    const int refresh_enabled = g_ld_cfg.tex_refresh;   /* patch 2217: read at init */
+     {
+         texcache_t* entry = &g.textures[i];
+         if (entry->kc_kind && entry->tex &&
+@@ -6349,8 +6483,7 @@
+              * guest thread is writing this texture right now -- i.e. we are
+              * decoding a half-written image. Pure observation; it changes
+              * nothing. Counts per source so one torn texture is attributable. */
+-            { static int race = -1;
+-              if (race < 0) race = getenv("LD_TEX_RACE") ? 1 : 0;
++            { const int race = g_ld_cfg.tex_race;   /* patch 2217 */
+               if (race && readable) {
+                   int r2 = 0;
+                   const u64 again = texture_content_hash(t, &r2);
+@@ -6374,8 +6507,7 @@
+              * things produce that, and they need different fixes: the texture
+              * is rarely BOUND, the span is unreadable so `readable` is 0, or
+              * the hash genuinely does not change. Count all three. */
+-            { static int fbd = -1;
+-              if (fbd < 0) fbd = getenv("LD_FBDBG") ? 1 : 0;
++            { const int fbd = g_ld_cfg.fbdbg;   /* patch 2217 */
+               if (fbd && t->location == 1u && t->offset == 0x400000u) {
+                   static unsigned long long checks = 0, unread = 0, changed = 0;
+                   checks++;
+@@ -6394,8 +6526,7 @@
+                 g_ld_sf_flag = 0;
+                 if (readable && hash != entry->content_hash) {
+                     g_ld_sf_st.changed++;
+-                    static int sf_log = -1; static u32 sf_logged;
+-                    if (sf_log < 0) { const char* e = getenv("RSX_TEX_SAMEF_LOG"); sf_log = e && *e && *e != '0'; }
++                    const int sf_log = g_ld_cfg.sf_log; static u32 sf_logged;   /* patch 2217 */
+                     if (sf_log && sf_logged < 400u) {   /* patch 2138: which texture, for the evidence frame pair */
+                         sf_logged++;
+                         fprintf(stderr, "[tex-samef-bind] frame=%u loc=%u off=0x%08X fmt=0x%02X %ux%u pitch=%u span=%u remap=0x%04X cube=%u dim=%u\n",
+@@ -6414,7 +6545,7 @@
+                 g_ld_tex_reuse = NULL;
+                 ld_redecode_note(0, t, entry->span, rd_t0 ? rsx_perf_now() - rd_t0 : 0);   /* patch 2045 diagnostic */
+                 if (replacement) { entry->kc_kind = g_ld_kc_kind; entry->kc_sig = g_ld_kc_sig ^ ld_kc_l1_sig(g_ld_frames); }   /* 2039, 2117 */
+-                if (replacement) entry->raw_argb = g_ld_tex_raw;   /* patch 2046 (constant per format in practice) */
++                if (replacement) entry->raw_argb = ld_scr()->tex_raw;   /* patch 2046 (constant per format in practice) */
+                 if (__builtin_expect(g_rsx_lpb.on, 0) && replacement && ld_lpb_block(t)) rsx_lpb_redecode(&g_rsx_lpb, t->offset, replacement == entry->tex);   /* patch 2208 */
+                 if (replacement && replacement == entry->tex) {
+                     entry->content_hash = hash;   /* same resource, same SRV: nothing to rewrite or retire */
+@@ -6522,7 +6653,7 @@
+     ld_redecode_note(2, t, replacement.span, nw_t0 ? rsx_perf_now() - nw_t0 : 0);   /* patch 2045 diagnostic: new entries */
+     replacement.kc_kind = g_ld_kc_kind;   /* patch 2039 */
+     replacement.kc_sig = g_ld_kc_sig ^ ld_kc_l1_sig(g_ld_frames);   /* patch 2117 */
+-    replacement.raw_argb = g_ld_tex_raw;   /* patch 2046 */
++    replacement.raw_argb = ld_scr()->tex_raw;   /* patch 2046 */
+     if (replacement.tex) {
+         texcache_t* entry = &g.textures[index];
+         if (__builtin_expect(g_rsx_lpb.on, 0) && ld_lpb_block(t)) rsx_lpb_new(&g_rsx_lpb, t->offset, replacement.span, evicted && replacement.tex == evicted);   /* patch 2208 */
+@@ -10691,9 +10822,7 @@
+  * Live-draw ignores both (probe: the menu is brighter/yellower than RPCS3). */
+ static void ld_gamma_log(u32 unit, const rsx_dsp_texture* t)
+ {
+-    static int on = -1;
+-    if (on < 0) on = getenv("LD_GAMMA_LOG") ? 1 : 0;
+-    if (!on) return;
++    if (!g_ld_cfg.gamma_log) return;   /* patch 2217: read at init */
+     static u32 seen[256]; static u32 nseen; static u32 last_packer = ~0u, last_surf = ~0u;
+     static unsigned long long draws, gdraws;
+     const u32 packer = rsx_dsp_reg(&g.rsx, 0x1FBC), surf = rsx_dsp_reg(&g.rsx, 0x208);
+@@ -11038,9 +11167,7 @@
+      * (one level session: 1,281 PSOs from 248 programs, 869 pixel-shader sources), so keys and shader blobs
+      * from an earlier session rarely matched (release pass 17: 54 of 4,933 stored keys used).
+      * LD_PSO_ALL_UNITS=1 restores the old key (all units). */
+-    static int all_units = -1;
+-    if (all_units < 0) { const char* e = getenv("LD_PSO_ALL_UNITS"); all_units = (e && e[0] == '1') ? 1 : 0;
+-                         fprintf(stderr, "[pso-key] %s\n", all_units ? "all texture units (LD_PSO_ALL_UNITS=1)" : "sampled units only"); }
++    const int all_units = g_ld_cfg.pso_all_units;   /* patch 2217: read (and logged) at init */
+     const u32 fp_units = all_units ? 0xFFFFu : pf ? rsx_pm_fp_units(pm, pf, fp_uc) : rsx_fp_texture_unit_mask(fp_uc, fp_size);
+     g_ld_fp_units_cur = fp_units;   /* patch 2045: the texture loop binds only these units */
+ 
+@@ -11050,15 +11177,13 @@
+      * fold the deciding bit into the cache key so a program reused under a
+      * different export mode gets its own PSO. Kill-switch RSX_FP_CTRL_AUTO=1
+      * restores the old heuristic for the A/B. */
+-    static int ctrl_auto = -1;
+-    if (ctrl_auto < 0) ctrl_auto = getenv("RSX_FP_CTRL_AUTO") ? 1 : 0;
++    const int ctrl_auto = g_ld_cfg.ctrl_auto;   /* patch 2217 */
+     const u32 fp_ctrl = ctrl_auto ? RSX_FP_CTRL_AUTO : rsx_dsp_shader_control(&g.rsx);
+     u32 cube_mask = 0;
+     /* Patch 2009: per-unit texture gamma (R/G/B bits of TEXTURE_ADDRESS
+      * [22:20]); the sRGB decode is baked into the HLSL, so it is part of the
+      * PSO key. LD_NO_GAMMA=1 turns it off for an A/B. */
+-    static int no_gamma = -1;
+-    if (no_gamma < 0) no_gamma = getenv("LD_NO_GAMMA") ? 1 : 0;
++    const int no_gamma = g_ld_cfg.no_gamma;   /* patch 2217 */
+     u64 gamma_mask = 0;
+     u32 shadow_mask = 0, argb_mask = 0;          /* patch 2011 */
+     u8 shadow_zfunc[16] = {0};
+@@ -11082,15 +11207,13 @@
+             zalias != ZALIAS_SHADOW && zalias != ZALIAS_ARGB) {
+             /* LD_GAMMA_NO_SURF=1 (diagnostic A/B): no decode on units that
+              * sample a render surface (same location + offset). */
+-            static int no_surf = -1;
+-            if (no_surf < 0) no_surf = getenv("LD_GAMMA_NO_SURF") ? 1 : 0;
++            const int no_surf = g_ld_cfg.gamma_no_surf;   /* patch 2217 */
+             int is_surf = 0;
+             for (u32 si = 0; si < g.n_surfaces; si++)
+                 if (g.surfaces[si].location == texture.location &&
+                     g.surfaces[si].offset == texture.offset) { is_surf = 1; break; }
+             { static u32 n_log = 0;
+-              static int gamma_log = -1;   /* patch 2029: getenv once, not per draw and unit */
+-              if (gamma_log < 0) gamma_log = getenv("LD_GAMMA_LOG") ? 1 : 0;
++              const int gamma_log = g_ld_cfg.gamma_log;   /* patch 2029: getenv once (2217: at init) */
+               if (gamma_log && n_log < 24 && is_surf) {
+                   n_log++;
+                   fprintf(stderr, "[gamma] unit %u samples a render surface (0x%08x fmt 0x%02x %ux%u)\n",
+@@ -11213,9 +11336,7 @@
+     }
+     const u32 vtex_mask = vertex_texture_mask();
+     /* Patch 2055 (PR #304): SET_SHADER_PACKER output sRGB, default on, LD_SRGB_OUT=0 off. Part of the PSO key (baked in the HLSL). */
+-    static int srgb_sw = -1;
+-    if (srgb_sw < 0) { const char* e = getenv("LD_SRGB_OUT"); srgb_sw = (e && e[0] == '0') ? 0 : 1;
+-                       fprintf(stderr, "[srgb-out] %s (LD_SRGB_OUT)\n", srgb_sw ? "on" : "off"); }
++    const int srgb_sw = g_ld_cfg.srgb_out;   /* patch 2217: read (and logged) at init */
+     const u32 srgb_out = srgb_sw && rsx_fp_srgb_output_enabled(rsx_dsp_reg(&g.rsx, 0x1FEC), fp_ctrl,
+                                                                rsx_dsp_reg(&g.rsx, 0x0208) & 0x1Fu);
+     const u32 txl_mask = pv ? pv->txl : vp_txl_unit_mask(vp_uc, vp_instrs);
+@@ -11407,14 +11528,14 @@
+     }
+     const LONGLONG pst_m0 = ld_pstat_on() ? (ld_pstat_flush_if_new_minute(), ld_pstat_qpc()) : 0;   /* patch 2030 */
+ 
+-    static char vs_hlsl[256 * 1024];
+-    static char ps_hlsl[256 * 1024];
++    char* const vs_hlsl = ld_scr()->vs_hlsl;   /* patch 2217: walker scratch (were function statics) */
++    char* const ps_hlsl = ld_scr()->ps_hlsl;
+     ID3D12PipelineState* pso = NULL;
+ #if defined(YZ_PERF_PROFILE)
+     const LONGLONG decompile_begin = ld_profile_qpc();
+ #endif
+     int vi, fi;
+-    ld_xlate(&xi, vs_hlsl, sizeof(vs_hlsl), ps_hlsl, sizeof(ps_hlsl), &vi, &fi);   /* patch 2071: shared with the prewarm */
++    ld_xlate(&xi, vs_hlsl, sizeof(ld_scr()->vs_hlsl), ps_hlsl, sizeof(ld_scr()->ps_hlsl), &vi, &fi);   /* patch 2071: shared with the prewarm */
+     if (g_ld_cd_mode == 2 && vi > 0 && g_ld_current_pso.cmask_ok)   /* patch 2216 verify: the used set this draw fills */
+         ld_cd_hlsl_note(vs_hlsl, g_ld_current_pso.cmask, key, "get_pso");
+     /* patch 2100: [vp-feat] makes the VP flow cases PR #485 fixes measurable. A failed translation stores a NULL
+@@ -11449,11 +11570,9 @@
+      * all channels, blend off, cull off). Two possibilities remain and they need
+      * opposite fixes: the draws reach the GPU and the SAMPLED DATA is black, or
+      * they never reach it and the accounting is wrong. Green separates them. */
+-    { static int fg = -1;
++    { const int fg = g_ld_cfg.force_green;   /* patch 2217: read at init */
+       /* LD_FORCE_GREEN=<pso key hex> limits it to one PSO. */
+-      static u64 gk = 0;
+-      if (fg < 0) { const char* e = getenv("LD_FORCE_GREEN"); fg = e ? 1 : 0;
+-                    gk = e ? _strtoui64(e, 0, 16) : 0; if (gk == 1) gk = 0; }
++      const u64 gk = g_ld_cfg.force_green_key;
+       if (fg && fi > 0 && (!gk || gk == live_legacy_pso_key())) {
+           /* The emulated alpha test discards before the return, so replacing
+            * only the return still showed nothing for a failing alpha. */
+@@ -11467,7 +11586,7 @@
+                   const size_t rl = sizeof(rep) - 1;
+                   const size_t old = (size_t)(semi + 1 - r);
+                   const size_t used = strlen(ps_hlsl);
+-                  if (used - old + rl + 1 <= sizeof(ps_hlsl)) {
++                  if (used - old + rl + 1 <= sizeof(ld_scr()->ps_hlsl)) {
+                       memmove(r + rl, semi + 1, used - (size_t)(semi + 1 - ps_hlsl) + 1);
+                       memcpy(r, rep, rl);
+                   }
+@@ -11477,17 +11596,14 @@
+     /* LD_FORCE_COL0=1: every vertex program outputs white COLOR0 -- separates
+      * "the VS computes a wrong colour" from everything downstream of it. */
+     /* LD_FORCE_COL0=<pso key hex> limits it to one PSO. */
+-    { static int fc = -1; static u64 fk = 0;
+-      if (fc < 0) { const char* e = getenv("LD_FORCE_COL0"); fc = e ? 1 : 0;
+-                    fk = e ? _strtoui64(e, 0, 16) : 0; if (fk == 1) fk = 0; }
++    { const int fc = g_ld_cfg.force_col0; const u64 fk = g_ld_cfg.force_col0_key;   /* patch 2217 */
+       char* c0 = fc && vi > 0 && (!fk || fk == live_legacy_pso_key())
+                  ? strstr(vs_hlsl, "Out.col0 = o[1];") : NULL;
+       if (c0) memcpy(c0, "Out.col0=1+0*_p;", 16); }   /* same length, in place */
+-    if (vi > 0 && ld_gc_enabled() && !ld_gc_patch_vs(vs_hlsl, sizeof vs_hlsl))   /* patch 2024 */
++    if (vi > 0 && ld_gc_enabled() && !ld_gc_patch_vs(vs_hlsl, sizeof ld_scr()->vs_hlsl))   /* patch 2024 */
+         g_gc_nopatch++;
+     /* LD_HLSL_DUMP=<dir>: files named by the PSO key the draw CSV prints. */
+-    { static const char* hd = (const char*)-1;
+-      if (hd == (const char*)-1) hd = getenv("LD_HLSL_DUMP");
++    { const char* hd = g_ld_cfg.hlsl_dump;   /* patch 2217 */
+       if (hd) {
+         char fn[MAX_PATH]; FILE* f;
+         snprintf(fn, sizeof fn, "%s/hlsl_%016llx.vs.txt", hd, (unsigned long long)live_legacy_pso_key());
+@@ -11587,7 +11703,7 @@
+             if (!g.ready)
+                 return 0;
+         }
+-        g.ps_cb_used = 0; g_ld_cd_pcb_gen++;
++        ld_ring_reset(RR_SITE_PSCB, rsx_rr_site_mask(RR_SITE_PSCB));   /* patch 2217; 2216: + pcb gen */
+         plan = rsx_fp_constant_ring_plan(
+             g.ps_cb_used, PS_CB_RING_BYTES, data_bytes,
+             &offset, &allocation_bytes);
+@@ -12190,7 +12306,7 @@
+     }
+     return g_vc_slots;
+ }
+-#define LD_VC_KEY_MAX 1200u
++/* LD_VC_KEY_MAX: with struct ld_scratch (patch 2217) */
+ #define LD_VC_SPANS 17u
+ typedef rsx_vd_span ld_vc_span;   /* patch 2092: the sampled hash moved to ld_vc_entry.sh */
+ typedef struct {
+@@ -12212,7 +12328,7 @@
+     u32 dev_off, dev_len, dev_vb;   /* patch 2092: block in the device arena (dev_len 0 = none); ib at +dev_vb */
+ } ld_vc_entry;
+ static ld_vc_entry* g_vc;
+-static u32 g_vc_key[LD_VC_KEY_MAX];
++/* patch 2217: the vertex-cache key moved to struct ld_scratch (vc_key) */
+ static u64 g_vc_bytes;
+ static struct { u64 draws, hits, hit_verts, miss_verts, seen, filled, inval_tracked, inval_sample, inel_main,
+                 inel_main_verts, inel_inline, inel_other, inel_other_verts, nostore, full, dyn_skip,
+@@ -12273,13 +12389,13 @@
+     return b;
+ }
+ 
+-/* The draw's fetch key into g_vc_key; 0 = not cacheable (inline vertices, too many batches). */
++/* The draw's fetch key into ld_scr()->vc_key (was g_vc_key); 0 = not cacheable (inline vertices, too many batches). */
+ static u32 ld_vc_key(u32 prim, const rsx_vertex_layout_plan* layout)
+ {
+     if (dc.inl || dc.inl_bytes) { g_vc_st.inel_inline++; return 0; }
+     if (2u * (dc.n_arr + dc.n_idx) + 16u * 10u + 32u > LD_VC_KEY_MAX) { g_vc_st.inel_other++; return 0; }
+     u32 n = 0;
+-    u32* k = g_vc_key;
++    u32* k = ld_scr()->vc_key;
+     k[n++] = 0x2047u; k[n++] = prim; k[n++] = layout->mask; k[n++] = layout->stride; k[n++] = layout->count;
+     k[n++] = rsx_dsp_vertex_data_base_offset(&g.rsx);
+     k[n++] = rsx_dsp_vertex_data_base_index(&g.rsx);
+@@ -12359,7 +12475,7 @@
+ static const u8* ld_vc_ptr_cb(void* ctx, const rsx_vd_span* sp) { (void)ctx; return (const u8*)guest_ptr(sp->loc, sp->off, sp->len); }
+ static void ld_vd_free_block(ld_vc_entry* e);   /* patch 2092 */
+ 
+-/* Patch 2093: classify a new key (g_vc_key[0..n), full hash h). Diagnostic only (LD_VTX_DEV_PROF=1). */
++/* Patch 2093: classify a new key (ld_scr()->vc_key[0..n), full hash h). Diagnostic only (LD_VTX_DEV_PROF=1). */
+ static void ld_ks_new_key(u64 h, u32 n)
+ {
+     if (!g_ks_full) {
+@@ -12381,7 +12497,7 @@
+     }
+     g_ks.nk_idx_cnt += cnt;
+     if (ia.location == 1u) g_ks.nk_main_idx++;
+-    const u64 vh = fnv1a(g_vc_key, g_vc_vkn * 4u, 0x2093ull);
++    const u64 vh = fnv1a(ld_scr()->vc_key, g_vc_vkn * 4u, 0x2093ull);
+     const u64 vih = vh ^ (ih * 0x9E3779B97F4A7C15ull);
+     const int vs = ld_ks_test_set(g_ks_vs, vh), vi = ld_ks_test_set(g_ks_vi, vih);
+     if (re) g_ks.reentry++;
+@@ -12410,25 +12526,26 @@
+     const u32 n = ld_vc_key(prim, layout);
+     if (!n) return NULL;
+     if (!g_vc) { g_vc = (ld_vc_entry*)calloc(ld_vc_slots(), sizeof(ld_vc_entry)); if (!g_vc) return NULL; }
+-    const u64 h = fnv1a(g_vc_key, n * 4u, 1469598103934665603ull);
++    const u64 h = fnv1a(ld_scr()->vc_key, n * 4u, 1469598103934665603ull);
+     /* patch 2092: two ways per set (slots i and i^1): the key's own way, else an empty one, else the one looked up
+      * longer ago (pass 49: 124 direct-mapped evictions per frame threw filled entries away) */
+     ld_vc_entry* w0 = &g_vc[(h ^ (h >> 32)) & (g_vc_slots - 1u)];
+     ld_vc_entry* w1 = &g_vc[((h ^ (h >> 32)) & (g_vc_slots - 1u)) ^ 1u];
+-#define LD_VC_SAME(x) ((x)->state && (x)->h == h && (x)->key_n == n && !memcmp((x)->key, g_vc_key, n * 4u))
++#define LD_VC_SAME(x) ((x)->state && (x)->h == h && (x)->key_n == n && !memcmp((x)->key, ld_scr()->vc_key, n * 4u))
+     ld_vc_entry* e = LD_VC_SAME(w0) ? w0 : LD_VC_SAME(w1) ? w1 : !w0->state ? w0 : !w1->state ? w1
+                    : ((u32)(g_ld_frames - w0->last) >= (u32)(g_ld_frames - w1->last) ? w0 : w1);
+ #undef LD_VC_SAME
+     VDP_ADD(VDP_KEY, k_t0);
+     VDP_T0(ev_t0);
+-    if (e->state && (e->h != h || e->key_n != n || memcmp(e->key, g_vc_key, n * 4u))) {
++    if (e->state && (e->h != h || e->key_n != n || memcmp(e->key, ld_scr()->vc_key, n * 4u))) {
+         ld_vc_drop(e); free(e->key); memset(e, 0, sizeof(*e)); g_vc_st.evict++;
+     }
+     e->last = g_ld_frames;
+     if (!e->state) {
+         e->key = (u32*)malloc(n * 4u);
++        g_o5m.vc_allocs++;   /* patch 2217: counted only (cache storage, freed at evict) */
+         if (!e->key) return NULL;
+-        memcpy(e->key, g_vc_key, n * 4u); e->key_n = n; e->h = h; e->state = 1; g_vc_st.seen++;
++        memcpy(e->key, ld_scr()->vc_key, n * 4u); e->key_n = n; e->h = h; e->state = 1; g_vc_st.seen++;
+         VDP_ADD(VDP_EVICT, ev_t0);
+         if (g_vdp_on > 0) ld_ks_new_key(h, n);   /* patch 2093 */
+         return NULL;   /* filled at the second sight */
+@@ -12634,6 +12751,7 @@
+     VDP_T0(fm_t0);
+     u8* src = (u8*)malloc((size_t)src_bytes + 1u);
+     VDP_ADD(VDP_FMALLOC, fm_t0);
++    g_o5m.vdsrc_malloc++;   /* patch 2217: counted only (kept as the cache entry's source) */
+     VDP_T0(fs_t0);
+     g_vdp_src_bytes += src_bytes; g_vdp_src_n++;
+     if (!src) { ld_vd_release(off, len); rsx_vd_free_now(&g_vd.sa, so, len); return 0; }
+@@ -13386,13 +13504,7 @@
+ 
+ static void ld_movie_reset_rings(void)
+ {
+-    if (g_rsx_s7p.on) rsx_s7p_ring_reset(&g_rsx_s7p);   /* patch 2204: ring cursor reset (movie) */
+-    g.vb_used = 0;
+-    g.ib_used = 0;
+-    g.cb_used = 0; ld_cbr_invalidate(&g_ld_cbr); ld_cd_invalidate(&g_ld_cd);
+-    g.ps_cb_used = 0; g_ld_cd_pcb_gen++;
+-    g.srv_ring_used = 0; g_srv_desc_gen++;   /* patch 2045: the memo's bases are reused */
+-    g.smp_ring_used = 0;
++    ld_ring_reset(RR_SITE_MOVIE, rsx_rr_site_mask(RR_SITE_MOVIE));   /* patch 2217: all but the upload ring, s7p first (2204) */
+     ld_smpk_reset();   /* patch 2214 */
+     ld_rm_clear_slot(g.fr_cur);   /* patch 2153: same as the old reset, which did not wait either */
+     g.depth_cleared = 0;
+@@ -15131,31 +15243,10 @@
+     if (g_rsx_s7p.on) rsx_s7p_barrier(&g_rsx_s7p, RSX_S7P_CLS_CHUNK, -1);   /* patch 2204: a chunk submit cuts the fill stream */
+     LDW_T0(t0);
+     LDS_PUSH(s_sub2, RSX_SB_SUBMIT);   /* patch 2188 */
+-    ld_gt_close();   /* patch 2052 */
+-    const HRESULT close_hr = g.list->lpVtbl->Close(g.list);
+-    if (FAILED(close_hr)) {
+-        fprintf(stderr, "[d3d-fail] command-list Close (chunk) hr=0x%08lX frame=%u\n",
+-                (unsigned long)close_hr, g_ld_frames);
+-        ld_dump_dred("Close", close_hr);
+-        g.ready = 0;
+-        return;
+-    }
+-    ID3D12CommandList* lists[] = {(ID3D12CommandList*)g.list};
+-    ld_vbd_submit();   /* patch 2053 */
+-    g.queue->lpVtbl->ExecuteCommandLists(g.queue, 1, lists);
+-    const u64 v = ++g.fence_value;
+-    ld_gm_note(v);   /* patch 2051 */
+-    ld_rm_note_submit(v);   /* patch 2153 */
+-    ld_smp_note_submit(v);   /* patch 2213 */
+-    const HRESULT signal_hr = g.queue->lpVtbl->Signal(g.queue, g.fence, v);
+-    if (FAILED(signal_hr)) {
+-        fprintf(stderr, "[d3d-fail] queue Signal (chunk) hr=0x%08lX frame=%u\n",
+-                (unsigned long)signal_hr, g_ld_frames);
+-        ld_dump_dred("Signal", signal_hr);
+-        g.ready = 0;
+-        return;
+-    }
+-    ld_rb_stamp(v);   /* patch 2027: queued report copies complete with this fence */
++    u64 v;
++    if (!ld_submit_core(" (chunk)", &v)) return;   /* patch 2217 */
++    (void)v;
++    g_o5m.submit_chunk++;
+     g.list->lpVtbl->Reset(g.list, g.alloc, NULL); LD_SM_INVALIDATE(); ld_gt_begin();   /* patches 2045, 2052 */
+     g_ld_unsubmitted = 0;
+     g_ld_chunk_submits++;
+@@ -15724,13 +15815,7 @@
+          * safe to submit/wait and reuse every transient draw ring here.
+          */
+         ld_flush(LD_FLUSH_VERTEX_RING);
+-        if (g_rsx_s7p.on) rsx_s7p_ring_reset(&g_rsx_s7p);   /* patch 2204: ring cursor reset (vertex ring overflow) */
+-        g.vb_used = 0;
+-        g.ib_used = 0;
+-        g.cb_used = 0; ld_cbr_invalidate(&g_ld_cbr); ld_cd_invalidate(&g_ld_cd);
+-        g.ps_cb_used = 0; g_ld_cd_pcb_gen++;
+-        g.srv_ring_used = 0; g_srv_desc_gen++;   /* patch 2045: the memo's bases are reused */
+-        g.smp_ring_used = 0;
++        ld_ring_reset(RR_SITE_VTX, rsx_rr_site_mask(RR_SITE_VTX));   /* patch 2217: all but the upload ring, s7p first (2204) */
+         ld_smpk_reset();   /* patch 2214 */
+     }
+     LDW_T0(vcopy_t0);
+@@ -15833,7 +15918,7 @@
+         ld_flush(LD_FLUSH_VERTEX_CONSTANT_RING);
+         if (!g.ready)
+             return;
+-        g.cb_used = 0; ld_cbr_invalidate(&g_ld_cbr); ld_cd_invalidate(&g_ld_cd);
++        ld_ring_reset(RR_SITE_VCB, rsx_rr_site_mask(RR_SITE_VCB));   /* patch 2217: cb + cbr (2148) + cd (2216) */
+         vertex_cb_plan = rsx_vertex_constant_ring_plan(
+             g.cb_used, CB_RING_BYTES, CB_BLOCK_ALIGNED,
+             &vertex_cb_offset);
+@@ -15869,8 +15954,7 @@
+     /* LD_SKIP_SAMPLING=<hex offset>: drop draws that sample a texture at that
+      * offset. Debug only -- removing a post-process pass shows whether the
+      * scene under it has any colour at all. */
+-    { static int64_t skip = -2;
+-      if (skip == -2) { const char* e = getenv("LD_SKIP_SAMPLING"); skip = e ? (int64_t)strtoul(e, 0, 16) : -1; }
++    { const int64_t skip = g_ld_cfg.skip_sampling;   /* patch 2217 */
+       if (skip >= 0)
+           for (u32 u = 0; u < 16; u++) {
+               rsx_dsp_texture st; rsx_dsp_get_texture(&g.rsx, u, &st);
+@@ -15878,8 +15962,7 @@
+           } }
+     /* LD_TRACE_PSO=<hex key>: raw vertex attributes + unit-0 texels of the
+      * first three draws with that CSV pso_key. */
+-    { static u64 tk = 1; static int tn;
+-      if (tk == 1) { const char* e = getenv("LD_TRACE_PSO"); tk = e ? _strtoui64(e, 0, 16) : 0; }
++    { const u64 tk = g_ld_cfg.trace_pso; static int tn;   /* patch 2217 */
+       if (tk && live_legacy_pso_key() == tk && tn >= 3) {
+           static u32 every;
+           if (dc.inl && (++every % 60) == 0)
+@@ -15888,8 +15971,7 @@
+       }
+       /* LD_TRACE_PSO_FROM=<frame>: the first three draws at or after that
+        * frame -- a PSO's first uses can predate the data it later draws. */
+-      static long tfrom = -1;
+-      if (tfrom < 0) { const char* e = getenv("LD_TRACE_PSO_FROM"); tfrom = e ? atol(e) : 0; }
++      const long tfrom = g_ld_cfg.trace_pso_from;   /* patch 2217 */
+       if (tk && tn < 3 && live_legacy_pso_key() == tk && (long)g_ld_frames >= tfrom) {
+           tn++;
+           if (dc.inl) {
+@@ -15944,7 +16026,7 @@
+       } }
+     /* LD_FORCE_VA=1: debug -- inline draws whose UB4 vertex colour (attr 3)
+      * has alpha 0 everywhere get alpha 255, to see what a faded-out element is. */
+-    { static int fva = -1; if (fva < 0) fva = getenv("LD_FORCE_VA") ? 1 : 0;
++    { const int fva = g_ld_cfg.force_va;   /* patch 2217 */
+       if (fva && dc.inl && dc.inl_stride) {
+           rsx_dsp_vertex_attr va; rsx_dsp_get_vertex_attr(&g.rsx, 3, &va);
+           if (va.type == RSX_VTX_TYPE_UNORM8 && va.size == 4) {
+@@ -15956,8 +16038,7 @@
+                       ((u8*)dc.inl)[o] = 255;
+           } } }
+     /* LD_SKIP_PSO=<hex key>: drop draws with that CSV pso_key. Debug only. */
+-    { static u64 skipk = 1;
+-      if (skipk == 1) { const char* e = getenv("LD_SKIP_PSO"); skipk = e ? _strtoui64(e, 0, 16) : 0; }
++    { const u64 skipk = g_ld_cfg.skip_pso;   /* patch 2217 */
+       if (skipk && live_legacy_pso_key() == skipk) return; }
+     /* MRT: colour targets B..D, resolved (and created) here, before any of
+      * this draw's commands are recorded. They share A's format and clip. */
+@@ -16012,8 +16093,7 @@
+      * LD_NO_ZSELF_SNAP=1 = old behaviour. */
+     int self_zeta_read = 0;
+     if (current_zslot) {
+-        static int off = -1;
+-        if (off < 0) off = getenv("LD_NO_ZSELF_SNAP") ? 1 : 0;
++        const int off = g_ld_cfg.no_zself_snap;   /* patch 2217 */
+         self_zeta_read = !off && !((rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u) &&
+                                    (rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE) & 1u));
+     }
+@@ -16026,8 +16106,7 @@
+      * textures. Every probe here so far has looked at unit 0 only, so "the
+      * renderer reads the right bytes" was never actually tested for the second
+      * one. This lists them. */
+-    { static int lu = -1; static u32 seen[8]; static int ns;
+-      if (lu < 0) lu = getenv("LD_UNITS") ? 1 : 0;
++    { const int lu = g_ld_cfg.units; static u32 seen[8]; static int ns;   /* patch 2217 */
+       if (lu) {
+           u32 key = 0; int ps1 = 0;
+           for (u32 q = 0; q < SRV_TABLE_SIZE; q++) {
+@@ -16144,8 +16223,7 @@
+          * If forcing buffer 0 puts a picture back on screen the flip is the bug;
+          * if the screen stays blank it is not. Nothing else distinguishes those
+          * two, and the override is one line. */
+-        { static int fb0 = -1;
+-          if (fb0 < 0) fb0 = getenv("LD_PS1_BUF0") ? 1 : 0;
++        { const int fb0 = g_ld_cfg.ps1_buf0;   /* patch 2217 */
+           if (fb0 && t.location == 1u && t.offset == 0x4003C0u)
+               t.offset = 0x400000u; }
+         if (!t.enabled) {
+@@ -16182,8 +16260,7 @@
+          * of an address with a written host zeta is a depth read.
+          * LD_NO_ZETA_PREFER=1 = old behaviour. */
+         int zeta_pref = 0;
+-        { static int off = -1;
+-          if (off < 0) off = getenv("LD_NO_ZETA_PREFER") ? 1 : 0;
++        { const int off = g_ld_cfg.no_zeta_prefer;   /* patch 2217 */
+           const int zk = off ? ZALIAS_NONE : tex_zalias_kind(&t);
+           zeta_pref = zk == ZALIAS_VALUE || zk == ZALIAS_SHADOW;
+           /* Patch 2044: an A8R8G8B8 read of a Z24S8 zeta (the depth rebuild of
+@@ -16194,8 +16271,7 @@
+            * alias won, the half-res depth downsample read zeros, 0x1A1C000
+            * went flat at near depth and the DoF blurred the whole frame.
+            * LD_NO_ZETA_ARGB_PREFER=1 = old behaviour (colour alias first). */
+-          static int aoff = -1;
+-          if (aoff < 0) aoff = getenv("LD_NO_ZETA_ARGB_PREFER") ? 1 : 0;
++          const int aoff = g_ld_cfg.no_zeta_argb_prefer;   /* patch 2217: read at init */
+           if (zk == ZALIAS_ARGB && !aoff) {
+               const int zi = zdepth_index_at(t.location, t.offset);
+               if (zi >= 0) {
+@@ -16219,8 +16295,7 @@
+          * that reads itself) the grade sampled that other surface, last frame's graded picture, and graded it
+          * again every frame until the screen was the LUT's white end. LD_NO_SELF_EXACT=1 = old behaviour. */
+         int self_exact = 0;
+-        { static int off = -1;
+-          if (off < 0) off = getenv("LD_NO_SELF_EXACT") ? 1 : 0;
++        { const int off = g_ld_cfg.no_self_exact;   /* patch 2217 */
+           const surface_t* tg = target < g.n_surfaces ? &g.surfaces[target] : NULL;
+           self_exact = !off && !zeta_pref && tg && tg->location == t.location && tg->offset == t.offset &&
+                        tg->w == t.width && tg->h == t.height;
+@@ -16267,8 +16342,7 @@
+          * PS1 VRAM as ONE texture, so which part reaches the screen is decided
+          * entirely by these UVs, and every pixel the PS1 draws lives at
+          * x >= 640 while columns 0..639 are black. */
+-        { static int uvd = -1;
+-          if (uvd < 0) uvd = getenv("LD_UVDBG") ? 1 : 0;
++        { const int uvd = g_ld_cfg.uvdbg;   /* patch 2217 */
+           if (uvd && t.location == 1u && t.offset == 0x400000u) {
+               static unsigned long n = 0;
+               if (PS3_LOG_FIRST(n, 4)) {
+@@ -16391,8 +16465,7 @@
+              * surf=N] in the frame stats) had no way to show WHY. Guitar Hero
+              * III does that: every bind lands on a surface and not one real
+              * texture is ever created, so the screen stays black. */
+-            static int alias_dbg = -1;
+-            if (alias_dbg < 0) alias_dbg = getenv("LD_ALIAS_DBG") != NULL;
++            const int alias_dbg = g_ld_cfg.alias_dbg;   /* patch 2217 */
+             if (alias_dbg) {
+                 static u32 n_hit = 0;
+                 if (PS3_LOG_FIRST(n_hit, 24))
+@@ -16554,8 +16627,7 @@
+                 if (!g.ready) return;
+             }
+         }
+-        if (!smp_only) { g.srv_ring_used = 0; g_srv_desc_gen++; }   /* patch 2045: the memo's bases are reused */
+-        g.smp_ring_used = 0;
++        ld_ring_reset(RR_SITE_DESC, rsx_rr_desc_mask(smp_only));   /* patch 2217; 2213: smp_only keeps the SRV ring and its gen (2045) */
+         if (srv_ring_full) ld_smpk_reset(); else ld_smpk_real_wrap();   /* patch 2214: an SRV wrap resets both policies alike */
+     }
+ 
+@@ -16615,8 +16687,7 @@
+     /* LD_RS_LOG=<hex surface offset>: render state of the first 300 draws into that colour surface --
+      * stencil front/back (func, ref, read/write masks, fail/zfail/zpass), depth, cull, colour mask and
+      * whether a depth-stencil view is bound. Written for KZ3's stencil-then-cover glyph pass. */
+-    { static int on = -1; static u32 want = 0; static int n = 0;
+-      if (on < 0) { const char* e = getenv("LD_RS_LOG"); on = e ? 1 : 0; want = e ? (u32)strtoul(e, NULL, 16) : 0; }
++    { const int on = g_ld_cfg.rs_log; const u32 want = g_ld_cfg.rs_log_want; static int n = 0;   /* patch 2217 */
+       if (on && n < 300 && target < g.n_surfaces && g.surfaces[target].offset == want) {
+           n++;
+           fprintf(stderr, "[rs-log] f=%u verts=%u prim=%u dsv=%d zeta=%u:0x%X clip=%ux%u cmask=0x%08X "
+@@ -16816,8 +16887,7 @@
+     }
+     g.list->lpVtbl->RSSetViewports(g.list, 1, &dvp);
+     {   /* patch 2118 diagnostics: KZ3_H169_SKIP256=1 empties the scissor of every draw sampling a 256x256 surface */
+-        static int sk = -1;
+-        if (sk < 0) { const char* e = getenv("KZ3_H169_SKIP256"); sk = (e && e[0] == '1') ? 1 : 0; }
++        const int sk = g_ld_cfg.h169_skip256;   /* patch 2217 */
+         if (sk && g_h169_rt256) { sc.right = sc.left; sc.bottom = sc.top; }
+     }
+     g.list->lpVtbl->RSSetScissorRects(g.list, 1, &sc);
+@@ -16957,8 +17027,7 @@
+             z->zwrite_gen = ++g_ld_cw_gen;   /* patch 2044 */
+         }
+     }
+-    static int zp_on = -1;   /* patch 2022: LD_ZPROBE */
+-    if (zp_on < 0) zp_on = getenv("LD_ZPROBE") != NULL;
++    const int zp_on = g_ld_cfg.zprobe;   /* patch 2022: LD_ZPROBE (2217: read at init) */
+     ld_zd_after_draw();   /* patch 2024 */
+     if (!zp_on) g_zp_n_notes = 0;
+     if (zp_on) {
+@@ -18108,6 +18177,7 @@
+ {
+     if (!rsx_live_draw_enabled()) return 0;
+     if (g.ready) return 0;
++    ld_cfg_init();   /* patch 2217 (normally done at the gate already) */
+     ld_present_measure_init();
+ #if defined(YZ_PERF_PROFILE)
+     memset(&g_ld_profile, 0, sizeof(g_ld_profile));
+@@ -18553,10 +18623,8 @@
+      * command list binds NV4097 on a different subchannel, feeding the raw
+      * 0x2xxx-shifted method into the canonical dispatcher silently stores the
+      * state in the wrong register bank. */
+-    static int state_trace = -1;
++    const int state_trace = g_ld_cfg.vertex_state_trace;   /* patch 2217: read at init */
+     static u32 state_trace_lines = 0;
+-    if (state_trace < 0)
+-        state_trace = getenv("RSX_VERTEX_STATE_TRACE") ? 1 : 0;
+     if (state_trace && state_trace_lines < 512) {
+         const u32 canonical = method & 0x1FFCu;
+         const int vertex_texture =
+@@ -21622,9 +21690,7 @@
+ #endif
+ 
+     /* new frame: reset per-frame ring cursors */
+-    if (g_rsx_s7p.on) rsx_s7p_ring_reset(&g_rsx_s7p);   /* patch 2204: ring cursor reset (new frame) */
+-    g.vb_used = 0; g.ib_used = 0; g.cb_used = 0; g.ps_cb_used = 0; g_ld_cd_pcb_gen++; ld_cbr_invalidate(&g_ld_cbr); ld_cd_invalidate(&g_ld_cd);
+-    g.srv_ring_used = 0; g_srv_desc_gen++;   /* patch 2045: the memo's bases are reused */ g.smp_ring_used = 0;
++    ld_ring_reset(RR_SITE_FRAME, rsx_rr_site_mask(RR_SITE_FRAME));   /* patch 2217: all but the upload ring, s7p first (2204) */
+     ld_smpk_flip(); ld_smpk_reset();   /* patch 2214: one flip ends here */
+     ld_rm_clear_slot(g.fr_cur);   /* patch 2153 */
+ #if !defined(YZ_PERF_CLEAN)
+diff --git a/libs/video/rsx_ring_reset.h b/libs/video/rsx_ring_reset.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_ring_reset.h
+@@ -0,0 +1,89 @@
++/* rsx_ring_reset.h - KZ3 patch 2217: one ring-cursor reset for the live-draw walker.
++ *
++ * rsx_live_draw.c resets its per-frame ring cursors at eight sites (frame-slot recycle in the present flush, the non-present
++ * flush, the pixel-constant wrap, the movie reset, the vertex-ring overflow, the vertex-constant wrap, the descriptor wrap and the
++ * new frame). Before this patch each site spelled its own list of "x_used = 0" stores, with two side effects tied to two of the
++ * rings: a vertex-constant reset also invalidates the constant-buffer reuse memo (patch 2148, rsx_cb_reuse.h) and an SRV reset
++ * bumps the SRV descriptor-table memo generation (patch 2045). Patch 2216 (KZ3_CONST_DELTA) ties two more: a vertex-constant
++ * reset also invalidates the const-delta record (ld_cd_invalidate, rsx_const_delta.h) and a pixel-constant reset bumps the
++ * pixel ring generation that its pixel-block reuse compares (g_ld_cd_pcb_gen); both run whatever KZ3_CONST_DELTA says, as 2216
++ * wrote them. The s7p fill-stream ring reset (patch 2204, rsx_s7p.h) runs at
++ * the sites that reset the vertex rings. This header names each ring as a bit; rsx_rr_apply() does what the mask says in one
++ * fixed order. Code motion only: every site resets exactly the set it reset before (the host test compares each site's mask
++ * with a golden table transcribed from the 2213 source, plus the 2216 side effects).
++ *
++ * Order: the s7p hook first (rsx_s7p_ring_reset reads no walker cursor, so it may run before the stores), then the cursors.
++ * Pure (no D3D12, no globals): used by rsx_live_draw.c and the host test tools/smoke/test_o5_motion.sh.
++ */
++#ifndef RSX_RING_RESET_H
++#define RSX_RING_RESET_H
++
++#include <stdint.h>
++#include "rsx_cb_reuse.h"
++#include "rsx_const_delta.h"   /* patch 2216: ld_cd */
++
++enum {
++    RR_UPLOAD = 1u << 0,   /* g.upload_used (texture/upload ring) */
++    RR_VB     = 1u << 1,   /* g.vb_used */
++    RR_IB     = 1u << 2,   /* g.ib_used */
++    RR_CB     = 1u << 3,   /* g.cb_used + ld_cbr_invalidate (patch 2148) + ld_cd_invalidate (patch 2216) */
++    RR_PSCB   = 1u << 4,   /* g.ps_cb_used + pixel ring generation++ (patch 2216) */
++    RR_SRV    = 1u << 5,   /* g.srv_ring_used + g_srv_desc_gen++ (patch 2045) */
++    RR_SMP    = 1u << 6,   /* g.smp_ring_used */
++    RR_S7P    = 1u << 7,   /* rsx_s7p_ring_reset (patch 2204), called first */
++};
++#define RR_TRANSIENT (RR_VB | RR_IB | RR_CB | RR_PSCB | RR_SRV | RR_SMP | RR_S7P)   /* every ring but the upload ring */
++#define RR_FRAME_SLOT (RR_UPLOAD | RR_TRANSIENT)
++
++/* Reset sites (index into the per-site counters). */
++enum {
++    RR_SITE_PRESENT = 0,   /* ld_flush_body, frame-slot recycle (fif_n > 1, LD_FLUSH_PRESENT) */
++    RR_SITE_FLUSH,         /* ld_flush_body, after the full wait */
++    RR_SITE_PSCB,          /* pixel-constant ring wrap */
++    RR_SITE_MOVIE,         /* ld_movie_reset_rings */
++    RR_SITE_VTX,           /* vertex/index ring overflow in the draw path */
++    RR_SITE_VCB,           /* vertex-constant ring wrap */
++    RR_SITE_DESC,          /* descriptor ring wrap (patch 2213: sampler-only keeps the SRV ring) */
++    RR_SITE_FRAME,         /* ld_present_body, new frame */
++    RR_SITE_N
++};
++
++static inline uint32_t rsx_rr_site_mask(int site)
++{
++    switch (site) {
++    case RR_SITE_PRESENT: return RR_FRAME_SLOT;
++    case RR_SITE_FLUSH:   return RR_UPLOAD;
++    case RR_SITE_PSCB:    return RR_PSCB;
++    case RR_SITE_MOVIE:   return RR_TRANSIENT;
++    case RR_SITE_VTX:     return RR_TRANSIENT;
++    case RR_SITE_VCB:     return RR_CB;
++    case RR_SITE_FRAME:   return RR_TRANSIENT;
++    default:              return 0;   /* RR_SITE_DESC: rsx_rr_desc_mask() */
++    }
++}
++/* Descriptor wrap: patch 2213 (LD_SMP_RING_NODRAIN) wraps only the sampler ring and leaves the SRV ring and its memo generation. */
++static inline uint32_t rsx_rr_desc_mask(int smp_only) { return smp_only ? RR_SMP : (RR_SRV | RR_SMP); }
++
++typedef struct rsx_rr_cursors {
++    uint32_t *upload, *vb, *ib, *cb, *pscb, *srv, *smp;
++    ld_cbr*   cbr;              /* constant-buffer reuse memo, invalidated with RR_CB */
++    uint32_t* srv_gen;          /* SRV table memo generation, bumped with RR_SRV */
++    void    (*s7p_reset)(void* ctx);   /* RR_S7P hook (may be NULL) */
++    void*     s7p_ctx;
++    ld_cd*    cd;               /* patch 2216: const-delta record, invalidated with RR_CB */
++    uint32_t* pcb_gen;          /* patch 2216: pixel constant ring generation, bumped with RR_PSCB */
++} rsx_rr_cursors;
++
++static inline void rsx_rr_apply(const rsx_rr_cursors* c, uint32_t mask)
++{
++    if ((mask & RR_S7P) && c->s7p_reset) c->s7p_reset(c->s7p_ctx);
++    if (mask & RR_UPLOAD) *c->upload = 0;
++    if (mask & RR_VB) *c->vb = 0;
++    if (mask & RR_IB) *c->ib = 0;
++    if (mask & RR_CB) { *c->cb = 0; ld_cbr_invalidate(c->cbr); ld_cd_invalidate(c->cd); }
++    if (mask & RR_PSCB) { *c->pscb = 0; (*c->pcb_gen)++; }
++    if (mask & RR_SRV) { *c->srv = 0; (*c->srv_gen)++; }
++    if (mask & RR_SMP) *c->smp = 0;
++}
++
++#endif
+diff --git a/libs/video/rsx_tex_arena.h b/libs/video/rsx_tex_arena.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_tex_arena.h
+@@ -0,0 +1,87 @@
++/* rsx_tex_arena.h - KZ3 patch 2217: grow-only scratch arena for the decoded mip levels of one texture.
++ *
++ * decode_guest_texture* (rsx_live_draw.c) decoded every mip level (and every cube face) into its own malloc'ed buffer, handed the
++ * level table to create_texture_mipped / create_texture_cube / create_texture_3d, which copy every level into the upload ring before
++ * they return, and then freed the buffers: one malloc/free pair per level per new texture (about 150 new textures per flip at K4,
++ * levels of 1024x1024x4 and up go past the heap's large-block threshold). This arena keeps the memory instead.
++ *
++ * Lifetime rule: rsx_ta_reset() at the start of a decode makes every block of the previous decode reusable, so a level pointer must
++ * not outlive the create_texture_* call of its own decode (all three copy synchronously). Blocks handed out between two resets never
++ * overlap and never move: a request that does not fit the current chunk gets a new chunk (counted as grow), the old chunks stay. At the
++ * next reset, more than one chunk is folded into a single chunk of the high-water size, so after warm-up every decode is served from
++ * one chunk with no allocation (counted as reuse). The footprint is the largest single texture chain seen (about 85 MB worst case
++ * for a 4096x4096 RGBA8 chain); hw records it.
++ *
++ * Pure (malloc/free only, no D3D12, no globals): used by rsx_live_draw.c and the host test tools/smoke/test_o5_motion.sh.
++ * -DLD_SCR_POISON (host builds only) fills a chunk with 0xCD at every reset, so a pointer kept across a reset reads poison.
++ */
++#ifndef RSX_TEX_ARENA_H
++#define RSX_TEX_ARENA_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++typedef struct rsx_ta_chunk {
++    struct rsx_ta_chunk* next;   /* older chunk */
++    size_t cap, used;
++    size_t pad_;                 /* header is 32 bytes: data stays 16-byte aligned */
++} rsx_ta_chunk;
++
++typedef struct rsx_tex_arena {
++    rsx_ta_chunk* head;          /* newest chunk first */
++    size_t live;                 /* bytes handed out since the last reset */
++    size_t hw;                   /* largest `live` seen (bytes) */
++    unsigned long long reuse, grow, resets;
++} rsx_tex_arena;
++
++#define RSX_TA_ALIGN 16u
++static inline uint8_t* rsx_ta_data(rsx_ta_chunk* c) { return (uint8_t*)(c + 1); }
++
++static inline void rsx_ta_free_all(rsx_tex_arena* a)
++{
++    for (rsx_ta_chunk* c = a->head; c;) { rsx_ta_chunk* n = c->next; free(c); c = n; }
++    a->head = NULL;
++}
++
++/* Start a new decode: every earlier block may be reused. */
++static inline void rsx_ta_reset(rsx_tex_arena* a)
++{
++    a->resets++;
++    if (a->head && a->head->next) {   /* the last decode needed more than one chunk: fold them into one of the high-water size */
++        rsx_ta_free_all(a);
++        rsx_ta_chunk* c = (rsx_ta_chunk*)malloc(sizeof(rsx_ta_chunk) + a->hw);
++        if (c) { c->next = NULL; c->cap = a->hw; c->used = 0; a->head = c; }
++    }
++    if (a->head) {
++        a->head->used = 0;
++#if defined(LD_SCR_POISON)
++        memset(rsx_ta_data(a->head), 0xCD, a->head->cap);
++#endif
++    }
++    a->live = 0;
++}
++
++/* A block of n bytes, 16-byte aligned, valid until the next rsx_ta_reset. NULL when out of memory (the caller's old oom path). */
++static inline void* rsx_ta_alloc(rsx_tex_arena* a, size_t n)
++{
++    const size_t n16 = (n + (RSX_TA_ALIGN - 1)) & ~(size_t)(RSX_TA_ALIGN - 1);
++    rsx_ta_chunk* c = a->head;
++    if (c && c->cap - c->used >= n16) {
++        a->reuse++;
++    } else {
++        c = (rsx_ta_chunk*)malloc(sizeof(rsx_ta_chunk) + n16);
++        if (!c) return NULL;
++        c->next = a->head; c->cap = n16; c->used = 0;
++        a->head = c;
++        a->grow++;
++    }
++    void* p = rsx_ta_data(c) + c->used;
++    c->used += n16;
++    a->live += n16;
++    if (a->live > a->hw) a->hw = a->live;
++    return p;
++}
++
++#endif

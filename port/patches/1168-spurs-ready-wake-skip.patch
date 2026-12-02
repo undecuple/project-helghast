@@ -1,0 +1,71 @@
+KZ3 patch 1168 (resource-easing RE-15 step 1, 2026-11-30): kz3_ready_update (patch 1074, the three ReadyCount imports) signals the
+kernel threads only when the instance ready byte really changed, behind KZ3_SPURS_WAKE_SKIP=1 (default 0 = every successful update
+wakes them, as before). Why: the PPU side calls the imports ~2.9k times a second in a level and ~6k in menus (KZ2 measures 20-50k),
+and most leave the byte as it was (patch 1049's [spurs-ready] calls/changed counters); every call bumped the generation and woke every
+sleeping kernel thread, which re-ran kz3_ksel on an unchanged line and went back to sleep.
+Skipped exactly: wr && old == (u8)value (the store/swap/CAS wrote, and wrote the byte it already held). The byte, the host copy
+(s_workloads[wid].readyCount), the reservation break (spu_coh_notify_write) and the jmdep bookkeeping still happen. A failed CAS
+(!wr) never woke. Other wake sources are untouched: kz3_kern_line_committed (guest stores to lines 0-1), the contention-fell signal
+after kz3_kleave, cellSpurs wake imports (kz3_kern_wake_ea callers at the import and the PM/exit path).
+No lost wakeup: the only waiter on the kwake is kz3_spu_loop. It reads the generation, then runs kz3_ksel under the instance
+line's stripe lock, then waits on that generation (kz3_kwake_wait re-checks it under the lock/after publishing sleeping). Its
+decision is a function of the instance line; the updater writes under the same stripe lock. A store that leaves the byte unchanged
+leaves the line unchanged, so the decision a waiter already made (nothing to run) is still correct without a wake; a store that
+changes the byte still bumps the generation after the unlock, so a waiter that selected before the change sees gen != seen and does
+not sleep. A waiter also never sleeps longer than 1 ms (the timed wait). Only difference: an SPU idle-rested after an empty run
+(KZ3_SPURS_IDLE_ADMIT=1 only) is released by its 1 ms timeout instead of by a no-op wake.
+KZ3_SPURS_WAKE_SKIP_LOG=1 prints "[spurs-wake-skip] skipped=N sent=M" (totals) once a second, from the first skip on.
+Host test: tools/spu/test_spurs_wake_skip.c (tools/spu/test_spurs_wake_skip.sh; real kz3_kwake from spurs_kern_sched.h, model of
+ready_update and of the kernel loop, ASan and TSan).
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -512,10 +512,33 @@
+     if (v < 0) { const char* e = getenv("KZ3_SPURS_KERNEL"); v = (e && *e == '0') ? 1 : 0; }
+     return v;
+ }
++/* KZ3 patch 1168: KZ3_SPURS_WAKE_SKIP=1 (default 0 = every ready update wakes the kernel threads, as before) skips the
++ * wake when the ready byte did not change; KZ3_SPURS_WAKE_SKIP_LOG=1 prints the skipped and sent wakes once a second. */
++static int kz3_wake_skip(void)
++{
++    static int v = -1;
++    if (v < 0) { const char* e = getenv("KZ3_SPURS_WAKE_SKIP"); v = (e && *e == '1') ? 1 : 0; }
++    return v;
++}
++static volatile long s_kz3_wake_skipped, s_kz3_wake_sent;
++static volatile unsigned long long s_kz3_wake_rep;
++static void kz3_wake_skipped(void)
++{
++    static int lg = -1;
++    if (lg < 0) { const char* e = getenv("KZ3_SPURS_WAKE_SKIP_LOG"); lg = (e && *e == '1') ? 1 : 0; }
++    __atomic_add_fetch(&s_kz3_wake_skipped, 1, __ATOMIC_RELAXED);
++    if (!lg) return;
++    const unsigned long long now = GetTickCount64();
++    unsigned long long last = s_kz3_wake_rep;
++    if (now - last >= 1000 && __atomic_compare_exchange_n(&s_kz3_wake_rep, &last, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++        fprintf(stderr, "[spurs-wake-skip] skipped=%ld sent=%ld (total, ready updates)\n",
++                __atomic_load_n(&s_kz3_wake_skipped, __ATOMIC_RELAXED), __atomic_load_n(&s_kz3_wake_sent, __ATOMIC_RELAXED));
++}
+ static kz3_kwake s_kz3_kw[MAX_SPURS_INST];
+ static volatile long s_kz3_kw_init[MAX_SPURS_INST];
+ static void kz3_kern_wake_ea(u32 ea)
+ {
++    __atomic_add_fetch(&s_kz3_wake_sent, 1, __ATOMIC_RELAXED);
+     for (int j = 0; j < MAX_SPURS_INST; j++) if (s_inst[j].ea == ea && s_kz3_kw_init[j]) kz3_kwake_signal(&s_kz3_kw[j]);
+ }
+ /* KZ3 patch 1076 probe (KZ3_JM_DEP=1, diagnostic, default off): the WWS job manager's dependency path. After a
+@@ -3016,7 +3039,13 @@
+     s_kz3_ready_calls[mode][wid]++; if (wr && old != (u8)value) s_kz3_ready_chg[mode][wid]++;   /* patch 1049 */
+     if (wr) { s_workloads[wid].readyCount = value; spu_coh_notify_write(ea); }
+     spu_ll_unlock_mask(m);
+-    if (wr) kz3_kern_wake_ea(ea);
++    /* KZ3 patch 1168: KZ3_SPURS_WAKE_SKIP=1 signals the kernel threads only when the instance byte changed (old !=
++     * value). The only waiter (kz3_spu_loop) re-evaluates kz3_ksel from the instance line under the same stripe lock
++     * after reading the generation, so a store that leaves the line as it was cannot change its decision. */
++    if (wr) {
++        if (kz3_wake_skip() && old == (u8)value) kz3_wake_skipped();
++        else kz3_kern_wake_ea(ea);
++    }
+     static volatile long s_jd_ppu[16];
+     if (kz3_jd_on() && wr) for (int j = 0; j < MAX_SPURS_INST; j++) if (s_inst[j].ea == ea) s_jd_rc[j][wid] = (u8)value;
+     if (kz3_jd_on() && wid < 16 && __atomic_add_fetch(&s_jd_ppu[wid], 1, __ATOMIC_RELAXED) <= 20) {   /* patch 1076 probe */

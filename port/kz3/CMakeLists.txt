@@ -190,6 +190,7 @@ add_executable(${PROJECT_NAME}
     stubs.cpp
     psarc_vfs.cpp       # KZ3: data_ps3.psarc through the host VFS
     ${CMAKE_CURRENT_SOURCE_DIR}/../vfs/kz3_overlay.c   # KZ3: 1.14 update layers over the disc archive
+    ${CMAKE_CURRENT_SOURCE_DIR}/../vfs/kz3_psarc_par.cpp   # KZ3: KZ3_PSARC_PAR block-parallel PSARC inflate (RE-08)
     hle_kz3.cpp         # KZ3: HLE for imports the runtime leaves unresolved
     kz3_log.c           # KZ3: the file log (levels, tags, crash files)
     ${PS3RECOMP_SCAFFOLD}
@@ -437,12 +438,103 @@ endif()
 #     default; a PPC fmadd is spelt as one where the lifter means one.
 #   - /bigobj on MSVC. A single lifted file routinely passes the 65,536-section
 #     limit of the default object format.
+#
+# KZ3 (patch 2236, PPU main-thread cost; walker plan item 5b-5d). Five opt-in options, all default OFF = the
+# flags and code of before the patch (ppu_loader.cpp's call_to target as an argument is in both arms: patch header).
+# Each is its own A/B, judged on the PPU main thread's busy ms
+# ([wacct] / a resolved profile), not fps: the main thread waits on the RSX walker (label75) while the walker binds
+# the frame, so fps cannot move from main-thread savings alone.
+#   KZ3_PPU_ISA          cause: the runtime already gives the lifted code -msse4.1 (PUBLIC), but no -mfma, so every
+#                        fma/fmaf is a library call and vmx_vmaddfp/vnmsubfp do one per lane (6.5 % of the main
+#                        thread's samples, mt-resolve-p1). change: -mfma (keeps -ffp-contract=off: only the lifter's
+#                        explicit fma() fuses); patch 2236's four-lane vmaddfp/vnmsubfp (ppu_vmx.h) turns on with it.
+#                        -mfma implies AVX and GCC vectorises with ymm at -O2; GCC bug 54412 (no 32-byte stack
+#                        realignment on Win64) is why GNU also gets -Wa,-muse-unaligned-vector-move (binutils >= 2.38).
+#                        Needs AVX + FMA3, the same CPUs as KZ3_SPU_FMA (default ON); kz3_cpu_check.c checks both.
+#                        expected: -2 to -3 ms per flip (ASSUMPTION from the profile, not measured).
+#                        NOT verified: MinGW's software fma/fmaf being correctly rounded (the host test runs glibc;
+#                        hardware FMA is); the release clang build; that no aligned ymm spill survives in a lifted TU.
+#   KZ3_PPU_CMODEL_SMALL cause: MinGW GCC's medium model reaches every extern through a .refptr slot; the inline
+#                        store gate reads g_spu_coh_bits, g_barrier_sync_watch, g_null_sweep_hi, vm_inline_ok per
+#                        store. change: -mcmodel=small (as KZ3_SPU_CMODEL_SMALL; kz3.exe is one image < 2 GiB).
+#                        expected: a few loads per store saved, not estimated. NOT verified: any A/B.
+#   KZ3_PPU_TRAMP_TEB    cause: GCC emulated TLS; DRAIN_TRAMPOLINE after each of ~240k lifted call sites reads
+#                        g_trampoline_fn through __emutls_get_address (with patch 2236's TLS fold: 5.9 % of samples
+#                        for all emutls). change: -DPPU_TRAMP_TEB=1, patch 1115's TEB-slot path (runtime switch
+#                        KZ3_TRAMP_TEB=0 turns it off again; self-check at first use; tools/spu/test_r100_tramp_slot.sh).
+#                        expected: most of the drain share of the 5.9 % (split unknown: the profile has no stacks).
+#                        NOT verified: the gain; pass 100 measured fps only, which the walker binds.
+#   KZ3_PPU_TLS_FOLD     cause: the same emulated TLS; one indirect call made about 8 __emutls_get_address lookups
+#                        (depth, vcall stack and pointer, icall cache, g_trampoline_fn per drain step).
+#                        change: -DKZ3_PPU_TLS_FOLD=1 on ppu_loader.cpp only: patch 2236's t_thr, one lookup per
+#                        indirect call and one per drain loop (part B). expected: with KZ3_PPU_TRAMP_TEB part of
+#                        -2 to -2.7 ms per flip (ASSUMPTION). NOT verified: any A/B; the release clang build
+#                        (likely native TLS: little to gain there). No relift needed.
+#   KZ3_PPU_ACC_FAST     cause: GCC kept 50-62 out-of-line copies of each inline guest accessor (one per lifted TU),
+#                        so most guest loads and stores paid a call; raw stores called spu_coh_is_reserved.
+#                        change: -DKZ3_PPU_ACC_FAST=1 on the lifted sources: the lifter preamble's always_inline
+#                        accessors, cold slow-path stubs, inline bitmap test (part C). Needs a relift with patch
+#                        2236's lifter once; the same lift builds both arms. expected: -1.2 to -1.6 ms per flip
+#                        (ASSUMPTION). NOT verified: code size / i-cache effect and compile time at ~670k sites.
+# Counting for [ppu-tls]/[ppu-acc] runs only under the runtime switch KZ3_PPU_COST_LOG=1 (default off), so no arm of
+# these A/Bs pays for counters it does not print.
+# The [ppu-isa] boot line (ppu_isa_probe.cpp, built with these flags, against ppu_isa_ref.cpp built without FMA) says
+# which were built in and whether the -mfma code gives the reference bits on this machine.
+option(KZ3_PPU_ISA "lifted PPU sources with -mfma (needs AVX + FMA3)" OFF)
+option(KZ3_PPU_CMODEL_SMALL "lifted PPU sources with -mcmodel=small on MinGW (no .refptr loads)" OFF)
+option(KZ3_PPU_TRAMP_TEB "lifted PPU sources with -DPPU_TRAMP_TEB=1 (patch 1115's TEB slot for g_trampoline_fn)" OFF)
+option(KZ3_PPU_TLS_FOLD "ppu_loader.cpp: indirect-call thread-locals in one object (patch 2236 part B)" OFF)
+option(KZ3_PPU_ACC_FAST "lifted PPU sources with -DKZ3_PPU_ACC_FAST=1 (patch 2236 part C: always_inline accessors)" OFF)
+if(KZ3_PPU_TLS_FOLD)
+    set_property(SOURCE "${PS3RECOMP_DIR}/runtime/ppu/ppu_loader.cpp" APPEND PROPERTY COMPILE_DEFINITIONS KZ3_PPU_TLS_FOLD=1)
+endif()
+set(KZ3_PPU_PROBE_SRC "${CMAKE_CURRENT_SOURCE_DIR}/ppu_isa_probe.cpp")
+target_sources(${PROJECT_NAME} PRIVATE "${KZ3_PPU_PROBE_SRC}" ppu_isa_ref.cpp)
 if(MSVC)
     set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
         COMPILE_OPTIONS "/w;/bigobj")
 else()
-    set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
-        COMPILE_OPTIONS "-w;-ffp-contract=off")
+    set(KZ3_PPU_LIFTED_OPTS -w -ffp-contract=off)
+    set(KZ3_PPU_PROBE_DEFS "")
+    if(KZ3_PPU_ISA)
+        list(APPEND KZ3_PPU_LIFTED_OPTS -mfma)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            list(APPEND KZ3_PPU_LIFTED_OPTS -Wa,-muse-unaligned-vector-move)
+        endif()
+        if(KZ3_WITH_SPU)
+            target_compile_definitions(kz3_spu PRIVATE KZ3_PPU_NEEDS_FMA)   # kz3_cpu_check.c
+        else()
+            # Without port/spu nothing else builds kz3_cpu_check.c: build it here, so a CPU without AVX/FMA3 still
+            # gets the message instead of an illegal instruction in the lifted code or the [ppu-isa] probe.
+            set(_kz3_cpu_check "${KZ3_PORT_SPU_SRC}/kz3_cpu_check.c")
+            target_sources(${PROJECT_NAME} PRIVATE "${_kz3_cpu_check}")
+            set_source_files_properties("${_kz3_cpu_check}" PROPERTIES COMPILE_OPTIONS "-mno-avx;-mno-fma"
+                COMPILE_DEFINITIONS KZ3_PPU_NEEDS_FMA)
+        endif()
+    endif()
+    if(KZ3_PPU_CMODEL_SMALL AND MINGW)
+        list(APPEND KZ3_PPU_LIFTED_OPTS -mcmodel=small)
+        list(APPEND KZ3_PPU_PROBE_DEFS KZ3_PPU_PROBE_CMODEL_SMALL)
+    endif()
+    if(KZ3_PPU_TRAMP_TEB)
+        list(APPEND KZ3_PPU_LIFTED_OPTS -DPPU_TRAMP_TEB=1)
+        list(APPEND KZ3_PPU_PROBE_DEFS KZ3_PPU_PROBE_TRAMP_TEB)
+    endif()
+    if(KZ3_PPU_ACC_FAST)
+        list(APPEND KZ3_PPU_LIFTED_OPTS -DKZ3_PPU_ACC_FAST=1)   # the probe sees it through the lifted options
+    endif()
+    if(KZ3_PPU_TLS_FOLD)
+        list(APPEND KZ3_PPU_PROBE_DEFS KZ3_PPU_PROBE_TLS_FOLD)
+    endif()
+    set_source_files_properties(${RECOMP_SOURCES} "${KZ3_PPU_PROBE_SRC}" PROPERTIES
+        COMPILE_OPTIONS "${KZ3_PPU_LIFTED_OPTS}")
+    if(KZ3_PPU_PROBE_DEFS)
+        set_property(SOURCE "${KZ3_PPU_PROBE_SRC}" APPEND PROPERTY COMPILE_DEFINITIONS ${KZ3_PPU_PROBE_DEFS})
+    endif()
+    # The reference half of the boot self-test: never FMA, whatever the lifted flags are.
+    set_source_files_properties(ppu_isa_ref.cpp PROPERTIES COMPILE_OPTIONS "-mno-fma;-mno-avx;-ffp-contract=off")
+    string(REPLACE ";" " " _kz3_ppu_opts_str "${KZ3_PPU_LIFTED_OPTS}")
+    message(STATUS "KZ3 lifted PPU flags: ${_kz3_ppu_opts_str} (KZ3_PPU_ISA=${KZ3_PPU_ISA} KZ3_PPU_CMODEL_SMALL=${KZ3_PPU_CMODEL_SMALL} KZ3_PPU_TRAMP_TEB=${KZ3_PPU_TRAMP_TEB} KZ3_PPU_ACC_FAST=${KZ3_PPU_ACC_FAST} KZ3_PPU_TLS_FOLD=${KZ3_PPU_TLS_FOLD})")
 endif()
 
 # ---------------------------------------------------------------------------

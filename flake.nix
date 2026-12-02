@@ -40,6 +40,7 @@
         duckdb          # SQL over TSV/JSON analysis data
         (rizin.withPlugins (ps: [ ps.rz-ghidra ]))  # `pdg @ addr`: Ghidra decompiler per function, no project DB
         ffmpeg          # Bink video + ATRAC3 audio decode (asset previews)
+        valgrind perf   # tools/prof: host profiles of the RSX walker over a FIFO capture (callgrind, perf; 2026-11-26)
         imagemagick
         p7zip
         git
@@ -120,6 +121,18 @@
         };
         # `nix develop .#re` : lightweight shell for extraction / analysis
         re = pkgs.mkShell { packages = reTools; shellHook = fixLdflags; };
+        # `nix develop .#linux` : native Linux build of the port on ps3recomp's Vulkan backend, run on lavapipe
+        # (native Linux build). lavapipe = mesa's lvp ICD.
+        linux = pkgs.mkShell {
+          packages = reTools ++ [ pkgs.cmake pkgs.ninja pkgs.pkg-config pkgs.clang_19 pkgs.lld_19 pkgs.gcc pkgs.ccache
+            pkgs.SDL2 pkgs.sdl3 pkgs.vulkan-headers pkgs.vulkan-loader pkgs.vulkan-tools pkgs.vulkan-validation-layers
+            pkgs.glslang pkgs.spirv-tools pkgs.shaderc pkgs.mesa pkgs.xvfb pkgs.xvfb-run pkgs.zlib pkgs.util-linux ];
+          shellHook = fixLdflags + ''
+            export KZ3_ROOT="$PWD"
+            export LD_LIBRARY_PATH="${pkgs.vulkan-loader}/lib:${pkgs.SDL2}/lib:$LD_LIBRARY_PATH"
+            export KZ3_LVP_ICD="$(ls ${pkgs.mesa}/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1)"
+          '';
+        };
         # `nix develop .#win` : cross-compile the port to Windows x64 (MinGW-w64).
         # Vulkan is loaded at runtime (volk) from vulkan-1.dll, which Proton/the NVIDIA
         # driver provide, so no Windows Vulkan SDK is needed.

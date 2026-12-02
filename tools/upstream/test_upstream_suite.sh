@@ -12,7 +12,8 @@
 # hooks. Their cases: 1013/1083 in test_mfc_many_contexts.sh and tools/spu/test_mfc_slots.sh, #290's coherency test in
 # tools/spu/test_lockline.sh, 1092's taskset layout in tools/spu/test_ts_be_layout.sh.
 # test_gcm_io_mappings (v0.17.0) extracts populate_offset_table, which patch 2082/2083 extends with the weak
-# ppu_store_note_pages and s_ppu_note_on: it is compiled with a stub header (-include) that declares both, off.
+# ppu_store_note_pages and s_ppu_note_on, and 2219 with gcm_tgs_note_io: it is compiled with a stub header (-include)
+# that declares them, off.
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 P="${NEW_TREE:-$ROOT/work/ps3recomp-patched}"
@@ -23,6 +24,7 @@ cat > "$STUB/kz3_note_stub.h" <<'H'
 #include <stdint.h>
 static int s_ppu_note_on;
 extern int ppu_store_note_pages(uint32_t ea, uint32_t size, int on) __attribute__((weak));
+static void gcm_tgs_note_io(uint32_t io, uint32_t size) { (void)io; (void)size; }   /* patch 2219, off */
 H
 printf '#!/bin/sh\nexec %s -include %s "$@"\n' "${CC:-cc}" "$STUB/kz3_note_stub.h" > "$STUB/cc"; chmod +x "$STUB/cc"
 for t in test_ppu_tls_blocks test_gcm_io_mappings test_savedata_user_autosave test_ppu_fs_imports test_font_hle_nids \

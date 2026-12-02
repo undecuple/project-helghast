@@ -1,0 +1,337 @@
+KZ3 patch 2282 (RE-04): content-addressed second level of the program identity cache, KZ3_PROG_L2 (default off).
+
+Patch 2163's cache (rsx_pso_memo.h) is 16 direct-mapped entries per table, keyed by address (FP: location+offset, VP: start slot). The
+engine copies each fragment program into a rotating ring and a level uses about 134 vertex and 269 fragment programs, so the table
+misses mostly on capacity and on a program arriving at a new address: Peach K4 missed 20 % of vertex and 48 % of fragment lookups with 0
+verify mismatches (the RE notes; resource-easing RE-04). Each miss re-runs the size scan, the texture-unit scan, the constant
+collection and the hashes.
+
+Adapted in idea from Project Pyrrhus (Killzone 2) patch 6071 LD_PROGRAM_MEMO (same author, MIT), which extended patch 2029 with a bounded
+validated multi-entry memo. This is a different shape (a victim cache behind the existing 2163 tables, content addressed, and it also
+caches what 2163 caches: constants, hashes, texture-unit mask), so 6071's table and its shadow switch are not carried.
+
+Design. L1 is unchanged. L2 (per table: vertex, fragment) is 256 sets x 4 ways = 1,024 entries, round-robin per set:
+ - An L1 entry that is about to be replaced is copied into L2 (its derived values included), through a malloc'd buffer sized to the entry:
+   fields, the inline constants actually collected (not the 32 KB block), and the program bytes. Memory follows the programs seen.
+ - On an L1 miss the guest bytes are looked up in L2: set = FNV of the first 32 bytes (the first 16 for a one-instruction program, told
+   apart by length), then every way of the set is compared in full: the candidate's whole program (n bytes) against the guest bytes with
+   memcmp. The hash and the set only choose where to look; only the memcmp makes an entry valid, exactly the rule L1 uses, so an address,
+   a hash collision or the round-robin state can never produce a wrong entry. With the memcmp skipped (the test's negative control) the
+   tests fail. A hit is copied into the L1 slot (scratch copy first, because evicting the old L1 entry into L2 may overwrite the hit's way);
+   the slot's location/offset or start slot is set to the current one.
+ - Everything cached is a pure function of the program bytes: VP instruction count, TXL mask, flow, branch-bit use, FNV, constant-use
+   mask; FP size, texture-unit mask, collected constants, and the (mode, seed) -> hash results (the seed is the VP hash and the mode the
+   constants-buffered flag, both in the entry's hash slots as in 2163). Nothing else enters: translation inputs that do not come from the
+   program bytes (translator choice, vertex attribute layout, render state, texture state, fp control, window origin, surface AA) are
+   built downstream of the cache in get_pso's key tail every draw, as before, so they cannot be stale. LD_PSO_MEMO_VERIFY=1 re-derives on
+   every L1 or L2 hit and counts mismatches.
+ - A program that does not fit L1 (over the caps) is never cached (as before).
+
+Switch: KZ3_PROG_L2=1 (default off; needs LD_PSO_MEMO and LD_PSO_MEMO_N > 0, the 2163 defaults). KZ3_PROG_L2_LOG=1 prints once a second
+"[prog-l2] vp: l1 hit / l2 hit / miss | fp: ... | l2 evict, validate-bytes, mem KB, mismatch". The existing [pso-memo] hit/miss line now counts
+a full miss only as a miss; L2 hits are separate (l2 counters). Because stale L2 entries are validated by memcmp anyway, flipping
+pm->l2_on at runtime is safe (a same-run toggle can use it; patch 2238's registry has no row for it yet).
+
+Cost model. A miss that L2 serves replaces the size scan + the derivations (about 1.5 us in the host benchmark of test_pso_memo.c) with a
+32-byte hash, up to 4 memcmps and a copy of the entry: the L2 hit path is bounded by 2 set probes (long and short class) x 4 ways.
+
+Host tests: tools/smoke/test_pso_memo.sh (extended): the 124,441 cached-vs-reference checks including the fuzz now run with L2 off and on, a
+capacity test (200 programs cycled through addresses with different bytes after each program: L2 serves 1,980 of 2,400 lookups, L2 memory
+200 KB), same-head different-tail programs, the negative control, ASan/UBSan. MinGW -fsyntax-only of rsx_live_draw.c (nix develop .#win).
+Not run: the game, Proton, any GPU, the same-run A/B; no gain is claimed.
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -11897,6 +11897,7 @@
+ /* KZ3 patch 2163 (RSX pass 150): program identity cache, LD_PSO_MEMO_N entries per table (0 = the one-slot memos below),
+  * LD_PSO_MEMO_VERIFY=1 recomputes on every hit and counts mismatches ([pso-memo] lines). Needs LD_PSO_MEMO (default on). */
+ static rsx_pm g_ld_pm;
++static int g_ld_pl2_log;   /* patch 2282 */
+ static rsx_pm* ld_pm(void)
+ {
+     static int st = -1;
+@@ -11906,14 +11907,34 @@
+         rsx_pm_init(&g_ld_pm, n, v && v[0] == '1');
+         st = n ? 1 : 0;
+         fprintf(stderr, "[pso-memo] %u entries per table%s (LD_PSO_MEMO_N, LD_PSO_MEMO_VERIFY)\n", n, g_ld_pm.verify ? ", verify" : "");
++        {   /* patch 2282 (RE-04): KZ3_PROG_L2=1 content-addressed second level; KZ3_PROG_L2_LOG=1 prints its counters once a second */
++            const char* l2 = getenv("KZ3_PROG_L2");
++            if (l2 && l2[0] == '1' && n) rsx_pm_l2_enable(&g_ld_pm);
++            g_ld_pl2_log = getenv("KZ3_PROG_L2_LOG") && getenv("KZ3_PROG_L2_LOG")[0] == '1';
++            fprintf(stderr, "[prog-l2] %s (KZ3_PROG_L2, KZ3_PROG_L2_LOG=%d)\n", g_ld_pm.l2_on ? "on: 256 sets x 4 ways per table" : "off", g_ld_pl2_log);
++        }
+     }
+     return st ? &g_ld_pm : NULL;
+ }
+ static void ld_pm_note(rsx_pm* pm)
+ {
+     static uint64_t next = 1u << 16, said_bad = 0;
+-    const uint64_t calls = pm->vp_hit + pm->vp_miss;
++    const uint64_t calls = pm->vp_hit + pm->vp_miss + pm->l2_vp_hit;
+     if (pm->mismatch > said_bad && pm->mismatch <= 8) { said_bad = pm->mismatch; fprintf(stderr, "[pso-memo] verify MISMATCH #%llu\n", (unsigned long long)pm->mismatch); }
++    if (g_ld_pl2_log && pm->l2_on) {   /* patch 2282: per second, from the get_pso calls (no timer thread) */
++        static ULONGLONG t0 = 0; static uint64_t p[8];
++        const ULONGLONG now = GetTickCount64();
++        if (!t0) t0 = now;
++        if (now - t0 >= 1000) {
++            const uint64_t c[8] = { pm->vp_hit, pm->l2_vp_hit, pm->vp_miss, pm->fp_hit, pm->l2_fp_hit, pm->fp_miss, pm->l2_evict, pm->l2_bytes };
++            fprintf(stderr, "[prog-l2] t=%llus vp: l1 hit %llu l2 hit %llu miss %llu | fp: l1 hit %llu l2 hit %llu miss %llu | l2 evict %llu validate-bytes %llu mem %lluKB mismatch %llu\n",
++                    (unsigned long long)(now / 1000), (unsigned long long)(c[0] - p[0]), (unsigned long long)(c[1] - p[1]), (unsigned long long)(c[2] - p[2]),
++                    (unsigned long long)(c[3] - p[3]), (unsigned long long)(c[4] - p[4]), (unsigned long long)(c[5] - p[5]),
++                    (unsigned long long)(c[6] - p[6]), (unsigned long long)(c[7] - p[7]), (unsigned long long)(pm->l2_mem >> 10),
++                    (unsigned long long)pm->mismatch);
++            memcpy(p, c, sizeof p); t0 = now;
++        }
++    }
+     if (calls >= next) { next += 1u << 16;
+         fprintf(stderr, "[pso-memo] vp %llu hit %llu miss, fp %llu hit %llu miss, big %llu, mismatches %llu\n", (unsigned long long)pm->vp_hit,
+                 (unsigned long long)pm->vp_miss, (unsigned long long)pm->fp_hit, (unsigned long long)pm->fp_miss, (unsigned long long)pm->big,
+diff --git a/libs/video/rsx_pso_memo.h b/libs/video/rsx_pso_memo.h
+--- a/libs/video/rsx_pso_memo.h
++++ b/libs/video/rsx_pso_memo.h
+@@ -23,6 +23,7 @@
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <stddef.h>
+ #include "rsx_fp_decompiler.h"
+ #include "rsx_vp_decompiler.h"
+ 
+@@ -49,12 +50,31 @@
+     uint8_t bytes[RSX_PM_FP_CAP];
+ } rsx_pm_fp;
+ 
++/* KZ3 patch 2282 (RE-04): second level, content addressed. L1 (above) is direct mapped by address and holds at most 16
++ * programs; the engine copies fragment programs into a rotating ring and uses about 134 vertex and 269 fragment programs
++ * a level, so L1 misses mostly on capacity, not on changed bytes. L2 is a victim cache: an L1 entry about to be replaced is
++ * copied into L2 (header + exactly its program bytes, malloc'd, so memory follows the programs actually seen), and an L1
++ * miss first looks for the current guest bytes in L2. L2 is addressed by a hash of the first 32 bytes of the program (16
++ * for a one-instruction program: its class is told apart by length), 256 sets x 4 ways = 1,024 entries per table, round
++ * robin per set. The hash only selects a set: a hit is taken only after a memcmp of the entry's whole program against the
++ * guest bytes, exactly the rule L1 uses, so no address, hash or LRU state can make a wrong entry valid. An L2 hit is copied
++ * into the L1 slot (the old L1 entry goes to L2 first, through a scratch copy so the two cannot alias). */
++#define RSX_PM_L2_SETS  256u
++#define RSX_PM_L2_WAYS  4u
++#define RSX_PM_L2_KEYB  32u
++typedef struct rsx_pm_l2e { void* p; uint32_t cap, n, bo; } rsx_pm_l2e;   /* n = program bytes (0 = empty), bo = where they start in p */
++typedef struct rsx_pm_l2t { rsx_pm_l2e e[RSX_PM_L2_SETS][RSX_PM_L2_WAYS]; uint8_t rr[RSX_PM_L2_SETS]; } rsx_pm_l2t;
++
+ typedef struct rsx_pm {
+     uint32_t n;            /* slots per table: 0 = off, else a power of two <= 16 */
+     int verify;
+     uint64_t vp_hit, vp_miss, fp_hit, fp_miss, mismatch, big;
+     rsx_pm_vp vp[RSX_PM_MAX_SLOTS], vp_tmp;
+     rsx_pm_fp fp[RSX_PM_MAX_SLOTS], fp_tmp;
++    int l2_on;             /* patch 2282 */
++    uint64_t l2_vp_hit, l2_vp_miss, l2_fp_hit, l2_fp_miss, l2_put, l2_evict, l2_bytes, l2_mem;
++    rsx_pm_l2t l2_vp, l2_fp;
++    rsx_pm_vp vp_sw; rsx_pm_fp fp_sw;
+ } rsx_pm;
+ 
+ typedef uint64_t (*rsx_pm_hash_fn)(const void*, uint32_t, uint64_t);
+@@ -79,12 +99,82 @@
+     while (n * 2u <= (uint32_t)v && n * 2u <= RSX_PM_MAX_SLOTS) n *= 2u;
+     return n;
+ }
++
++/* ---- patch 2282: second level ---- */
++static inline uint64_t rsx_pm_l2_hash(const uint8_t* b, uint32_t n)
++{
++    uint64_t h = 1469598103934665603ull;
++    for (uint32_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
++    return h ^ (h >> 32);
++}
++static inline uint32_t rsx_pm_l2_set(const uint8_t* b, uint32_t cls)
++{ return (uint32_t)rsx_pm_l2_hash(b, cls ? RSX_PM_L2_KEYB : 16u) & (RSX_PM_L2_SETS - 1u); }
++static inline void rsx_pm_l2t_clear(rsx_pm_l2t* t)
++{
++    for (uint32_t s = 0; s < RSX_PM_L2_SETS; s++) for (uint32_t w = 0; w < RSX_PM_L2_WAYS; w++) free(t->e[s][w].p);
++    memset(t, 0, sizeof *t);
++}
++static inline void rsx_pm_l2_clear(rsx_pm* pm)
++{
++    rsx_pm_l2t_clear(&pm->l2_vp); rsx_pm_l2t_clear(&pm->l2_fp);
++    pm->l2_on = 0;
++    pm->l2_vp_hit = pm->l2_vp_miss = pm->l2_fp_hit = pm->l2_fp_miss = pm->l2_put = pm->l2_evict = pm->l2_bytes = pm->l2_mem = 0;
++}
++static inline void rsx_pm_l2_enable(rsx_pm* pm) { pm->l2_on = pm->n != 0; }
++
++/* Find the entry whose program equals the guest bytes. g16 = at least 16 readable bytes; g32 = 32 readable bytes or NULL;
++ * `at` resolves the candidate's full length (NULL = not mapped). Returns the way or NULL. */
++typedef const uint8_t* (*rsx_pm_l2_at_fn)(void* ctx, uint32_t bytes);
++static inline rsx_pm_l2e* rsx_pm_l2_find(rsx_pm* pm, rsx_pm_l2t* t, const uint8_t* g16, const uint8_t* g32,
++                                         rsx_pm_l2_at_fn at, void* ctx)
++{
++    for (int cls = 1; cls >= 0; cls--) {
++        const uint8_t* g = cls ? g32 : g16;
++        if (!g) continue;
++        rsx_pm_l2e* set = t->e[rsx_pm_l2_set(g, (uint32_t)cls)];
++        for (uint32_t w = 0; w < RSX_PM_L2_WAYS; w++) {
++            rsx_pm_l2e* e = &set[w];
++            if (!e->n || (uint32_t)(e->n >= RSX_PM_L2_KEYB) != (uint32_t)cls) continue;
++            const uint8_t* q = at(ctx, e->n);
++            if (!q) continue;
++            pm->l2_bytes += e->n;
++            if (!RSX_PM_MEMCMP(q, (const uint8_t*)e->p + e->bo, e->n)) return e;
++        }
++    }
++    return NULL;
++}
++/* Keep a program in L2 as three parts packed into one buffer: pre (the entry's fields), mid (its inline constants, FP only) and
++ * the program bytes (n). A way holding the same program is overwritten (the L1 copy carries the derived values computed
++ * since); else a free way; else the set's round-robin way. */
++static inline void rsx_pm_l2_put(rsx_pm* pm, rsx_pm_l2t* t, const void* pre, uint32_t pre_n, const void* mid, uint32_t mid_n,
++                                 const uint8_t* bytes, uint32_t n)
++{
++    const uint32_t cls = n >= RSX_PM_L2_KEYB, tot = pre_n + mid_n + n;
++    rsx_pm_l2e* set = t->e[rsx_pm_l2_set(bytes, cls)];
++    rsx_pm_l2e* w = NULL; const uint32_t set_i = (uint32_t)(set - &t->e[0][0]) / RSX_PM_L2_WAYS;
++    for (uint32_t i = 0; i < RSX_PM_L2_WAYS && !w; i++)
++        if (set[i].n == n && !memcmp((const uint8_t*)set[i].p + set[i].bo, bytes, n)) w = &set[i];
++    for (uint32_t i = 0; i < RSX_PM_L2_WAYS && !w; i++) if (!set[i].n) w = &set[i];
++    if (!w) { w = &set[t->rr[set_i] % RSX_PM_L2_WAYS]; t->rr[set_i]++; pm->l2_evict++; }
++    if (w->cap < tot) {
++        void* np = realloc(w->p, tot);
++        if (!np) { w->n = 0; return; }   /* out of memory: the entry is simply not kept */
++        pm->l2_mem += tot - w->cap; w->p = np; w->cap = tot;
++    }
++    memcpy(w->p, pre, pre_n);
++    if (mid_n) memcpy((uint8_t*)w->p + pre_n, mid, mid_n);
++    memcpy((uint8_t*)w->p + pre_n + mid_n, bytes, n);
++    w->n = n; w->bo = pre_n + mid_n;
++    pm->l2_put++;
++}
++
+ static inline void rsx_pm_init(rsx_pm* pm, uint32_t n, int verify)
+ {
+     memset(pm->vp, 0, sizeof pm->vp); memset(pm->fp, 0, sizeof pm->fp);   /* valid = 0 */
+     pm->vp_tmp.valid = 0; pm->fp_tmp.valid = 0;
+     pm->n = n; pm->verify = verify;
+     pm->vp_hit = pm->vp_miss = pm->fp_hit = pm->fp_miss = pm->mismatch = pm->big = 0;
++    rsx_pm_l2_clear(pm);   /* patch 2282: drops the second level (frees its entries) and leaves it off */
+ }
+ 
+ static inline uint32_t rsx_pm_vp_slot(const rsx_pm* pm, uint32_t start)
+@@ -125,14 +215,38 @@
+     if (rsx_vp_const_use(vp_uc, n, e->cmask, &e->cidx) < 0) e->cidx = 1;   /* patch 2216 */
+ }
+ 
++
++/* patch 2282: L2 for the vertex programs. Parts: the fields before bytes, no mid, the program. */
++typedef struct { const uint8_t* g; uint32_t avail; } rsx_pm_l2_vp_ctx;
++static inline const uint8_t* rsx_pm_l2_vp_at(void* c, uint32_t bytes)
++{ const rsx_pm_l2_vp_ctx* x = (const rsx_pm_l2_vp_ctx*)c; return bytes <= x->avail ? x->g : NULL; }
++static inline void rsx_pm_l2_vp_evict(rsx_pm* pm, const rsx_pm_vp* e)
++{ rsx_pm_l2_put(pm, &pm->l2_vp, e, (uint32_t)offsetof(rsx_pm_vp, bytes), NULL, 0, e->bytes, e->n); }
++/* 1 = the guest bytes at vp_uc were in L2 and are now the L1 entry `e` (start updated); 0 = not there. */
++static inline int rsx_pm_l2_vp_promote(rsx_pm* pm, rsx_pm_vp* e, const uint8_t* vp_uc, uint32_t start, uint32_t avail)
++{
++    const uint32_t bo = (uint32_t)offsetof(rsx_pm_vp, bytes);
++    rsx_pm_l2_vp_ctx c = { vp_uc, avail };
++    rsx_pm_l2e* h = rsx_pm_l2_find(pm, &pm->l2_vp, vp_uc, avail >= RSX_PM_L2_KEYB ? vp_uc : NULL, rsx_pm_l2_vp_at, &c);
++    if (!h) return 0;
++    memcpy(&pm->vp_sw, h->p, bo + h->n);   /* scratch first: evicting e into L2 may overwrite h */
++    if (e->valid) rsx_pm_l2_vp_evict(pm, e);
++    memcpy(e, &pm->vp_sw, bo + pm->vp_sw.n);
++    e->start = start; e->valid = 1;
++    pm->l2_vp_hit++;
++    return 1;
++}
++
+ /* The vertex program at vp_uc (avail_bytes readable from slot `start`). Returns an entry (valid for use until the next
+  * call); entry->instrs == 0 means no program (no end bit), same as rsx_vp_program_size_instrs. */
+ static inline const rsx_pm_vp* rsx_pm_vp_get(rsx_pm* pm, const uint8_t* vp_uc, uint32_t start, uint32_t avail_bytes,
+                                              rsx_pm_hash_fn fnv)
+ {
+     rsx_pm_vp* e = &pm->vp[rsx_pm_vp_slot(pm, start)];
+-    if (e->valid && e->start == start && !RSX_PM_MEMCMP(vp_uc, e->bytes, e->n)) {
+-        pm->vp_hit++;
++    int l1 = e->valid && e->start == start && !RSX_PM_MEMCMP(vp_uc, e->bytes, e->n);
++    if (!l1 && pm->l2_on && avail_bytes >= 16u && rsx_pm_l2_vp_promote(pm, e, vp_uc, start, avail_bytes)) l1 = 2;   /* patch 2282 */
++    if (l1) {
++        if (l1 == 1) pm->vp_hit++;
+         if (pm->verify) {
+             rsx_pm_vp r; const uint32_t ri = rsx_vp_program_size_instrs(vp_uc, avail_bytes);
+             int bad = ri != e->instrs;
+@@ -145,12 +259,13 @@
+     }
+ miss:
+     pm->vp_miss++;
++    if (pm->l2_on) pm->l2_vp_miss++;
+     {
+         const uint32_t instrs = rsx_vp_program_size_instrs(vp_uc, avail_bytes);
+         rsx_pm_vp* t = &pm->vp_tmp;
+         if (!instrs) { t->valid = 0; t->instrs = 0; t->n = 0; return t; }
+         if (instrs * 16u > RSX_PM_VP_CAP) { pm->big++; t = &pm->vp_tmp; }
+-        else t = e;
++        else { t = e; if (pm->l2_on && e->valid) rsx_pm_l2_vp_evict(pm, e); }   /* patch 2282: the replaced entry goes to L2 */
+         rsx_pm_vp_fill(t, vp_uc, start, instrs, fnv);
+         if (t == e) { memcpy(e->bytes, vp_uc, e->n); e->valid = 1; }
+         else t->valid = 0;
+@@ -158,6 +273,42 @@
+     }
+ }
+ 
++
++/* patch 2282: L2 for the fragment programs. An rsx_pm_fp is 40 KB mostly because of its inline-constant block (2,048 rows);
++ * L2 keeps the fields before it, only the constants actually collected (count word + rows), and the program bytes. */
++typedef struct { uint32_t loc, off; rsx_pm_guest_fn gp; } rsx_pm_l2_fp_ctx;
++static inline const uint8_t* rsx_pm_l2_fp_at(void* c, uint32_t bytes)
++{ const rsx_pm_l2_fp_ctx* x = (const rsx_pm_l2_fp_ctx*)c; return x->gp(x->loc, x->off, bytes); }
++static inline uint32_t rsx_pm_l2_fp_mid(const rsx_pm_fp* e)   /* bytes of consts that are meaningful */
++{ return e->consts_valid ? (uint32_t)(sizeof e->consts.count + (size_t)e->nconst * 16u) : 0u; }
++static inline void rsx_pm_l2_fp_evict(rsx_pm* pm, const rsx_pm_fp* e)
++{ rsx_pm_l2_put(pm, &pm->l2_fp, e, (uint32_t)offsetof(rsx_pm_fp, consts), &e->consts, rsx_pm_l2_fp_mid(e), e->bytes, e->size); }
++/* Unpack the same three parts (from an L2 way, or from another rsx_pm_fp) into dst. */
++static inline void rsx_pm_fp_unpack(rsx_pm_fp* dst, const void* pre, const void* mid, const uint8_t* bytes)
++{
++    const uint32_t pre_n = (uint32_t)offsetof(rsx_pm_fp, consts);
++    memcpy(dst, pre, pre_n);
++    const uint32_t mn = rsx_pm_l2_fp_mid(dst);
++    if (mn) memcpy(&dst->consts, mid, mn);
++    memcpy(dst->bytes, bytes, dst->size);
++}
++static inline rsx_pm_fp* rsx_pm_l2_fp_promote(rsx_pm* pm, rsx_pm_fp* e, uint32_t loc, uint32_t off, const uint8_t* g16,
++                                              rsx_pm_guest_fn gp)
++{
++    const uint32_t pre_n = (uint32_t)offsetof(rsx_pm_fp, consts);
++    rsx_pm_l2_fp_ctx c = { loc, off, gp };
++    rsx_pm_l2e* h = rsx_pm_l2_find(pm, &pm->l2_fp, g16, gp(loc, off, RSX_PM_L2_KEYB), rsx_pm_l2_fp_at, &c);
++    if (!h) return NULL;
++    const uint8_t* hp = (const uint8_t*)h->p;
++    rsx_pm_fp* sw = &pm->fp_sw;
++    rsx_pm_fp_unpack(sw, hp, hp + pre_n, hp + h->bo);   /* scratch first: evicting e into L2 may overwrite h */
++    if (e->valid) rsx_pm_l2_fp_evict(pm, e);
++    rsx_pm_fp_unpack(e, sw, &sw->consts, sw->bytes);
++    e->loc = loc; e->off = off; e->valid = 1;
++    pm->l2_fp_hit++;
++    return e;
++}
++
+ /* Lookup: a valid entry for (loc, off) whose bytes equal the guest bytes now, else NULL. fp_uc16 = the 16-byte
+  * resolution (the base the size scan reads from; verify only). */
+ static inline rsx_pm_fp* rsx_pm_fp_lookup(rsx_pm* pm, uint32_t loc, uint32_t off, const uint8_t* fp_uc16,
+@@ -172,6 +323,14 @@
+             return e;
+         }
+     }
++    if (pm->l2_on) {   /* patch 2282: an L2 hit is counted in l2_fp_hit, not as a miss */
++        rsx_pm_fp* r = rsx_pm_l2_fp_promote(pm, e, loc, off, fp_uc16, gp);
++        if (r) {
++            if (pm->verify && rsx_fp_program_size(fp_uc16, 0x10000) != r->size) { pm->mismatch++; r->valid = 0; return NULL; }
++            return r;
++        }
++        pm->l2_fp_miss++;
++    }
+     pm->fp_miss++;
+     return NULL;
+ }
+@@ -180,6 +339,7 @@
+ {
+     rsx_pm_fp* e = size <= RSX_PM_FP_CAP ? &pm->fp[rsx_pm_fp_slot(pm, loc, off)] : &pm->fp_tmp;
+     if (e == &pm->fp_tmp) pm->big++;
++    else if (pm->l2_on && e->valid) rsx_pm_l2_fp_evict(pm, e);   /* patch 2282: the replaced entry goes to L2 */
+     e->loc = loc; e->off = off; e->size = size;
+     e->units_valid = 0; e->consts_valid = 0; e->hs[0].valid = e->hs[1].valid = 0; e->hnext = 0;
+     if (e != &pm->fp_tmp) { memcpy(e->bytes, fp_uc, size); e->valid = 1; } else e->valid = 0;

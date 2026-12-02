@@ -7,6 +7,11 @@
 #include <stdint.h>
 #include "rsx_ring_marks.h"
 typedef uint64_t u64; typedef uint32_t u32; typedef long HRESULT; typedef unsigned long DWORD; typedef void* HANDLE;
+/* patch 2241: the shipped wrap paths carry the KZ3_P0_PROBE hooks (pure header, instance and hold counter as in rsx_live_draw.c); probe off here */
+#include "rsx_p0_probe.h"
+static rsx_p0 g_p0;
+static u32 g_p0_held = 0xFFFFFFFFu;
+#define P0_ON(bit) (__builtin_expect(g_p0.mask & (bit), 0))
 #define FAILED(h) ((h) < 0)
 #define INFINITE 0xFFFFFFFFu
 #define WAIT_OBJECT_0 0
@@ -20,6 +25,9 @@ enum { RSX_PERF_GPUWAIT_T, RSX_PERF_W_RFW_PSCB_WAIT, RSX_PERF_W_RFW_DESC_WAIT, R
 #define RSX_SB_X_WAITO 0
 #define LDS_PUSH(tok, b) const int tok = 0; (void)tok
 #define LDS_POP(tok) do { } while (0)
+/* patch 2217: ld_wait_fence is the strict wrapper of ld_wait_fence_ex (its counters and the non-strict flush path's wait-site adds) */
+enum { RSX_PERF_WS_T0 = 100, RSX_PERF_WS_N0 = 120, RSX_PERF_W_WAIT_RB_T = 140, RSX_PERF_W_WAIT_OTHER_T };
+static struct { unsigned long long wait_strict, wait_flush; } g_o5m;
 static u32 g_ld_frames;
 static u64 f_completed; static HRESULT f_event_hr; static DWORD f_wait_rc; static u64 f_done_after_wait;
 static int f_waits;
@@ -44,6 +52,9 @@ static int ld_ring_fence_wait_on(void) { return ring_on; }
 static rsx_ring_marks* ld_rm(int r) { return &g_ld_rm[g.fr_cur & 1u][r]; }
 static int ld_wait_fence(u64 v);
 static void ld_oq_close(void) { oq_open = 0; }
+/* patch 2224: the seal funnel (ld_seal) ends the open query first, then the caller cuts the list */
+enum { LDV_SEAL_RM_WRAP = 1 };
+static void ld_seal(int kind) { (void)kind; ld_oq_close(); }
 static void ld_submit_nowait(void) { if (!g.ready || !g_ld_unsubmitted || oq_open) return; g_ld_unsubmitted = 0; }
 static int ld_smp_ensure_table(u32 t) { (void)t; return 1; }   /* patch 2213: the per-table fence (off here) */
 static void ld_smp_bind(u32 t) { (void)t; }

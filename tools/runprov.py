@@ -12,6 +12,8 @@ sha256, git revision/dirty/branch, patch-set stamp, game version, toolchain), co
 Proton, run seconds, display) and fixtures (savedata hash, pad script hash and event count, cache state).
 `finish` runs after the run and fills `outcome` from the log: last flip, flips, early stop, the first stop signature,
 plus tools/kz3_metrics.py's numbers (reused, not reparsed). Hooked into tools/proton-test.sh, so every run gets one.
+The NVIDIA kernel and Vulkan user-space versions are sampled at start. DXVK and vkd3d-proton version evidence
+comes from the staged prefix at finish, after Proton has had a chance to populate it.
 Both phases sample the host (load 1/5/15 and nproc; the loadlog summary is `outcome.load`, tools/loadlog.py) (`config.host` at start, `outcome.host_end` at finish): the 1-minute load average and
 whether the build lock (profile `build_lock`, tools/build-kz3.sh's flock) was held, by a non-blocking flock test;
 `outcome.build_lock_held` is true when either sample saw it held (boot checks taken next to a
@@ -31,6 +33,7 @@ import hashlib
 import importlib
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -40,6 +43,15 @@ SCHEMA = "kz3.run/1"
 TOOL_VERSION = 1
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+
+NVIDIA_PROC = Path("/proc/driver/nvidia")
+# tools/proton-inner.sh pins this manifest, which tools/sandbox.sh exposes via /run/opengl-driver.
+NVIDIA_ICD = Path("/run/opengl-driver/share/vulkan/icd.d/nvidia_icd.json")
+NVIDIA_LIB = Path("/run/opengl-driver/lib")
+NIX_STORE = Path("/nix/store")
+NVIDIA_RELEASE = r"[0-9]+(?:\.[0-9]+){1,2}"
+PREFIX_SYSTEM32 = Path("compat/pfx/drive_c/windows/system32")
+DLL_VERSION = rb"\d+\.\d+(?:\.\d+)?(?:[-+.][0-9A-Za-z]+)*"
 
 
 def known(value, source):
@@ -56,6 +68,91 @@ def is_known(field):
 
 def val(field, default=None):
     return field.get("value", default) if isinstance(field, dict) else default
+
+
+def nvidia_kernel():
+    path = NVIDIA_PROC / "version"
+    try:
+        line = path.read_text(errors="replace").split("\n", 1)[0]
+    except OSError as e:
+        return unknown(f"{path}: {e.strerror}")
+    match = re.match(rf"^NVRM version:.*?\bKernel Module(?: for \S+)?\s+({NVIDIA_RELEASE})(?=\s|$)", line)
+    return known(match[1], str(path)) if match else unknown(f"no NVIDIA kernel release in {path}")
+
+
+def nvidia_userspace():
+    """Identify the ICD on disk. NVML queries can fail during the very mismatch this detects."""
+    manifest = NVIDIA_ICD
+    override = os.environ.get("VK_DRIVER_FILES")
+    if override:
+        if os.pathsep in override or not os.path.isabs(override):
+            return unknown("VK_DRIVER_FILES does not specify one absolute ICD manifest")
+        manifest = Path(override)
+    try:
+        with manifest.open() as stream:
+            library_path = json.load(stream)["ICD"]["library_path"]
+        library = Path(library_path)
+        if not library.is_absolute():
+            library = (manifest.parent if "/" in library_path else NVIDIA_LIB) / library
+        target = library.resolve(strict=True)
+        regular = target.is_file()
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as e:
+        return unknown(f"cannot resolve the NVIDIA library from {manifest}: {e}")
+    if regular:
+        match = re.fullmatch(rf"lib(?:GLX|EGL)_nvidia\.so\.({NVIDIA_RELEASE})", target.name)
+        if match:
+            return known(match[1], f"{manifest} library target {target}")
+        # In a Nix driver output the library can keep its SONAME, while the package directory carries the release.
+        if (NIX_STORE in target.parents and re.fullmatch(r"lib(?:GLX|EGL)_nvidia\.so(?:\.\d+)?", target.name)):
+            package = target.relative_to(NIX_STORE).parts[0]
+            match = re.fullmatch(rf"[^-]+-nvidia-x11-({NVIDIA_RELEASE})(?:-lib)?", package)
+            if match:
+                return known(match[1], f"{manifest} library target's Nix package {target}")
+    return unknown(f"no NVIDIA user-space release in {manifest} library target {target}")
+
+
+def pe_version_strings(contents, key):
+    """Read a version resource's UTF-16LE string values using their declared type and length."""
+    needle = (key + "\0").encode("utf-16-le")
+    for match in re.finditer(needle, contents):
+        start = match.start() - 6
+        if start < 0 or start % 4:
+            continue
+        length, chars, kind = (int.from_bytes(contents[i:i + 2], "little") for i in range(start, start + 6, 2))
+        value = (match.end() + 3) & ~3
+        end = value + chars * 2
+        if kind == 1 and chars and end <= start + length <= len(contents) and contents[end - 2:end] == b"\0\0":
+            yield contents[value:end - 2].decode("utf-16-le", errors="replace")
+
+
+def prefix_version(run_dir, product, dlls):
+    """Read product-tagged release evidence from staged DLLs, without executing them."""
+    marker = product.encode("ascii")
+    banner = re.compile(rb"\b" + marker + rb"[ \t:]+(v?" + DLL_VERSION + rb")\x00", re.IGNORECASE)
+    found = {}
+    for name in dlls:
+        path = PREFIX_SYSTEM32 / name
+        try:
+            contents = (Path(run_dir) / path).read_bytes()
+        except OSError:
+            continue
+        if not contents.startswith(b"MZ"):
+            continue
+        releases = set(banner.findall(contents))
+        if any(product.lower() in name.lower() for name in pe_version_strings(contents, "ProductName")):
+            releases.update(v.encode("ascii") for v in pe_version_strings(contents, "ProductVersion")
+                            if v.isascii() and re.fullmatch(rb"v?" + DLL_VERSION, v.encode("ascii")))
+        if not releases and product == "DXVK" and b"DXVK: \0" in contents:
+            # DXVK may store the banner's label and its generated version string separately.
+            releases = set(re.findall(rb"(?<=\x00)(v" + DLL_VERSION + rb")(?=\x00)", contents))
+        for release in releases:
+            found[release.decode("ascii").lstrip("vV")] = path
+    if len(found) == 1:
+        version, path = next(iter(found.items()))
+        return known(version, f"{product} release string in {path} at finish")
+    names = ", ".join(dlls)
+    why = "conflicting releases" if found else "no readable product release"
+    return unknown(f"{product}: {why} in staged {PREFIX_SYSTEM32} ({names})")
 
 
 def now_iso():
@@ -327,11 +424,19 @@ class Prov:
             if not proton:
                 return unknown("no --proton given")
             vf = os.path.join(proton, "version")
-            ver = open(vf).read().strip() if os.path.isfile(vf) else None
+            try:
+                ver = Path(vf).read_text().strip()
+            except (OSError, UnicodeError) as e:
+                return unknown(f"cannot read Proton build from {vf}: {e}")
+            if not ver:
+                return unknown(f"empty Proton build file {vf}")
             real = os.path.realpath(proton)
-            return known({"dir": proton, "realpath": real, "version": ver},
-                         "the --proton dir, its `version` file" + ("" if ver else " (missing)"))
+            return known({"dir": proton, "realpath": real, "version": ver}, "the --proton dir and its `version` file")
         self.step("config", "proton", f_proton)
+        self.step("config", "nvidia_kernel", nvidia_kernel)
+        self.step("config", "nvidia_userspace", nvidia_userspace)
+        for name in ("vkd3d_proton", "dxvk"):
+            d["config"][name] = unknown("staged prefix is read at finish")
         d["config"]["run_seconds"] = known(seconds, "--seconds") if seconds is not None else unknown("no --seconds")
         d["config"]["display"] = known(display, "--display") if display else unknown("no --display")
         self.step("config", "host", lambda: self.host_sample("start"))
@@ -429,11 +534,11 @@ class Prov:
         """GPU model and driver version from the NVIDIA proc files (the host side; Proton reports the same GPU)."""
         info = {}
         try:
-            with open("/proc/driver/nvidia/version") as f:
+            with (NVIDIA_PROC / "version").open() as f:
                 info["driver"] = f.readline().strip()[:160]
         except OSError as e:
             info["driver_error"] = str(e)
-        for p in sorted(glob.glob("/proc/driver/nvidia/gpus/*/information"))[:1]:
+        for p in sorted(glob.glob(str(NVIDIA_PROC / "gpus/*/information")))[:1]:
             with open(p) as f:
                 for line in f:
                     if line.startswith(("Model:", "Bus Location:")):
@@ -447,6 +552,11 @@ class Prov:
         d = self.doc
         p = self.p
         d["run"]["finished_at"] = now_iso()
+        for name in ("proton", "nvidia_kernel", "nvidia_userspace"):
+            d["config"].setdefault(name, unknown("no run-start sample recorded"))
+        self.step("config", "vkd3d_proton",
+                  lambda: prefix_version(self.run_dir, "vkd3d-proton", ("d3d12core.dll", "d3d12.dll")))
+        self.step("config", "dxvk", lambda: prefix_version(self.run_dir, "DXVK", ("dxgi.dll", "d3d11.dll")))
         # Host at the end of the run; build_lock_held = held at start or at the end (a build that started and ended
         # inside the run escapes both samples: the load average still shows it).
         self.step("outcome", "host_end", lambda: self.host_sample("finish"))
@@ -611,7 +721,7 @@ class Prov:
                 d["build"][name] = unknown("no start phase (run made before runprov)")
         if "exe" in d["build"] and not is_known(d["build"]["exe"]):
             self.step("build", "exe", lambda: self.exe_after())
-        for name in ("env", "proton", "display"):
+        for name in ("env", "display"):
             if name not in d["config"]:
                 d["config"][name] = unknown("no start phase (run made before runprov)")
         return d

@@ -9,7 +9,9 @@
  * 2. Random draws (interleaved and separate buffers, odd strides and offsets, disabled attributes, base_index,
  *    one INLINE_ARRAY plan) through rsx_vertex_fetch_plan_prepare -> rsx_vg_plan -> rsx_vg_write_block -> vg_fetch
  *    per vertex, against rsx_vertex_fetch_many's float4 slots, bit for bit; every load stays inside the block.
- * 3. The fallbacks: a divided attribute (DIVIDED), an unmapped span (UNMAPPED), no inputs, the block cap (BIG).
+ * 3. The fallbacks: a divided attribute (DIVIDED), frequency 1 with the modulo bit (DIVIDED, patch 2240: every vertex reads
+ *    element 0, not vertex_id + base), an unmapped span (UNMAPPED), no inputs, the block cap (BIG); rsx_vg_element against
+ *    rsx_vertex_element_index only where rsx_vertex_freq_plain holds, rsx_vg_plain == rsx_vertex_freq_plain.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
@@ -131,7 +133,7 @@ static int run_draw(rsx_vertex_fetch_plan* p, u32 count, u32 max_block, unsigned
     rsx_vertex_fetch_plan_prepare(p, g_refs, count);
     const int why = rsx_vg_plan(p, max_block, &g_d);
     if (why != RSX_VG_OK) return why;
-    if (!rsx_vertex_fetch_many(p, g_refs, count, g_cpu, p->layout.stride)) { printf("  cpu fetch failed\n"); (*bad)++; return why; }
+    if (!rsx_vertex_fetch_many(p, g_refs, count, g_cpu)) { printf("  cpu fetch failed\n"); (*bad)++; return why; }
     if (g_d.block_bytes > sizeof g_block) { (*bad)++; return why; }
     memset(g_block, 0xEE, g_d.block_bytes + 64);
     rsx_vg_write_block(&g_d, g_block);
@@ -228,13 +230,27 @@ static void part3(void)
         }
         CHECK(same && g_oob == oob0, "part 3: out-of-span elements clamp to the last element");
     }
-    {
-        int same = 1;
+    {   /* the GPU payload only where the frequency is plain; frequency 1 with modulo reads element 0 for every vertex (patch 2240) */
+        int same = 1, mod = 1;
         for (u32 i = 0; i < (1u << 20); i++) {
             rsx_vertex_ref r = { rnd() ^ (rnd() << 21), rnd() ^ (rnd() << 21) };
-            same &= rsx_vg_element(&r) == rsx_vertex_element_index(r.vertex_id, r.base_index, i & 1u, (i >> 1) & 1u);
+            const u32 freq = i & 1u, m = (i >> 1) & 1u;
+            const u32 want = rsx_vertex_element_index(r.vertex_id, r.base_index, freq, m);
+            if (rsx_vertex_freq_plain(freq, m)) same &= rsx_vg_element(&r) == want;
+            else mod &= want == r.vertex_id % freq && want == 0u;
         }
-        CHECK(same, "part 3: rsx_vg_element == rsx_vertex_element_index (frequency 0/1) on 2^20 random refs");
+        CHECK(same && mod, "part 3: rsx_vg_element == rsx_vertex_element_index where the frequency is plain, element 0 for frequency 1 + modulo, 2^20 random refs");
+        int eq = 1;
+        for (u32 f = 0; f < 8u; f++) for (u32 m = 0; m < 2u; m++) eq &= rsx_vg_plain(f, m) == rsx_vertex_freq_plain(f, m);
+        CHECK(eq, "part 3: rsx_vg_plain == rsx_vertex_freq_plain (frequency 0-7, modulo 0/1)");
+    }
+    {   /* frequency 1 with the modulo bit is not a per-vertex array: the draw stays on the CPU; with division it is plain */
+        memset(&p, 0, sizeof p); rsx_vertex_layout_plan_init(&p.layout, 0x3u); p.guest_ptr = guest_ptr;
+        set_attr(&p, 0, RSX_VTX_TYPE_FLOAT, 3, 12, 0, 0); set_attr(&p, 1, RSX_VTX_TYPE_HALF, 2, 4, 4096, 1);
+        p.divider_mask = 2u;
+        CHECK(run_draw(&p, 16, 64u << 20, &comps, &bad) == RSX_VG_DIVIDED, "part 3: frequency 1 + modulo (divider_mask bit) stays on the CPU");
+        p.divider_mask = 0u;
+        CHECK(run_draw(&p, 16, 64u << 20, &comps, &bad) == RSX_VG_OK && bad == 0, "part 3: frequency 1 + division is plain: GPU path, same values");
     }
     memset(&p, 0, sizeof p); rsx_vertex_layout_plan_init(&p.layout, 0u);
     CHECK(run_draw(&p, 16, 64u << 20, &comps, &bad) == RSX_VG_NO_INPUTS, "part 3: no inputs stays on the CPU");

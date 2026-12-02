@@ -60,7 +60,7 @@ static int g_fail;
 #define CUR0 0x20000u
 #define PSRC 0x180000u /* parameter source blocks, 0x1000 per batch */
 #define SURFEA(i) (0x10000000u + (uint32_t)(i) * 0x00800000u)
-#define MAXT 128
+#define MAXT 256
 
 static uint32_t modva(kz3_gpost_build b, int id)
 {
@@ -86,6 +86,10 @@ typedef struct {
 static uint32_t g_ov_cols, g_ov_rows; /* grid override for test_grids */
 static uint32_t g_ov_th, g_ov_tw,
     g_ov_pitch; /* tile height / width / pitch overrides (0 = the default 90 / 160 / 5120) */
+/* KZ3_GPOST_E31 (patch 2237) fixture: S36 as at 720p (input surface 2 640x360, destination surface 0 from its origin, 8x12 tiles
+ * of 160x60), plus overrides for the negative controls: the last batch's module job, its destination surface, its excl word */
+static int g_e31_fix, g_e31_lastjob, g_e31_dsurf = -1, g_e31_insurf = -1;
+static uint32_t g_e31_excl, g_e31_tw, g_e31_cols, g_e31_th, g_e31_rows; /* tiling overrides (0 = 160x60, 8x12) */
 static fb_t g_b[KZ3_GPOST_MAXB];
 static int g_nb;
 static uint32_t g_cur;
@@ -95,6 +99,10 @@ static uint32_t alloc(uint32_t bytes, uint32_t al)
     g_cur = (g_cur + al - 1) & ~(al - 1);
     uint32_t a = g_cur;
     g_cur += bytes;
+    if (g_cur > PSRC) { /* the fixture's lists would run into the parameter source blocks */
+        printf("FAIL fixture: allocation 0x%X past PSRC 0x%X\n", g_cur, PSRC);
+        exit(1);
+    }
     return a;
 }
 static void put64(uint32_t ea, uint32_t hi, uint32_t lo)
@@ -203,6 +211,15 @@ static void make_spec(int i, const kz3_gpost_row* r, spec_t* s)
     if (r->job == 28) s->bx[0] = 4;
     if (r->job == 34) s->by[0] = 3;
     s->dsurf = (i * 3 + 5) % KZ3_GPOST_NSURF;
+    if (g_e31_fix && r->seq == 36) {
+        s->surf[0] = g_e31_insurf >= 0 ? g_e31_insurf : 2;
+        s->dsurf = g_e31_dsurf >= 0 ? g_e31_dsurf : 0;
+        s->x0 = s->y0 = 0;
+        s->cols = g_e31_cols ? g_e31_cols : 8;
+        s->rows = g_e31_rows ? g_e31_rows : 12;
+        s->tw = g_e31_tw ? g_e31_tw : 160;
+        s->th = g_e31_th ? g_e31_th : 60;
+    }
     s->hiflags = r->seq == 7 ? 0x4000u : r->seq == 11 ? 0x2000u : 0;
     for (int j = 0; j < s->np; j++) s->pea[j] = PSRC + 0x1000u * (uint32_t)i + 0x100u * (uint32_t)j;
     if (r->job == 30) { /* 0x20 block, then idx9 (160x90x4, pitch 640) in 0x4000 chunks */
@@ -263,7 +280,7 @@ static void build_batch(kz3_gpost_build bld, int i, const kz3_gpost_row* r)
     g_mem[(f->B + KZ3_GPOST_B_COUNT) / 4] = f->ntile;
     g_mem[(f->B + KZ3_GPOST_B_ENTRIES) / 4] = f->ent;
     g_mem[(f->B + KZ3_GPOST_B_MASK) / 4] = r->mask;
-    g_mem[(f->B + KZ3_GPOST_B_EXCL) / 4] = r->excl;
+    g_mem[(f->B + KZ3_GPOST_B_EXCL) / 4] = r->excl | (g_e31_fix && r->seq == 36 ? g_e31_excl : 0u);
     g_mem[(f->B + KZ3_GPOST_B_CTX) / 4] = 0;
     for (uint32_t t = 0; t < f->ntile; t++) {
         uint32_t row = t / s->cols, col = t % s->cols;
@@ -315,7 +332,7 @@ static void build_batch(kz3_gpost_build bld, int i, const kz3_gpost_row* r)
             lo = cmdR(8, 1, 0, 4, &hi);
             put64(ea + 8u * (uint32_t)n++, hi, lo);
         }
-        lo = cmdU(0x2000, 1, 0, 2, 0, modva(bld, r->job), &hi);
+        lo = cmdU(0x2000, 1, 0, 2, 0, modva(bld, g_e31_fix && g_e31_lastjob && r->seq == 36 ? g_e31_lastjob : r->job), &hi);
         put64(ea + 8u * (uint32_t)n++, hi, lo);
         if (s->mode) {
             lo = cmdU(0, 0, 0, 0, 1, 0, &hi);
@@ -367,6 +384,7 @@ static void build_frame(kz3_gpost_build bld, uint32_t S, uint32_t frame)
     for (int i = 0; i < KZ3_GPOST_NSURF; i++) {
         uint32_t a = REND + KZ3_GPOST_SURF_BASE + (uint32_t)i * KZ3_GPOST_SURF_STRIDE;
         uint32_t w = i == 9 ? 160 : 1280, h = i == 9 ? 90 : 720;
+        if (g_e31_fix && i == 2) w = 640, h = 360;
         g_mem[a / 4 + 0] = SURFEA(i);
         g_mem[a / 4 + 1] = w;
         g_mem[a / 4 + 2] = h;
@@ -1271,6 +1289,158 @@ static void test_capacity(kz3_gpost_build b, const char* tag)
 }
 
 /* ---- 64-bit products: values from guest memory must not wrap in 32 bits ---- */
+/* KZ3_GPOST_E31: the claim of the last batch (S36) and its negative controls; find() never writes guest memory */
+static kz3_gpost_plan g_e31_plan;
+static int e31_find(kz3_gpost_build b, int aa, int ready, uint32_t* w)
+{
+    return kz3_gpost_e31_find(&M, b, ITEM, REND, aa, ready, &g_e31_plan, w);
+}
+/* mode 1's guest write: mask_off zeroes the claimed batch's mask; mask_restore puts 0x100 back only while the list is the same
+ * and the word still holds the 0 (the next frame's list build may already have run) */
+static int g_cas_calls;
+static int cas_fake(void* u, uint32_t ea, uint32_t expect, uint32_t v)
+{
+    (void)u;
+    g_cas_calls++;
+    if (g_mem[ea / 4] != expect) return 0;
+    g_mem[ea / 4] = v;
+    g_writes++;
+    return 1;
+}
+static void test_e31_mask(kz3_gpost_build b, const char* tag)
+{
+    uint32_t w[KZ3_E31_W_N];
+    kz3_gpost_e31_held h;
+    build_frame(b, S_K4, 0x610);
+    CHECK(e31_find(b, 1, 1, w) == KZ3_E31_OK, "%s: mask fixture claims", tag);
+    const uint32_t B = w[KZ3_E31_W_BATCH], mw = (B + KZ3_GPOST_B_MASK) / 4;
+    memcpy(g_snap, g_mem, sizeof g_mem);
+    g_writes = 0;
+    kz3_gpost_e31_mask_off(&M, REND, w, &h);
+    CHECK(g_mem[mw] == 0 && g_writes == 1 && h.batch == B, "%s: mask_off zeroes [S36+0xC] only (%u writes, mask 0x%X)", tag,
+          g_writes, g_mem[mw]);
+    g_mem[mw] = g_snap[mw];
+    CHECK(memcmp(g_snap, g_mem, sizeof g_mem) == 0, "%s: mask_off wrote outside [S36+0xC]", tag);
+    g_mem[mw] = 0;
+    CHECK(e31_find(b, 1, 1, w) == KZ3_E31_REJ_NO100, "%s: with the mask zeroed the runner predicate is false", tag);
+    /* normal restore, both paths (read/write, cas) */
+    CHECK(kz3_gpost_e31_mask_restore(&M, NULL, REND, &h) == 1 && g_mem[mw] == 0x100u && h.batch == 0, "%s: restore", tag);
+    CHECK(kz3_gpost_e31_mask_restore(&M, NULL, REND, &h) == 0 && g_mem[mw] == 0x100u, "%s: a second restore does nothing", tag);
+    CHECK(e31_find(b, 1, 1, w) == KZ3_E31_OK, "%s: restored batch claims again", tag);
+    kz3_gpost_e31_mask_off(&M, REND, w, &h);
+    g_cas_calls = 0;
+    CHECK(kz3_gpost_e31_mask_restore(&M, cas_fake, REND, &h) == 1 && g_mem[mw] == 0x100u && g_cas_calls == 1,
+          "%s: restore through cas", tag);
+    /* the next frame's build already wrote the word (another step's mask 0x8): left alone, both paths */
+    kz3_gpost_e31_mask_off(&M, REND, w, &h);
+    g_mem[mw] = 0x8u;
+    NEG("e31: restore over a rewritten mask (rw path)", kz3_gpost_e31_mask_restore(&M, NULL, REND, &h) == -2 && g_mem[mw] == 0x8u);
+    kz3_gpost_e31_mask_off(&M, REND, w, &h);
+    g_mem[mw] = 0x8u;
+    NEG("e31: restore over a rewritten mask (cas path)", kz3_gpost_e31_mask_restore(&M, cas_fake, REND, &h) == -2 && g_mem[mw] == 0x8u);
+    /* the list was rebuilt (other array, other length, other last batch): left alone even with the word still 0 */
+    kz3_gpost_e31_mask_off(&M, REND, w, &h);
+    g_mem[(REND + KZ3_GPOST_R_LIST) / 4] = LIST + 0x100u;
+    NEG("e31: restore after the list pointer changed", kz3_gpost_e31_mask_restore(&M, NULL, REND, &h) == -1 && g_mem[mw] == 0);
+    g_mem[(REND + KZ3_GPOST_R_LIST) / 4] = LIST;
+    kz3_gpost_e31_mask_off(&M, REND, w, &h);
+    g_mem[(REND + KZ3_GPOST_R_COUNT) / 4] -= 1u;
+    NEG("e31: restore after the list count changed", kz3_gpost_e31_mask_restore(&M, NULL, REND, &h) == -1 && g_mem[mw] == 0);
+    g_mem[(REND + KZ3_GPOST_R_COUNT) / 4] += 1u;
+    kz3_gpost_e31_mask_off(&M, REND, w, &h);
+    const uint32_t lastw = (LIST + 4u * (uint32_t)(g_nb - 1)) / 4;
+    g_mem[lastw] = B + 0x40u;
+    NEG("e31: restore after the last batch changed", kz3_gpost_e31_mask_restore(&M, NULL, REND, &h) == -1 && g_mem[mw] == 0);
+    g_mem[lastw] = B;
+}
+static void test_e31(kz3_gpost_build b, const char* tag)
+{
+    uint32_t w[KZ3_E31_W_N];
+    g_e31_fix = 1;
+    build_frame(b, S_K4, 0x600);
+    memcpy(g_snap, g_mem, sizeof g_mem);
+    g_writes = 0;
+    int r = e31_find(b, 1, 1, w);
+    CHECK(r == KZ3_E31_OK, "%s: e31 claims the 720p S36 (got %d)", tag, r);
+    const uint32_t lastB = BAT0 + 0x20u * (uint32_t)(g_nb - 1);
+    CHECK(w[KZ3_E31_W_DST_EA] == SURFEA(0) && w[KZ3_E31_W_DST_PITCH] == 5120 && w[KZ3_E31_W_UP_EA] == SURFEA(2) &&
+              w[KZ3_E31_W_UP_PITCH] == 2560 && w[KZ3_E31_W_W] == 1280 && w[KZ3_E31_W_H] == 720 && w[KZ3_E31_W_SW] == 640 &&
+              w[KZ3_E31_W_SH] == 360 && w[KZ3_E31_W_TW] == 160 && w[KZ3_E31_W_TH] == 60 && w[KZ3_E31_W_COLS] == 8 &&
+              w[KZ3_E31_W_ROWS] == 12 && w[KZ3_E31_W_BATCH] == lastB && w[KZ3_E31_W_SEQ] == 0 && w[KZ3_E31_W_MODE] == 0,
+          "%s: e31 claim words (dst 0x%08X/%u up 0x%08X/%u tile %ux%u grid %ux%u batch 0x%08X)", tag, w[KZ3_E31_W_DST_EA],
+          w[KZ3_E31_W_DST_PITCH], w[KZ3_E31_W_UP_EA], w[KZ3_E31_W_UP_PITCH], w[KZ3_E31_W_TW], w[KZ3_E31_W_TH],
+          w[KZ3_E31_W_COLS], w[KZ3_E31_W_ROWS], w[KZ3_E31_W_BATCH]);
+    CHECK(g_writes == 0 && memcmp(g_snap, g_mem, sizeof g_mem) == 0, "%s: e31 find wrote guest memory (%u writes)", tag, g_writes);
+    NEG("e31: host AA off does not claim", e31_find(b, 0, 1, w) == KZ3_E31_REJ_AAOFF);
+    NEG("e31: GPU side not ready does not claim", e31_find(b, 1, 0, w) == KZ3_E31_REJ_NOTREADY);
+    /* S36 would not run this call (S without 0x100) */
+    g_mem[(ITEM + KZ3_GPOST_ITEM_S) / 4] = S_K4 & ~0x100u;
+    NEG("e31: predicate false (S lacks 0x100) does not claim", e31_find(b, 1, 1, w) == KZ3_E31_REJ_NO100);
+    g_mem[(ITEM + KZ3_GPOST_ITEM_S) / 4] = S_K4;
+    /* the list ends before S36 (its last batch is S35, mask 0x8) */
+    g_mem[(REND + KZ3_GPOST_R_COUNT) / 4] = (uint32_t)g_nb - 1u;
+    NEG("e31: last batch not S36 (mask 0x8) does not claim", e31_find(b, 1, 1, w) == KZ3_E31_REJ_NO100);
+    g_mem[(REND + KZ3_GPOST_R_COUNT) / 4] = (uint32_t)g_nb;
+    /* excl != 0 */
+    g_e31_excl = 0x4;
+    build_frame(b, S_K4, 0x601);
+    NEG("e31: excl != 0 does not claim", e31_find(b, 1, 1, w) == KZ3_E31_REJ_NO100);
+    g_e31_excl = 0;
+    /* the last batch with mask 0x100 runs another module (an MLAA-like step, not an Upsample) */
+    g_e31_lastjob = 35;
+    build_frame(b, S_K4, 0x602);
+    NEG("e31: mask-0x100 batch of another job does not claim", e31_find(b, 1, 1, w) == KZ3_E31_REJ_PARSE);
+    g_e31_lastjob = 0;
+    /* destination == idx2 */
+    g_e31_dsurf = 2;
+    build_frame(b, S_K4, 0x603);
+    NEG("e31: destination idx2 does not claim", e31_find(b, 1, 1, w) == KZ3_E31_REJ_PARSE);
+    g_e31_dsurf = -1;
+    /* idx0 not 720p */
+    build_frame(b, S_K4, 0x604);
+    g_mem[(REND + KZ3_GPOST_SURF_BASE) / 4 + 1] = 1920;
+    NEG("e31: idx0 not 1280 wide does not claim", e31_find(b, 1, 1, w) == KZ3_E31_REJ_SIZE);
+    /* the input is not surface 2 (surface 3, 1280x720: the parse accepts it, the claim must not) */
+    g_e31_insurf = 3;
+    build_frame(b, S_K4, 0x606);
+    NEG("e31: input surface 3 instead of 2 does not claim", e31_find(b, 1, 1, w) == KZ3_E31_REJ_PARSE);
+    g_e31_insurf = -1;
+    /* surface 2 not 640x360 (each dimension alone) */
+    const uint32_t s2a = (REND + KZ3_GPOST_SURF_BASE + 2u * KZ3_GPOST_SURF_STRIDE) / 4;
+    build_frame(b, S_K4, 0x607);
+    g_mem[s2a + 1] = 648;
+    NEG("e31: idx2 648 wide does not claim", e31_find(b, 1, 1, w) == KZ3_E31_REJ_SIZE);
+    build_frame(b, S_K4, 0x608);
+    g_mem[s2a + 2] = 368;
+    NEG("e31: idx2 368 high does not claim", e31_find(b, 1, 1, w) == KZ3_E31_REJ_SIZE);
+    /* a tiling that covers 1280x720 exactly but with a tile width that is not a multiple of 8 (64x3 tiles of 20x240: a width
+     * that is not a multiple of 8 needs >= 64 columns, and the input word's 8-bit row count needs >= 3 rows) */
+    g_e31_tw = 20;
+    g_e31_cols = 64;
+    g_e31_th = 240;
+    g_e31_rows = 3;
+    build_frame(b, S_K4, 0x609);
+    NEG("e31: tile width 20 (not a multiple of 8) does not claim", e31_find(b, 1, 1, w) == KZ3_E31_REJ_SIZE);
+    /* the same shape with a multiple of 8 (40x3 tiles of 32x240) claims: the case above fails for its tile width only */
+    g_e31_tw = 32;
+    g_e31_cols = 40;
+    g_e31_th = 240;
+    g_e31_rows = 3;
+    build_frame(b, S_K4, 0x60A);
+    CHECK(e31_find(b, 1, 1, w) == KZ3_E31_OK && w[KZ3_E31_W_TW] == 32 && w[KZ3_E31_W_COLS] == 40 && w[KZ3_E31_W_TH] == 240,
+          "%s: e31 claims a 40x3 tiling of 32x240", tag);
+    g_e31_tw = g_e31_cols = g_e31_th = g_e31_rows = 0;
+    test_e31_mask(b, tag);
+    /* the generic fixture (its S36 reads a 1280-wide surface and writes elsewhere) does not claim */
+    g_e31_fix = 0;
+    build_frame(b, S_K4, 0x605);
+    NEG("e31: the generic fixture's S36 does not claim", e31_find(b, 1, 1, w) != KZ3_E31_OK);
+    /* P1 with nothing claimed still writes nothing after the e31 cases */
+    g_writes = 0;
+    run(b, 0);
+    CHECK(g_writes == 0, "%s: P1 with nothing claimed wrote %u words after the e31 cases", tag, g_writes);
+}
+
 static void test_wrap(kz3_gpost_build b, const char* tag)
 {
     /* tile destinations: row*th*pitch with th = pitch = 0x8000 is 2^30 per row; at row 4 a 32-bit sum wraps back onto tile 0's address */
@@ -1370,6 +1540,7 @@ int main(void)
         test_ea_edges(bs[k], tags[k]);
         test_capacity(bs[k], tags[k]);
         test_wrap(bs[k], tags[k]);
+        test_e31(bs[k], tags[k]);
     }
     printf(g_fail ? "FAIL %d\n" : "PASS\n", g_fail);
     return g_fail != 0;
