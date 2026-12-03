@@ -93,7 +93,7 @@ Use the [issue forms](.github/ISSUE_TEMPLATE) (bug report, performance report, f
 
 ## Building
 
-Building from source is described in [docs/BUILDING.md](docs/BUILDING.md) (repository layout: [docs/BUILDING.md](docs/BUILDING.md#repository-layout)). The installer does the same build on your machine from your own game files.
+Building from source is described in [docs/BUILDING.md](docs/BUILDING.md) (repository layout: [docs/BUILDING.md](docs/BUILDING.md#repository-layout); where each part of the code lives: [docs/CODEMAP.md](docs/CODEMAP.md)). The installer does the same build on your machine from your own game files.
 
 <p align="center"><img src="docs/assets/divider-hazard.png" width="900" alt=""></p>
 
