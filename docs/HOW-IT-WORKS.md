@@ -86,6 +86,8 @@ bug on the unpatched code and its cure on the patched code.
 
 ## Conventions in the source
 
+A map of the source tree, the layers and where to change what: [CODEMAP.md](CODEMAP.md).
+
 - Original function addresses are kept in comments (`// @0x00123abc`).
 - Values not yet recovered from the binary are marked `ASSUMPTION:`.
 - Features the PS3 game does not have are marked `ENHANCEMENT:`. Display improvements may be on by default; anything
