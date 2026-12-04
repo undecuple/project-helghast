@@ -68,6 +68,8 @@ What each must contain: [docs/GETTING-FILES.md](docs/GETTING-FILES.md); regions,
 3. It lifts and compiles the game's code on your machine (about 10 minutes on a fast PC); no game code, assets or keys are shipped or downloaded.
 4. Start the game with `Project Helghast.exe` or its shortcuts. With the portable zip, run `run.cmd` once first: it does steps 2 and 3. Never start `kz3.exe` directly.
 
+If the optional Windows portable setup window is included, open `Helghast Setup.exe` to build the game. `run.cmd` still works as the console fallback.
+
 Do not install into a OneDrive folder. Saves and settings: [docs/INSTALL.md](docs/INSTALL.md). Changes per version: [CHANGELOG.md](CHANGELOG.md). Nothing goes online unless you turn it on: [docs/PRIVACY.md](docs/PRIVACY.md).
 
 <p align="center"><img src="docs/assets/divider-rule.png" width="900" alt=""></p>
