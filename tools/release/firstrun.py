@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """First-run build pipeline for the release installer and the portable zip.
 
 Runs the checks, then lifts and compiles the port on the player's machine, as a table of steps (name, weight, command
@@ -24,6 +25,7 @@ builder, done-marker). Standard library only, Python 3.11+, Windows and Linux.
                uses that folder as the dump; the ISO is only read. Files already extracted with the same size are kept;
                not enough free disk space (the missing bytes + 1 GiB) stops with a message before anything is written.
   --log-dir    folder the setup.exe / zip was started from (Inno passes {src}); not writable -> the temp folder
+  --strict-log-dir  require a writable --log-dir and a plain --log-name
   --log-name   default names.SETUP_LOG (Project-Helghast-setup.log); an earlier log of the same name is renamed with its start time
   --status-file  also keep the LOG line and the latest PROGRESS/RESULT line in this file (for the Inno wizard); after
                  RESULT ok=0 the REASON lines follow
@@ -34,7 +36,7 @@ builder, done-marker). Standard library only, Python 3.11+, Windows and Linux.
                (defaults: the arguments, else the last run's build/paths.json, else RPCS3's usual folder), runs the
                check until it passes (or the player quits), offers the one-shot version check (opt-in, asks first),
                writes kz3-install.ini, then builds with one console progress bar instead of the raw lines
-  --portable   with --interactive: saves and settings stay in the install folder (kz3-install.ini portable=1)
+  --portable   saves and settings stay in the install folder, also with a noninteractive build
   --bar        the console progress bar without the questions (the launcher's resume/rebuild in a console window)
   --font-dir   the player's PS3 firmware dev_flash/data/font folder (kz3.ini font_dir = KZ3_FONT_DIR; optional, pass 26;
                "-" = none, "auto" = font_guess beside the update); --interactive asks for it (default: RPCS3's
@@ -2225,6 +2227,47 @@ def _interrupt(*_):
     raise KeyboardInterrupt()
 
 
+def build_state(root, dump="", update="", eboot="", portable=None):
+    """Report the launcher's build states without healing paths or writing a log."""
+    la = _la()
+    ctx = Ctx(root=root, build=la.build_dir(root, portable))
+    try:
+        with open(ctx.b("paths.json"), encoding="utf-8") as file:
+            paths = json.load(file)
+    except (OSError, ValueError):
+        paths = None
+    if not isinstance(paths, dict) or not paths.get("dump"):
+        return {"action": "first-build", "paths": {}}
+    old = old_root(ctx)
+    if old:
+        for key in la.PATHS_KEYS:
+            path = paths.get(key)
+            if isinstance(path, str) and path and la.is_abs(path):
+                paths[key] = rebase_path(path, old, root)
+    paths = la.paths_abs(paths, root)
+    state = {"paths": {key: paths[key] for key in ("dump", "iso", "update", "eboot") if paths.get(key)}}
+    stamp = load_stamp(ctx)
+    finished = isinstance(stamp, dict) and bool(stamp) and os.path.isfile(ctx.b("kz3.exe"))
+
+    if dump and update and eboot:
+        import firstrun_check as fc
+        selected = (fc.resolve_dump(dump), fc.resolve_update(update), eboot)
+        recorded = (paths.get("iso") or paths["dump"], paths.get("update", ""), paths.get("eboot", ""))
+        if any(not same_dir(a, b) for a, b in zip(selected, recorded)):
+            return dict(state, action="rebuild" if finished else "first-build")
+    if any(paths.get(key) and not os.path.exists(paths[key]) for key in ("dump", "update", "eboot")):
+        return dict(state, action="missing-inputs")
+    if la.update_problem(paths.get("update")):
+        return dict(state, action="missing-inputs")
+    if not finished:
+        return dict(state, action="resume")
+    if root_moved(ctx)[0] or (paths.get("eboot") and stamp.get("eboot_stat") != eboot_stat(paths["eboot"])):
+        return dict(state, action="rebuild")
+    current = la.ctx_for(root, paths, portable).parts()
+    recorded = stamp.get("parts") or {}
+    return dict(state, action="rebuild" if any(current[key] != recorded.get(key) for key in current) else "run")
+
+
 def main(argv=None, steps=None, out=sys.stdout, ask=input):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--dump", default="")
@@ -2238,9 +2281,13 @@ def main(argv=None, steps=None, out=sys.stdout, ask=input):
     ap.add_argument("--toolchain", default="")
     ap.add_argument("--log-dir", default="")
     ap.add_argument("--log-name", default=DEFAULT_LOG_NAME)
+    ap.add_argument("--strict-log-dir", action="store_true",
+                    help="require a writable --log-dir instead of falling back to the system temp folder")
     ap.add_argument("--status-file", default="")
     ap.add_argument("--stop-file", default="")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--build-state", action="store_true",
+                    help="report the installed build state as JSON without writing any files")
     ap.add_argument("--interactive", action="store_true")
     ap.add_argument("--check-first", action="store_true",
                     help="with --interactive and --dump/--update (the folders from setup): check them first and ask "
@@ -2265,6 +2312,12 @@ def main(argv=None, steps=None, out=sys.stdout, ask=input):
     ap.add_argument("--shaders", choices=("auto", "on", "off"), default="auto",
                     help="the optional Prepare shaders step after the build (auto = kz3-install.ini, default off)")
     a = ap.parse_args(argv)
+    if a.build_state:
+        if any((a.dump, a.update, a.eboot)) and not all((a.dump, a.update, a.eboot)):
+            ap.error("--build-state needs either all three selected game paths or none")
+        root = os.path.abspath(a.root)
+        print(json.dumps(build_state(root, a.dump, a.update, a.eboot, portable=a.portable)), file=out)
+        return 0
     font_is_auto = False
     if a.font_dir == "-":     # the wizard's empty font page: none, not the last build's folder
         a.font_dir, a.font_dir_set = "", True
@@ -2273,6 +2326,14 @@ def main(argv=None, steps=None, out=sys.stdout, ask=input):
     if not a.dump and not a.interactive:
         ap.error("--dump is required (or --interactive)")
     root = os.path.abspath(a.root)
+    probe = would_write if a.dry_run else writable
+    strict_log = None
+    if a.strict_log_dir:
+        if a.log_name in ("", ".", "..") or os.path.basename(a.log_name) != a.log_name:
+            ap.error("--strict-log-dir requires a plain filename for --log-name")
+        if not a.log_dir or not probe(a.log_dir):
+            ap.error("--strict-log-dir requires a writable --log-dir")
+        strict_log = (os.path.join(a.log_dir, a.log_name), False)
     heal_moved_paths(root, os.path.abspath(a.build or _la().build_dir(root, a.portable)))   # before anything reads paths.json
     if font_is_auto:   # the earlier install's folder (an upgrade), else RPCS3's beside the update, else none
         a.font_dir = font_auto(a.update, os.path.abspath(a.build or _la().build_dir(root, a.portable)))
@@ -2280,7 +2341,8 @@ def main(argv=None, steps=None, out=sys.stdout, ask=input):
     notes, quit_early = [], False
     if a.interactive and not a.dry_run:
         try:
-            if not interactive(a, root, pick_log(log_dir, a.log_name)[0], notes, ask=ask, out=out):
+            interactive_log = (strict_log or pick_log(log_dir, a.log_name))[0]
+            if not interactive(a, root, interactive_log, notes, ask=ask, out=out):
                 quit_early = True
         except EOFError:   # stdin ended (a file or pipe fed to run.cmd ran out): stop plainly, not with a traceback
             print("\nNo more input: stopping before the build. Start it again and answer the questions.", file=out)
@@ -2332,9 +2394,13 @@ def main(argv=None, steps=None, out=sys.stdout, ask=input):
             ctx.facts, ctx.eboot = p.get("facts", {}), p.get("eboot", "")
     except (OSError, ValueError):
         pass
-    log_path, fallback = pick_log(log_dir, a.log_name, would_write if a.dry_run else None)
+    log_path, fallback = strict_log or pick_log(log_dir, a.log_name, probe)
     if a.dry_run:
         return dry_run(ctx, steps, log_path, fallback, out)
+    if a.portable and not a.interactive:
+        install_ini = _la().install_ini_path(root, portable=True)
+        if ini_parser(install_ini).get("install", "portable", fallback="0").strip() != "1":
+            _la().write_install_settings(root, [("install", "portable", "1")], portable=True)
     rotate(log_path)
     log = Log(log_path, redactor(ctx.root))
     r = Runner(ctx, steps, log, out, a.status_file or None)
