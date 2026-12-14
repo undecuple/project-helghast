@@ -225,6 +225,14 @@ def _open(url, headers=None, timeout=TIMEOUT, ctx=None):
     return _opener(ctx).open(req, timeout=timeout)
 
 
+def _chain_reader():
+    """-> function(TLS socket) -> the chain the server presented (unverified), or None when this Python cannot read it: the
+    public SSLSocket.get_unverified_chain is Python 3.13+ (the bundled Python is 3.13). A test hook may replace this."""
+    if hasattr(ssl.SSLSocket, "get_unverified_chain"):
+        return lambda t: t.get_unverified_chain()
+    return None
+
+
 def pinned_context(host, port=443, pin=ROOT_PIN, timeout=TIMEOUT):
     """-> (SSLContext, "") or (None, code). Step 1: a handshake that only reads the presented chain (no trust, NO HTTP request is
     sent on it, it is closed at once). The last certificate must have SHA-256 == pin, else stop (no fallback). Step 2: a
@@ -233,11 +241,12 @@ def pinned_context(host, port=443, pin=ROOT_PIN, timeout=TIMEOUT):
     probe.minimum_version = ssl.TLSVersion.TLSv1_2
     probe.check_hostname = False
     probe.verify_mode = ssl.CERT_NONE         # reads the chain only; never used for an HTTP request
-    if not hasattr(ssl.SSLSocket, "get_unverified_chain"):
+    read_chain = _chain_reader()
+    if read_chain is None:
         return None, "pin_failed"
     try:
         with socket.create_connection((host, port), timeout=timeout) as s, probe.wrap_socket(s, server_hostname=host) as t:
-            chain = t.get_unverified_chain()
+            chain = read_chain(t)
     except (OSError, ssl.SSLError):
         return None, "list_unreachable"
     if not chain:

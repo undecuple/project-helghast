@@ -45,8 +45,12 @@ def main():
                       ("virtual /dev_ paths are left", "'dev_'"), ("virtual /app_home paths are left", "'app_'"),
                       ("RedactLine applies every step to each line", "RedactLine(Lines[I]")):
         check(tok in iss, f"Pascal fallback: {what}")
-    check("merge_inno_log(sys.argv[1], sys.argv[2], None, sys.argv[4])" in merge and "ExpandConstant('{app}') + '\"'" in merge,
-          "the bundled-Python call passes the install folder ({app})")
+    # argv[4] of the call is the install folder: the last QArg, after the log, the result file and the library folder
+    app_arg = r"QArg\(Lib\) \+ ' ' \+ QArg\(ExpandConstant\('\{app\}'\)\)"
+    check("merge_inno_log(sys.argv[1], sys.argv[2], None, sys.argv[4])" in merge and re.search(app_arg, merge) is not None,
+          "the bundled-Python call passes the install folder ({app}) as argument 4")
+    check(re.search(app_arg, merge.replace("QArg(ExpandConstant('{app}'))", "QArg(Lib)")) is None,
+          "negative control: without the {app} argument the pattern does not match")
     check("LoadStringsFromLockedFile(ExpandConstant('{log}')" in merge,
           "the fallback reads Inno's open log with shared access (LoadStringsFromLockedFile, Inno Setup 6.7.3)")
     check(not re.search(r"LoadStringsFromFile\(", merge), "no plain LoadStringsFromFile on the open log")

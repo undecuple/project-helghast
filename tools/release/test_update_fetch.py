@@ -162,6 +162,23 @@ sys.exit(0)
 
 
 def alive(pid):
+    """True while process pid runs. Windows has no /proc, and os.kill(pid, 0) there is CTRL_C_EVENT (GenerateConsoleCtrlEvent),
+    a signal, not a probe: ask the process handle instead (WAIT_TIMEOUT = still running)."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        h = k32.OpenProcess(0x00100000 | 0x1000, False, pid)      # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False                                          # no such process (any more)
+        try:
+            return k32.WaitForSingleObject(h, 0) == 0x102          # WAIT_TIMEOUT: not signalled, still running
+        finally:
+            k32.CloseHandle(h)
     try:
         os.kill(pid, 0)
         with open(f"/proc/{pid}/stat") as f:
@@ -496,6 +513,7 @@ def tls_cases(U):
             return False
         srv = Srv(tls=good[:2])
         srv2 = Srv(tls=bad[:2])
+        real_reader = U._chain_reader
         try:
             US = "BCUS98234"
             pk, _ = make_pkg(US)
@@ -503,6 +521,19 @@ def tls_cases(U):
             srv2.add_list(US, [("01.14", "KZ3.pkg", pk, None, None)])
             kw = dict(allow_http=True, hosts=("127.0.0.1",), timeout=5, pin_suffixes=("127.0.0.1",))
             url = srv.lists.format(tid=US)
+            # T0: a Python that cannot read the presented chain (before 3.13) gets the plain pin_failed, no request, no fallback
+            U._chain_reader = lambda: None
+            r = U.read_list(url, pin=good[2], **kw)
+            check(r["code"] == "pin_failed" and not srv.reqs, f"T0 no chain reader: pin_failed, no request {r.get('code')}")
+            U._chain_reader = real_reader
+            if real_reader() is None:
+                # This Python lacks the public SSLSocket.get_unverified_chain (3.13+; the bundled Python is 3.13). The rest of the
+                # pinned path (pin compare, the root-only context, host name) still runs, through _ssl's own chain call.
+                print(f"note: Python {sys.version.split()[0]} has no SSLSocket.get_unverified_chain; T1-T5 read the chain via _ssl")
+                if not hasattr(getattr(ssl, "_ssl")._SSLSocket, "get_unverified_chain"):
+                    check(False, f"T* this Python ({sys.version.split()[0]}) cannot read a TLS chain at all: run with Python 3.13+")
+                    return True
+                U._chain_reader = lambda: (lambda t: t._sslobj.get_unverified_chain())
             r = U.read_list(url, pin=good[2], **kw)
             check(r["ok"] and r["pkgs"] and r["pkgs"][0]["version"] == "01.14" and len(srv.reqs) == 1,
                   f"T1 pin matches, list (with paramsfo) read over pinned TLS {r.get('code')}")
@@ -515,6 +546,7 @@ def tls_cases(U):
             r = U.fetch("kz3", US, os.path.join(tmp, "w"), consent=True, lists=srv.lists, pin="0" * 64, **kw)
             check(r["code"] == "pin_mismatch", "T5 fetch stops at the pin, no fallback")
         finally:
+            U._chain_reader = real_reader
             srv.stop()
             srv2.stop()
     return True
