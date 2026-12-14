@@ -230,6 +230,7 @@ def pinned_context(host, port=443, pin=ROOT_PIN, timeout=TIMEOUT):
     sent on it, it is closed at once). The last certificate must have SHA-256 == pin, else stop (no fallback). Step 2: a
     context that trusts only that root, CERT_REQUIRED and check_hostname on. Only this context ever carries a request."""
     probe = ssl.create_default_context()
+    probe.minimum_version = ssl.TLSVersion.TLSv1_2
     probe.check_hostname = False
     probe.verify_mode = ssl.CERT_NONE         # reads the chain only; never used for an HTTP request
     if not hasattr(ssl.SSLSocket, "get_unverified_chain"):
@@ -247,6 +248,7 @@ def pinned_context(host, port=443, pin=ROOT_PIN, timeout=TIMEOUT):
     if hashlib.sha256(root).hexdigest() != pin:      # MUT:pin
         return None, "pin_mismatch"
     ctx = ssl.create_default_context(cadata=ssl.DER_cert_to_PEM_cert(root))
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     # Sony's old root: weak signature digest and a non-critical Basic Constraints. Relaxed on THIS context only, which trusts
     # nothing but the pinned root; hostname checking and CERT_REQUIRED stay on.
     try:
@@ -255,6 +257,7 @@ def pinned_context(host, port=443, pin=ROOT_PIN, timeout=TIMEOUT):
         return None, "pin_failed"
     ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
     assert ctx.check_hostname and ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.minimum_version >= ssl.TLSVersion.TLSv1_2
     return ctx, ""
 
 

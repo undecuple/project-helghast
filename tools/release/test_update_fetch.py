@@ -113,6 +113,7 @@ class Srv:
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
         if tls:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             ctx.load_cert_chain(*tls)
             self.httpd.socket = ctx.wrap_socket(self.httpd.socket, server_side=True)
         self.httpd.handle_error = lambda *a: None     # a cut connection is the test, not noise
