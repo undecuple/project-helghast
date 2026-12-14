@@ -18,7 +18,7 @@ V = names.VERSION
 TAG = "v" + V
 GOOD = {"tag_name": TAG, "name": TAG, "draft": False, "prerelease": V.startswith("0."),
         "body": f"Project Helghast {V}. SHA256SUMS.",
-        "assets": [{"name": n} for n in rc.expected_assets(V)]}
+        "assets": [{"name": n} for n in (f"{names.SETUP_BASE}.exe", names.zip_name(V), "SHA256SUMS")]}
 fails = []
 
 
@@ -38,6 +38,9 @@ expect("good", rc.check_release(GOOD, TAG))
 expect("missing asset", rc.check_release(variant(assets=GOOD["assets"][:-1]), TAG), "missing asset " + rc.SUMS)
 expect("extra asset", rc.check_release(variant(assets=GOOD["assets"] + [{"name": "kz3.exe"}]), TAG),
        "unexpected asset kz3.exe")
+sidecar = f"{names.SETUP_BASE}.exe.sha256"
+expect("legacy sidecar rejected", rc.check_release(variant(assets=GOOD["assets"] + [{"name": sidecar}]), TAG),
+       f"unexpected asset {sidecar}")
 expect("wrong tag", rc.check_release(variant(tag_name="v9.9.9"), "v9.9.9"), "is not v" + V)
 expect("tag_name differs", rc.check_release(variant(tag_name="v9.9.9"), TAG), "tag_name")
 expect("draft", rc.check_release(variant(draft=True), TAG), "draft")
@@ -56,12 +59,17 @@ def write_assets(d, tamper=None):
         with open(os.path.join(d, n), "wb") as f:
             f.write(data)
         h = hashlib.sha256(data).hexdigest()
-        sums.append(f"{h}  {n}\n")
-        own = "0" * 64 if tamper == n + ".sha256" else h
-        with open(os.path.join(d, n + ".sha256"), "w") as f:
-            f.write(f"{own}  {n}\n")
+        sums.append(f"{h} *{n}\n")
     if tamper == "sums":
         sums[0] = "1" * 64 + f"  {setup}\n"
+    if tamper == "duplicate":
+        sums.append(sums[0])
+    if tamper == "extra":
+        sums.append("1" * 64 + "  another.exe\n")
+    if tamper == "malformed":
+        sums.append("not a checksum\n")
+    if tamper == "missing":
+        sums.pop()
     with open(os.path.join(d, rc.SUMS), "w") as f:
         f.writelines(sums)
     if tamper == "file":
@@ -71,7 +79,10 @@ def write_assets(d, tamper=None):
 
 for label, tamper, needle in (("hashes good", None, None), ("file changed", "file", "file is"),
                               ("SHA256SUMS wrong", "sums", "SHA256SUMS entry"),
-                              (".sha256 wrong", names.zip_name(V) + ".sha256", "disagree")):
+                              ("duplicate entry", "duplicate", "duplicate entry"),
+                              ("extra entry", "extra", "unexpected entry"),
+                              ("malformed line", "malformed", "malformed line"),
+                              ("missing entry", "missing", "SHA256SUMS entry")):
     with tempfile.TemporaryDirectory() as d:
         write_assets(d, tamper)
         expect(label, rc.check_hashes(d), needle)

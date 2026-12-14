@@ -178,7 +178,7 @@ ButtonNewFolder=&Make new folder
 DirExistsTitle=Folder exists
 DirDoesntExistTitle=Folder does not exist
 WelcomeLabel1={#AppName} {#AppVersion}
-WelcomeLabel2={#AppDescription}, built on your PC from your own game.%n%nThis installs the port's sources, the patched ps3recomp toolkit and a compiler. Then it checks your Killzone 3 disc dump (BCUS98234), the 1.14 update and the decrypted EBOOT, and builds the game here: 5 to 30 minutes.%n%nNothing is downloaded. Nothing of the game is copied unless you choose that (Advanced). What it builds holds the game's code in translated form: keep it to yourself.%n%nProject page: {#SiteText}
+WelcomeLabel2={#AppDescription}, built on your PC from your own game.%n%nThis installs the port's sources, the patched ps3recomp toolkit and a compiler. Then it checks your Killzone 3 disc dump (BCUS98234), the 1.14 update and the decrypted EBOOT, and builds the game here: 5 to 30 minutes.%n%nThe only download is the 1.14 update from Sony's update server, and only if you agree. Nothing of the game is copied unless you choose that (Advanced). What it builds holds the game's code in translated form: keep it to yourself.%n%nProject page: {#SiteText}
 FinishedHeadingLabel=Setup is done
 FinishedLabel={#AppName} is installed. Start it from the desktop or the Start menu.
 FinishedLabelNoIcons={#AppName} is installed.
@@ -222,6 +222,11 @@ Source: "{#Payload}\kz3-setup\release\rpcs3_locate.py"; DestDir: "{tmp}\vcheck";
 Source: "{#Payload}\kz3-setup\release\rpcs3_text.py"; DestDir: "{tmp}\vcheck"; Flags: dontcopy
 Source: "{#Payload}\kz3-setup\release\firstrun_check.py"; DestDir: "{tmp}\vcheck"; Flags: dontcopy
 Source: "{#Payload}\kz3-setup\release\iso9660.py"; DestDir: "{tmp}\vcheck"; Flags: dontcopy
+; The opt-in update download (update_fetch.py, host-tested with a fake server): its imports beside it
+Source: "{#Payload}\kz3-setup\release\update_fetch.py"; DestDir: "{tmp}\vcheck"; Flags: dontcopy
+Source: "{#Payload}\kz3-setup\release\rpcs3_proc.py"; DestDir: "{tmp}\vcheck"; Flags: dontcopy
+Source: "{#Payload}\kz3-setup\release\pathrules.py"; DestDir: "{tmp}\vcheck"; Flags: dontcopy
+Source: "{#Payload}\kz3-setup\release\firstrun_result.py"; DestDir: "{tmp}\vcheck"; Flags: dontcopy
 ; The EBOOT page's version test reads firstrun_check's own table of known EBOOTs (size, SHA-256), not a copy of it
 Source: "{#Payload}\kz3-setup\release\eboot_ids.json"; Flags: dontcopy
 ; run.cmd is the portable zip's entry point (firstrun.py --interactive); the installed copy uses the launcher
@@ -337,6 +342,9 @@ Type: dirifempty; Name: "{userappdata}\{#AppDirName}"
 
 [Code]
 var
+  ProgPageID: Integer;        { the progress page being shown (rpcs3-lookup, update-download, build) and its stable name;
+                              declared first: RunRpcs3Import and the fetch page set it before PageName is defined }
+  ProgPageName: String;
   DumpPage, UpdatePage: TInputDirWizardPage;
   DumpInfo: TNewStaticText;
   EuNoted, AsiaNoted, JpNoted, MixNoted: Boolean;
@@ -391,6 +399,55 @@ begin
   Result := BuildFailed and not BuildStopped;
 end;
 
+{ One quoted command-line argument. Windows reads \" as a literal quote, so a path that ends in a backslash ("D:\" at a drive
+  root) swallows the closing quote and the next argument: every trailing backslash is doubled (the C runtime turns 2n
+  backslashes before a quote into n). Every quoted path argument this script builds goes through here. }
+function QArg(S: String): String;
+var
+  N: Integer;
+begin
+  N := 0;
+  while (Length(S) - N > 0) and (S[Length(S) - N] = '\') do N := N + 1;
+  Result := '"' + S + Copy(S, Length(S) - N + 1, N) + '"';
+end;
+
+{ Has the helper process (the python the wizard started with ewNoWait) exited? It writes its PID to <result file>.pid at
+  start. False while it runs or before the file exists. }
+function WinOpenProcess(Access: Cardinal; Inherit: Integer; Pid: Cardinal): Cardinal;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WinGetExitCodeProcess(H: Cardinal; var Code: Cardinal): Integer;
+  external 'GetExitCodeProcess@kernel32.dll stdcall';
+function WinCloseHandle(H: Cardinal): Integer;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+var
+  FetchDeclined: Boolean;      { the player said No to the update download offer: not asked again in this setup run }
+
+{ The sentence added to the plain "update not found" help after a No: how to get the offer back. }
+function FetchHint: String;
+begin
+  Result := '';
+  if FetchDeclined then
+    Result := #13#10#13#10 + 'You chose not to download the update from Sony. To get that offer again, run setup again and answer Yes.';
+end;
+
+function HelperGone(PidFile: String): Boolean;
+var
+  Lines: TArrayOfString;
+  Pid: Integer;
+  H, Code: Cardinal;
+begin
+  Result := False;
+  if not (FileExists(PidFile) and LoadStringsFromFile(PidFile, Lines) and (GetArrayLength(Lines) >= 1)) then Exit;
+  Pid := StrToIntDef(Trim(Lines[0]), 0);
+  if Pid <= 0 then Exit;
+  H := WinOpenProcess($1000, 0, Pid);       { PROCESS_QUERY_LIMITED_INFORMATION }
+  if H = 0 then begin Result := True; Exit; end;
+  Code := 0;
+  if WinGetExitCodeProcess(H, Code) <> 0 then Result := Code <> 259;   { STILL_ACTIVE }
+  WinCloseHandle(H);
+end;
+
 function Field(Line, Key: String): String;
 var
   P: Integer;
@@ -432,7 +489,7 @@ begin
   Script := ExpandConstant('{tmp}\vcheck\version_check.py');
   Res := ExpandConstant('{tmp}\vcheck.result');
   L := '';
-  if Exec(Py, '"' + Script + '" --current "{#AppVersion}" --timeout 8 --result-file "' + Res + '"', '',
+  if Exec(Py, QArg(Script) + ' --current "{#AppVersion}" --timeout 8 --result-file ' + QArg(Res), '',
           SW_HIDE, ewWaitUntilTerminated, RC) then
     if LoadStringsFromFile(Res, Lines) and (GetArrayLength(Lines) >= 1) then L := Lines[0];
   { The one log line (merged into the install log next to setup.exe); offline is not an error dialog. }
@@ -1087,6 +1144,18 @@ begin
   Result := SourcePage.Values[1];     { the "Customise" checkbox }
 end;
 
+{ The Customise choice is remembered from an earlier setup (previous data), so a test walk (and a support log) must see it:
+  "customise: on|off" is logged when the page opens and after every click on a box. }
+procedure LogCustomise;
+begin
+  if IsAdvanced then Log('customise: on') else Log('customise: off');
+end;
+
+procedure CustomiseClick(Sender: TObject);
+begin
+  LogCustomise;
+end;
+
 function NewCheck(Page: TWizardPage; ATop: Integer; ACaption: String): TNewCheckBox;
 begin
   Result := TNewCheckBox.Create(Page);
@@ -1374,6 +1443,7 @@ begin
   Result := False;
   ResFile := ExpandConstant('{tmp}\rpcs3-result.txt');
   DeleteFile(ResFile);
+  DeleteFile(ResFile + '.pid');
   try
     ExtractTemporaryFiles('{tmp}\vcheck\*');
     ExtractTemporaryFile('eboot_ids.json');
@@ -1385,13 +1455,20 @@ begin
   { the command name only: the arguments hold the player's paths }
   Log('rpcs3_import: ' + Copy(Args, 1, Pos(' ', Args + ' ') - 1));
   if not Exec(ExpandConstant('{tmp}\vcheck\python\python.exe'),
-      '-I "' + ExpandConstant('{tmp}\vcheck\rpcs3_import.py') + '" ' + Args + ' --out "' + ResFile + '"', '',
+      '-I ' + QArg(ExpandConstant('{tmp}\vcheck\rpcs3_import.py')) + ' ' + Args + ' --out ' + QArg(ResFile), '',
       SW_HIDE, ewNoWait, RC) then Exit;
   Pg := CreateOutputMarqueeProgressPage('Your RPCS3', Caption);
+  ProgPageID := Pg.ID;
+  ProgPageName := 'rpcs3-lookup';
+  Log('page: rpcs3-lookup');
   Pg.Show;
   try
     for I := 1 to 3000 do begin     { up to 5 minutes: a sleeping disk spins up first }
       if FileExists(ResFile) then Break;
+      if (HelperGone(ResFile + '.pid') or ((I > 300) and not FileExists(ResFile + '.pid'))) and not FileExists(ResFile) then begin
+        Log('rpcs3_import: the helper ended without a result');     { it exited, or never started }
+        Break;
+      end;
       Pg.Animate;
       Sleep(100);
     end;
@@ -1435,7 +1512,7 @@ begin
     if MsgBox('Found RPCS3 at ' + Root + #13#10#13#10 + 'Use it for the game files? Setup looks only at Killzone 3 ' +
         '(BCUS98234, BCES01007, BCAS25008, BCJS30066) in it, in place.', mbConfirmation, MB_YESNO) <> IDYES then Exit;
   end;
-  if not Rpcs3Run('--resolve --rpcs3 "' + RemoveBackslashUnlessRoot(Root) + '"', 'Looking for Killzone 3 in your RPCS3...',
+  if not Rpcs3Run('--resolve --rpcs3 ' + QArg(Root), 'Looking for Killzone 3 in your RPCS3...',
       Lines) then begin
     MsgBox('The RPCS3 lookup did not run. You can pick the game folders yourself (untick the RPCS3 box on the ' +
       'previous page).', mbError, MB_OK);
@@ -1479,6 +1556,7 @@ begin
     'changed, never copied (an ISO is the one exception: its files are copied out of it).', False, False);
   SourcePage.Add('Use my RPCS3 install (setup finds the disc, the update and the EBOOT for you)');
   SourcePage.Add('Customise: copy the game files, fonts, CPU, window, language, shaders, cleanup');
+  SourcePage.CheckListBox.OnClickCheck := @CustomiseClick;
   RpcsPage := CreateInputDirPage(SourcePage.ID, 'Your RPCS3 folder',
     'Setup looks at Killzone 3 in your RPCS3.',
     'Pick the folder of your RPCS3 (the one with rpcs3.exe or its config folder). Leave it empty to look in ' +
@@ -1583,6 +1661,7 @@ begin
   WizardForm.SelectDirLabel.Width := WizardForm.SelectDirLabel.Left + WizardForm.SelectDirLabel.Width -
     WizardForm.SelectDirBitmapImage.Left;
   WizardForm.SelectDirLabel.Left := WizardForm.SelectDirBitmapImage.Left;
+  Log('page: welcome');     { the first page is shown right after this; the walk and support logs start from here }
 end;
 
 { Kept with the uninstall entry for the next install over this one }
@@ -1629,8 +1708,34 @@ begin
   if MemoTasksInfo <> '' then Result := Result + NewLine + NewLine + MemoTasksInfo;
 end;
 
+{ A stable name for each page (support logs and the Proton walk read "page: <name>" lines from the setup log; never a numeric id,
+  which changes with the page list). }
+
+function PageName(PageID: Integer): String;
+begin
+  if (ProgPageID <> 0) and (PageID = ProgPageID) then Result := ProgPageName
+  else if PageID = wpWelcome then Result := 'welcome'
+  else if PageID = wpLicense then Result := 'licence'
+  else if PageID = SourcePage.ID then Result := 'gamefiles'
+  else if PageID = RpcsPage.ID then Result := 'rpcs3'
+  else if PageID = wpSelectDir then Result := 'dir'
+  else if PageID = wpSelectTasks then Result := 'tasks'
+  else if PageID = DumpPage.ID then Result := 'dump'
+  else if PageID = UpdatePage.ID then Result := 'update'
+  else if PageID = EbootPage.ID then Result := 'eboot'
+  else if PageID = FontPage.ID then Result := 'fonts'
+  else if PageID = AdvPage.ID then Result := 'advanced'
+  else if PageID = wpReady then Result := 'ready'
+  else if PageID = wpPreparing then Result := 'preparing'
+  else if PageID = wpInstalling then Result := 'installing'
+  else if PageID = wpFinished then Result := 'finish'
+  else Result := 'other-' + IntToStr(PageID);
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
 begin
+  Log('page: ' + PageName(CurPageID));
+  if CurPageID = SourcePage.ID then LogCustomise;
   if (CurPageID = wpSelectDir) and (StaleDirNote = '') then DropStalePreviousDir;
   if (CurPageID = wpFinished) and BuildFailed then begin
     if BuildStopped then
@@ -1739,6 +1844,102 @@ begin
       'removes the whole install folder, so choose another location or an empty one.';
 end;
 
+{ The opt-in update download (tools/release/update_fetch.py, host-tested; UNTESTED here: this Pascal was not compiled).
+  Offered only when the update page found no usable update. Nothing is contacted before the player's Yes in the box
+  (default No). Two questions: the download, and (only with an RPCS3 folder) starting that RPCS3 to install the package.
+  True = the update folder now passes UpdateOK. }
+function OfferUpdateFetch: Boolean;
+var
+  Lines: TArrayOfString;
+  Py, Script, Disc, Offer, ResFile, Work, Rp, Args, Text, Reasons, Res, Upd: String;
+  Pg: TOutputMarqueeProgressWizardPage;
+  RC, I: Integer;
+  Install: Boolean;
+begin
+  Result := False;
+  Disc := RemoveBackslashUnlessRoot(DumpPage.Values[0]);
+  if Disc = '' then Exit;
+  if FetchDeclined then begin
+    Log('update fetch: not offered again (declined earlier in this setup)');
+    Exit;
+  end;
+  try
+    ExtractTemporaryFiles('{tmp}\vcheck\*');
+    ExtractTemporaryFile('eboot_ids.json');
+    FileCopy(ExpandConstant('{tmp}\eboot_ids.json'), ExpandConstant('{tmp}\vcheck\eboot_ids.json'), False);
+  except
+    Log('update fetch: could not unpack its files (' + GetExceptionMessage + ')');
+    Exit;
+  end;
+  Py := ExpandConstant('{tmp}\vcheck\python\python.exe');
+  Script := ExpandConstant('{tmp}\vcheck\update_fetch.py');
+  Offer := ExpandConstant('{tmp}\update-offer.txt');
+  DeleteFile(Offer);
+  { offer: no network; fails (no offer) when the disc's serial is not a known region }
+  if not Exec(Py, '-I ' + QArg(Script) + ' offer --disc ' + QArg(Disc) + ' --out ' + QArg(Offer), '', SW_HIDE, ewWaitUntilTerminated, RC) then Exit;
+  if (RC <> 0) or not LoadStringsFromFile(Offer, Lines) then begin
+    Log('update fetch: not offered (the disc''s serial is not a known one)');
+    Exit;
+  end;
+  Text := '';
+  for I := 0 to GetArrayLength(Lines) - 1 do Text := Text + Lines[I] + #13#10;
+  if MsgBox('No usable 1.14 update was found. ' + #13#10#13#10 + Text + #13#10 + 'Download it now? (No is the default; nothing is contacted until you say Yes.)',
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then begin
+    FetchDeclined := True;
+    Log('update fetch: declined');
+    Exit;
+  end;
+  Rp := RemoveBackslashUnlessRoot(RpcsPage.Values[0]);
+  Install := (Rp <> '') and FileExists(AddBackslash(Rp) + 'rpcs3.exe') and
+    (MsgBox('After the download, setup can start your RPCS3 (' + AddBackslash(Rp) + 'rpcs3.exe) to install the update, ' +
+      'with no window. RPCS3 must be closed. Start it?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES);
+  Work := ExpandConstant('{localappdata}\Project-Helghast');
+  ResFile := ExpandConstant('{tmp}\update-run.txt');
+  DeleteFile(ResFile);
+  DeleteFile(ResFile + '.pid');
+  Args := '-I ' + QArg(Script) + ' run --disc ' + QArg(Disc) + ' --work ' + QArg(Work) + ' --yes --out ' + QArg(ResFile);
+  if Install then Args := Args + ' --rpcs3 ' + QArg(Rp) + ' --yes-install';
+  Log('update fetch: started (install through RPCS3: ' + IntToStr(Ord(Install)) + ')');
+  if not Exec(Py, Args, '', SW_HIDE, ewNoWait, RC) then Exit;
+  Pg := CreateOutputMarqueeProgressPage('Update 1.14', 'Downloading and checking the update (about 130 MB)...');
+  ProgPageID := Pg.ID;
+  ProgPageName := 'update-download';
+  Log('page: update-download');
+  Pg.Show;
+  try
+    for I := 1 to 36000 do begin      { up to an hour on a slow line }
+      if FileExists(ResFile) then Break;
+      if (HelperGone(ResFile + '.pid') or ((I > 300) and not FileExists(ResFile + '.pid'))) and not FileExists(ResFile) then begin
+        Log('update fetch: the helper ended without a result');       { it exited, or never started }
+        Break;
+      end;
+      Pg.Animate;
+      Sleep(100);
+    end;
+  finally
+    Pg.Hide;
+  end;
+  if not (FileExists(ResFile) and LoadStringsFromFile(ResFile, Lines)) then begin
+    Log('update fetch: no result');
+    Exit;
+  end;
+  Reasons := '';
+  Res := '';
+  Upd := '';
+  for I := 0 to GetArrayLength(Lines) - 1 do begin
+    if Pos('REASON ', Lines[I]) = 1 then Reasons := Reasons + Copy(Lines[I], 8, MaxInt) + #13#10
+    else if Pos('RESULT ', Lines[I]) = 1 then Res := Lines[I]
+    else if Pos('UPDATE ', Lines[I]) = 1 then Upd := Copy(Lines[I], 8, MaxInt);
+  end;
+  Log('update fetch: ' + Res);      { RESULT ok=.. step=.. elapsed=..: no paths }
+  if Pos('RESULT ok=1', Res) = 1 then begin
+    if Upd <> '' then UpdatePage.Values[0] := Upd;
+    Result := UpdateOK(UpdatePage.Values[0]);
+    if not Result then Reasons := 'The update was installed, but this folder is not the complete update yet.' + #13#10 + Reasons;
+  end;
+  if Reasons <> '' then MsgBox(Reasons, mbInformation, MB_OK);
+end;
+
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   FreeB, TotalB: Int64;
@@ -1816,8 +2017,8 @@ begin
                 and (not MixNoted) then begin
       MixNoted := True;
       MsgBox(UpdateMixNote(UpdatePage.Values[0], DiscIdOf(DumpPage.Values[0])), mbInformation, MB_OK);
-    end else if not UpdateOK(UpdatePage.Values[0]) then begin
-      { A missing 1.14 update stops here; Next again = check again. }
+    end else if (not UpdateOK(UpdatePage.Values[0])) and not OfferUpdateFetch then begin
+      { A missing 1.14 update stops here (after the opt-in download offer, only when no update was found); Next again = check again. }
       MsgBox('The 1.14 update was not found in this folder: ' + UpdateProblem(UpdatePage.Values[0]) + #13#10 + #13#10 +
         'The update folder is the installed update (dev_hdd0\game\BCUS98234, or your region''s id) and holds ' +
         'PARAM.SFO, USRDIR\EBOOT.BIN, USRDIR\added_data_ps3.psarc.edat (the update''s data archive: the 1.14 menu screens, the multiplayer map scripts ' +
@@ -1826,7 +2027,7 @@ begin
         'The port is built on 1.14.' + #13#10 + #13#10 +
         'Use the 1.14 update from your own console, or the one installed in RPCS3 ' +
         '(see RPCS3''s documentation).' + #13#10 + #13#10 +
-        'Then select the folder again and press Next to check again.', mbError, MB_OK);
+        'Then select the folder again and press Next to check again.' + FetchHint, mbError, MB_OK);
       Result := False;
     end;
   end else if (CurPageID = FontPage.ID) and (FontPage.Values[0] <> '') then begin
@@ -1954,19 +2155,20 @@ var
   Lines: TArrayOfString;
   RC, Elapsed, P, I: Integer;
   Finished: Boolean;
+  Ticks, GoneTicks: Integer;
 begin
   Py := ExpandConstant('{app}\toolchain\python\python.exe');
   Script := ExpandConstant('{app}\kz3-setup\release\firstrun.py');
   FontDirArg := BuildFontArg;
   Status := ExpandConstant('{tmp}\firstrun.status');
   StopFile := ExpandConstant('{tmp}\firstrun.stop');
-  Params := '"' + Script + '" --root "' + ExpandConstant('{app}') + '"' +
-    ' --dump "' + BuildDump + '" --update "' + BuildUpdate + '"' +
-    ' --eboot "' + BuildEboot + '"' +
-    ' --font-dir "' + FontDirArg + '"' +
-    ' --toolchain "' + ExpandConstant('{app}\toolchain\llvm-mingw') + '"' +
-    ' --log-dir "' + ExpandConstant('{src}') + '" --log-name "' + LogName + '"' +
-    ' --status-file "' + Status + '" --stop-file "' + StopFile + '"';
+  Params := QArg(Script) + ' --root ' + QArg(ExpandConstant('{app}')) +
+    ' --dump ' + QArg(BuildDump) + ' --update ' + QArg(BuildUpdate) +
+    ' --eboot ' + QArg(BuildEboot) +
+    ' --font-dir ' + QArg(FontDirArg) +
+    ' --toolchain ' + QArg(ExpandConstant('{app}\toolchain\llvm-mingw')) +
+    ' --log-dir ' + QArg(ExpandConstant('{src}')) + ' --log-name "' + LogName + '"' +
+    ' --status-file ' + QArg(Status) + ' --stop-file ' + QArg(StopFile);
   if WizardIsTaskSelected('cleanup') then Params := Params + ' --cleanup yes' else Params := Params + ' --cleanup no';
   if IsAdvanced then begin   { the Advanced page's choices }
     if not FontCopyChk.Checked then Params := Params + ' --font-copy no';
@@ -1998,17 +2200,26 @@ begin
     Caption := 'Stopping keeps the finished steps: the next start of {#AppName} resumes the build.';
   end;
   Page.SetProgress(0, 1000);
+  ProgPageID := Page.ID;
+  ProgPageName := 'build';
+  Log('page: build');
   Page.Show;
   try
+    { delete a stale pid file BEFORE starting the build program: after Exec it could remove the one the program just
+      wrote, and the exit check would then report a crash at 30 s while the build runs (as the other two loops do) }
+    DeleteFile(Status + '.pid');
     if not Exec(Py, Params, ExpandConstant('{app}'), SW_HIDE, ewNoWait, RC) then begin
       Log('build: could not start (' + SysErrorMessage(RC) + ')');
       SuppressibleMsgBox('Could not start the build (' + SysErrorMessage(RC) + ').', mbError, MB_OK, IDOK);
       Exit;
     end;
     Finished := False;
+    Ticks := 0;
+    GoneTicks := 0;
     { SetProgress processes the window's messages (the Stop button's click, repaints); Sleep alone would not. }
     while not Finished do begin
       Sleep(250);
+      Ticks := Ticks + 1;
       Page.SetProgress(Page.ProgressBar.Position, 1000);
       if LoadStringsFromFile(Status, Lines) and (GetArrayLength(Lines) >= 2) then begin
         if Pos('LOG path=', Lines[0]) = 1 then OurLog := Copy(Lines[0], 10, MaxInt);
@@ -2039,8 +2250,23 @@ begin
           Page.SetProgress(StrToIntDef(Pct, 0) * 10, 1000);
         end;
       end;
+      { A hard crash of the build program (it writes <status file>.pid at start) must not leave this page waiting: when that
+        process has exited, or never started within 30 s, the status file is read one more time (a RESULT written just before
+        it exited), then the wait stops with a plain message. }
+      if (not Finished) and (HelperGone(Status + '.pid') or ((Ticks > 120) and not FileExists(Status + '.pid'))) then begin
+        GoneTicks := GoneTicks + 1;
+        if GoneTicks >= 3 then begin
+          Finished := True;
+          BuildOK := False;
+          BuildFailStep := 'internal';
+          BuildReason := 'The build program stopped unexpectedly before it reported a result (it may have crashed or been closed). ' +
+            'Start {#AppName} to try again from where it stopped; the install log has details.';
+          Log('build: the build program ended without a RESULT line');
+        end;
+      end;
     end;
     StopBtn.Visible := False;
+    Log('page: result');      { the same page now shows the first run's result (finished, stopped or failed) }
     if BuildStopped then
       Page.SetText('Build stopped', 'Start {#AppName} to resume it.')
     else if not BuildOK then begin
@@ -2384,8 +2610,8 @@ begin
   Lib := ExpandConstant('{app}\kz3-setup\release');
   if FileExists(Py) and FileExists(Lib + '\firstrun.py') then begin
     if Exec(Py, '-I -c "import sys; sys.path.insert(0, sys.argv[3]); import firstrun; ' +
-      'sys.exit(0 if firstrun.merge_inno_log(sys.argv[1], sys.argv[2], None, sys.argv[4]) else 1)" "' +
-      ExpandConstant('{log}') + '" "' + InstallLogPath('') + '" "' + Lib + '" "' + ExpandConstant('{app}') + '"', '', SW_HIDE, ewWaitUntilTerminated, RC)
+      'sys.exit(0 if firstrun.merge_inno_log(sys.argv[1], sys.argv[2], None, sys.argv[4]) else 1)" ' +
+      QArg(ExpandConstant('{log}')) + ' ' + QArg(InstallLogPath('')) + ' ' + QArg(Lib) + ' ' + QArg(ExpandConstant('{app}')), '', SW_HIDE, ewWaitUntilTerminated, RC)
       and (RC = 0) then Exit;
   end;
   { Inno still has its own log open for writing at ssDone: LoadStringsFromFile fails on it. The Locked variant

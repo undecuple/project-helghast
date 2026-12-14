@@ -11,6 +11,7 @@
  *   data_dir = ...      ; working folder (where the saves' ./gamedata lands)
  *   [display]
  *   window_size = 1080p ; KZ3_WINDOW_SIZE (WxH or 720p/900p/1080p/1440p/2160p/4k)
+ *   gpu_post = 0        ; KZ3_GPU_POST: 0 = original SPU post-processing (default 1 = GPU path on 1.14); KZ3_GPU_POST_STEPS in the environment wins
  *
  * Rules: "key = value" lines; section headers, blank lines and lines starting with ';' or '#' are skipped; keys are
  * case-insensitive and unique across sections (the first non-empty one counts); a value may be in double quotes; an
@@ -45,6 +46,7 @@ static const kz3_ini_key_t kz3_ini_keys[] = {
     {"edat_cache", "PS3_EDAT_CACHE", 1},
     {"shader_cache", "RSX_SHADER_CACHE_DIR", 1},
     {"mouse_look", "KZ3_MOUSE_LOOK", 0}, /* patch 2097: default on, 0 = off */
+    {"gpu_post", "KZ3_GPU_POST", 0}, /* GPU post-processing (patch 2295): default on (1.14 build), 0 = original SPU path; KZ3_GPU_POST_STEPS in the environment wins */
     {"discord_presence", "KZ3_DISCORD_PRESENCE", 0},   /* net rounds 33/42: Discord Rich Presence, 1 = on (default off); the Options > Display row writes it */
     {"discord_client_id", "KZ3_DISCORD_CLIENT_ID", 0}, /* the Discord application id; empty = the project's own */
 };

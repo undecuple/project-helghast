@@ -50,7 +50,10 @@ fi
 # KZ3_VIDEO_EXT=png grabs lossless frames instead (slower, for stills such as the README picture; make_clip.py reads jpg).
 VID=""
 if [[ -n "${KZ3_VIDEO:-}" && -n "$XVFB" ]]; then
-  VSTART="${KZ3_VIDEO%%:*}" VLEN="${KZ3_VIDEO##*:}"; VDIR="$RUN/clip"; mkdir -p "$VDIR"
+  VSTART="${KZ3_VIDEO%%:*}" VLEN="${KZ3_VIDEO##*:}"; VDIR="$RUN/clip"
+  # A reused --name kept the old clip and appended to times.txt (mixed frames): move it aside, never delete here.
+  [[ -e "$VDIR" ]] && mv -- "$VDIR" "$RUN/clip.old-$(date +%s)"
+  mkdir -p "$VDIR"
   ( sleep "$VSTART"; T0=$(date +%s.%N); i=0
     while :; do
       now=$(date +%s.%N); awk -v a="$now" -v b="$T0" -v l="$VLEN" 'BEGIN{exit !(a-b < l)}' || break

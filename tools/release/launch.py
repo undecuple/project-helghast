@@ -75,6 +75,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import firstrun as fr  # noqa: E402
+import firstrun_result as frr  # noqa: E402
 import firstrun_check as fc  # noqa: E402  (the same update checks the first run makes)
 import names  # noqa: E402  (the product name, file names and links: one place, names.py)
 
@@ -206,6 +207,31 @@ def note(root, text, portable=None, environ=None):
             f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')} {_redact(text, root)}\n")
     except OSError:
         pass
+
+
+def _launcher_log(root, portable=None, environ=None):
+    return os.path.join(state_root(root, portable, environ), "logs", "launcher.log")
+
+
+def note_result(root, result, codes=(), portable=None, environ=None, out=None):
+    """One redacted "first-run: RESULT ..." line in launcher.log (firstrun_result.note_result with this install's logs
+    folder and rule). The first-run child writes its own; this one is for a child that ended without."""
+    frr.note_result(os.path.join(state_root(root, portable, environ), "logs"), result, codes, environ, out,
+                    lambda t: _redact(t, root))
+
+
+def note_missing_result(root, size_before, rc, elapsed, portable=None, environ=None):
+    """The first-run child ended with rc != 0 and wrote no "first-run: RESULT" line since launcher.log was
+    size_before bytes (killed, crashed before its first line): note one, so the report still shows an ending."""
+    try:
+        with open(_launcher_log(root, portable, environ), "rb") as f:
+            f.seek(size_before)
+            if b"first-run: RESULT" in f.read():
+                return False
+    except OSError:
+        pass
+    note_result(root, f"RESULT ok=0 step=exit-{rc} elapsed={int(elapsed)}", (), portable, environ)
+    return True
 
 
 def ctx_for(root, paths, portable=None, environ=None):
@@ -1294,7 +1320,7 @@ def firstrun_cmd(root, action, paths, portable, python, game="", update="", envi
             a += ["--font-dir", given["font_dir"]]
         return a + (["--portable"] if portable else [])
     if action in ("first-build", "missing-inputs") or not paths:
-        a += ["--interactive"]
+        a += ["--interactive", "--rpcs3", "auto"]   # the usual places offer the folders (install_finder.py); the player confirms
         for k in ("dump", "update"):
             if given.get(k):
                 a += [f"--{k}", given[k]]
@@ -1673,8 +1699,14 @@ def main(argv=None, ui=None, run=run_wait, start=spawn, today=None, environ=None
         if not ui.ask(f"{reason}.\n\n{QUESTION[action]}"):
             return 0
         flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        t_run = time.monotonic()
+        try:
+            size_before = os.path.getsize(_launcher_log(root, ini["portable"], environ))
+        except OSError:
+            size_before = 0
         rc = run(firstrun_cmd(root, action, paths, ini["portable"], console_python(), a.game, a.update, environ), creationflags=flags)
         if rc != 0:
+            note_missing_result(root, size_before, rc, time.monotonic() - t_run, ini["portable"], environ)
             ui.info(f"{did_not_finish(rc, 'The build did not finish')}. {log_note(root, ini['portable'], environ)}")
             return rc
         ini = read_settings(flag)   # --interactive may have written portable/check_updates

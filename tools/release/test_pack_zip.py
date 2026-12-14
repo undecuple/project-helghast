@@ -5,7 +5,7 @@ network). Exit 0 = PASS, 1 = FAIL.
     python3 tools/release/test_pack_zip.py
 
 Cases: a clean payload packs; two packs give the same bytes; entries sorted under the top folder with fixed dates and
-the same contents; the .sha256 sidecar matches; an existing zip needs --replace; refused with nothing written: a
+the same contents; the printed checksum matches and no sidecar is written; an existing zip needs --replace; refused with nothing written: a
 changed file (SHA-256), a file not in manifest.json, a listed file missing, run.cmd missing, a game-data name, an
 ELF magic, a home path; toolchain/ is not scrubbed (third-party binaries) but must still match the manifest.
 """
@@ -103,9 +103,8 @@ def main():
                "Project Helghast/licenses/Rajdhani-OFL.txt"} <= set(names), "the notice fonts and their OFL text are in the zip",
               names)
         check(all(i.date_time == pz.FIXED_DATE for i in infos) and same, "fixed dates, same contents")
-        with open(z1 + ".sha256", encoding="utf-8") as f:
-            side = f.read()
-        check(side == f"{hashlib.sha256(b1).hexdigest()}  kz3.zip\n", ".sha256 sidecar", side)
+        check(f"sha256 {hashlib.sha256(b1).hexdigest()}" in txt and not os.path.exists(z1 + ".sha256"),
+              "printed checksum and no sidecar", txt)
         rc, txt = run(["--payload", root, "--out", z1])
         check(rc == 1 and "--replace" in txt, "existing zip needs --replace", txt)
         rc, txt = run(["--payload", root, "--out", z1, "--replace"])
@@ -153,7 +152,7 @@ def main():
         with zipfile.ZipFile(zp) as z:
             tops = {n.split("/")[0] for n in z.namelist()}
         check(rc == 0 and os.path.basename(zp) == "Project-Helghast-0.1.0-Windows-x64.zip"
-              and tops == {"Project Helghast"} and os.path.isfile(zp + ".sha256"),
+              and tops == {"Project Helghast"} and os.listdir(os.path.dirname(zp)) == [os.path.basename(zp)],
               f"--out folder -> {os.path.basename(zp)} under {tops}", txt)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

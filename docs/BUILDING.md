@@ -1,7 +1,7 @@
 # Building the port
 
 The port's executable is generated from **your own copy** of the game. The game's code is lifted to C from your
-decrypted EBOOT and compiled on your machine. Nothing of the game is in this repository, and nothing is downloaded.
+decrypted EBOOT and compiled on your machine. Nothing of the game is in this repository. The only download is optional: setup can fetch Sony's official 1.14 update if the player agrees.
 
 Players use the installer (or the portable zip) from the
 [releases page](https://github.com/undecuple/project-helghast/releases). The
@@ -233,17 +233,21 @@ Two environment variables change the display for one run. Set `KZ3_DISPLAY=windo
 nix develop .#ci --command bash -c 'tools/ps3recomp-patched.sh && tools/run-host-tests.sh'
 ```
 
-These are the checks CI runs on every push. They are shell lint, a check that every patch applies to the pinned ps3recomp, and the host
+The Linux CI checks include shell lint, a check that every patch applies to the pinned ps3recomp, and the host
 tests in `tools/host-tests.txt` (runtime fixes, the SPU tools, the release tools). They need no game data and no GPU.
-They are written for Linux, where CI runs them. Many compile a small C harness or use bubblewrap, so on Windows
+Many compile a small C harness or use bubblewrap, so on Windows
 use WSL2 for them. Graphics tests that need Direct3D 12 are built by `tools/smoke/build-host.sh`. They run under Proton with
 `tools/proton-test.sh`.
+
+Windows CI also uses the release's SHA-256-pinned llvm-mingw and first-run CMake configuration to check every
+`ps3recomp_runtime` translation unit with Clang's `-fsyntax-only`. This check needs the patched toolkit and
+does not build the executable or compile sources that depend on a game lift.
 
 An index of the scripts and folders in `tools/` is in [tools/README.md](../tools/README.md).
 
 ## Building from source: the short version
 
-Players use the setup above. This section is for contributors. The port is built on [ps3recomp](https://github.com/sp00nznet/ps3recomp) (MIT). It is pinned as a submodule at v0.18.0 (commit 4e8f3ca), with the
+Players use the setup above. This section is for contributors. The port is built on [ps3recomp](https://github.com/sp00nznet/ps3recomp) (MIT). It is pinned as a submodule at v0.19.0 (commit ae92407), with the
 patches in [port/patches/](../port/patches/) applied on top. The toolchain is a Nix flake (MinGW-w64 cross build on
 Linux). Windows builds are tested mostly under Proton, plus first runs on native Windows 11 and Windows 10.
 

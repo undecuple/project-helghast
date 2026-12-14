@@ -68,6 +68,7 @@ check("**Added**\n\n- A disc dump whose game archive is split" in out and "\n**F
 check(out.index("**Added**") < out.index("**Fixed**") and "A new page, docs/GETTING-FILES.md" in out, "order kept")
 check("0.1.2" not in out.split("See CHANGELOG.md")[0], "no neighbouring section leaks in")
 check(out.rstrip().endswith(release_notes.PARA2) and "See CHANGELOG.md for the full list.\n\n" + release_notes.PARA2 in out, "fixed second paragraph")
+check("against SHA256SUMS" in out and ".sha256" not in out, "verification uses the release checksum manifest")
 
 for public in (True, False):
     with tempfile.TemporaryDirectory() as d:

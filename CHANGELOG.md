@@ -3,6 +3,28 @@
 All notable user-facing changes, newest first, in the style of [Keep a Changelog](https://keepachangelog.com/). The
 project is a pre-release (partly playable): see [RELEASE-CRITERIA.md](docs/RELEASE-CRITERIA.md).
 
+## [Unreleased]
+
+### Added
+**Launcher and install**
+- Opt-in download of the official 1.14 update. When setup or the first run finds no usable 1.14 update, it offers to download it from Sony's own update server. The default is No, and nothing is contacted unless you answer Yes. It contacts `a0.ww.np.dl.playstation.net` for the update list of your disc's serial, then the package server that list names. Apart from what every web request carries, such as your IP address, the only data sent is the game's serial, inside the address. The US package is `UP9000-BCUS98234_00-KZ3DISCPATVER188-A0114-V0100-PE.pkg` (129,533,792 bytes); other regions get their own package. Each package is checked for its size, the SHA-1 in Sony's list, its own trailer, and that it names your disc. If you chose an RPCS3 folder, setup can then install the package with that RPCS3 (a second Yes) and checks the result. Otherwise it tells you to install the package in RPCS3 (File, Install Packages).
+- The download trusts only Sony's own root certificate, pinned in the port. If Sony changes its certificate chain, the download stops for everyone with a plain message to use RPCS3 instead, until a port update. Sony serves the package itself over plain HTTP; the size, SHA-1, trailer and serial checks above are what protect it. Tested: the update list and the full download against Sony's server in a Windows 10 virtual machine; the install with the real Windows RPCS3 (0.0.44-20769) under Proton on Linux. Not yet tested on a native Windows PC.
+- If your RPCS3 cannot start because Windows is missing a library, setup says so and names the two usual causes: Microsoft's Visual C++ Redistributable (x64) and a graphics driver with Vulkan support. Before, it reported missing update folders instead. How this message looks in setup's own window has not been tested.
+- The first build writes one result line at its end (or when it stops), naming the step that stopped, so a report shows why a build did not finish.
+
+### Changed
+**Performance**
+- Post-processing (bloom, blur, colour) runs on the GPU by default on the 1.14 update, instead of the original SPU path. Its shaders compile on a worker thread, so they do not stall the game. This was measured under Proton on an NVIDIA GPU only. Native Windows has not been tested, and neither have AMD or Intel GPUs. If you try it there, please report whether post-processing looks right: setup's finish page has "Report a problem" (attach the install log), and the game's log is in the install folder.
+- To turn it off, set `gpu_post = 0` under `[display]` in `kz3.ini` (in the install folder, next to `kz3.exe`). The game then uses the original SPU path, which is slower. The environment variable `KZ3_GPU_POST_STEPS` overrides the setting. The start of the log says which setting decided.
+**Launcher and install**
+- Each release publishes one `SHA256SUMS` file for the installer and the portable zip, instead of a `.sha256` file per download.
+
+### Fixed
+**Launcher and install**
+- Setup handles game folders at a drive root (`D:\`).
+- Setup no longer asks again about the update download after you answered No.
+- Setup shows a plain message when a helper program exits early, and no longer waits for it.
+
 ## [0.1.12] - 2026-12-02 (pre-release)
 
 ### Changed

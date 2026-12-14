@@ -9,8 +9,8 @@ Run by public/.github/workflows/release-check.yml on `release: published`; stdli
 --release is the release JSON (GitHub REST: tag_name, name, draft, prerelease, body, assets[].name). Checks:
   1 tag = "v" + names.VERSION (names.py at the checked-out tag)
   2 published (not a draft), pre-release exactly while the version is 0.x, title = tag, body names the version
-  3 assets are exactly: setup.exe + .sha256, <ver>-Windows-x64.zip + .sha256, SHA256SUMS
-  4 (with --assets) every .sha256 matches its file and agrees with SHA256SUMS, and SHA256SUMS matches the files
+  3 assets are exactly: setup.exe, <ver>-Windows-x64.zip, SHA256SUMS
+  4 (with --assets) SHA256SUMS lists exactly one matching SHA-256 digest for each download
   5 (with --root) README.md and site/index.html contain releases/tag/<tag>
 Prints one line per problem; exit 0 only when there are none.
 """
@@ -31,7 +31,7 @@ SUMS = "SHA256SUMS"
 def expected_assets(version):
     setup = f"{names.SETUP_BASE}.exe"
     zipn = names.zip_name(version)
-    return [setup, setup + ".sha256", zipn, zipn + ".sha256", SUMS]
+    return [setup, zipn, SUMS]
 
 
 def check_release(rel, tag, version=None):
@@ -68,28 +68,30 @@ def sha256_file(path):
 
 
 def parse_sums(path):
-    """{name: hash} from 'HASH  NAME' / 'HASH *NAME' lines; unreadable lines become '?bad line' keys."""
-    out = {}
+    """Read 'HASH  NAME' / 'HASH *NAME' lines and report malformed or repeated entries."""
+    out, errs = {}, []
     with open(path, encoding="utf-8") as f:
-        for line in f:
+        for number, line in enumerate(f, start=1):
             m = re.fullmatch(r"([0-9a-fA-F]{64}) [ *](.+?)\r?\n?", line)
-            if m:
-                out[m.group(2)] = m.group(1).lower()
-            elif line.strip():
-                out["?bad line: " + line.strip()] = ""
-    return out
+            if not m:
+                errs.append(f"{SUMS}: malformed line {number}")
+                continue
+            digest, name = m.groups()
+            if name in out:
+                errs.append(f"{SUMS}: duplicate entry for {name}")
+            out[name] = digest.lower()
+    return out, errs
 
 
 def check_hashes(d, version=None):
     version = version or names.VERSION
-    errs = []
     sums_path = os.path.join(d, SUMS)
     if not os.path.exists(sums_path):
         return [f"{SUMS} not downloaded"]
-    sums = parse_sums(sums_path)
-    errs += [f"{SUMS}: {k[1:]}" for k in sums if k.startswith("?")]
-    setup = f"{names.SETUP_BASE}.exe"
-    for n in (setup, names.zip_name(version)):
+    sums, errs = parse_sums(sums_path)
+    downloads = expected_assets(version)[:-1]
+    errs += [f"{SUMS}: unexpected entry for {n}" for n in sorted(sums.keys() - set(downloads))]
+    for n in downloads:
         p = os.path.join(d, n)
         if not os.path.exists(p):
             errs.append(f"{n} not downloaded")
@@ -97,15 +99,6 @@ def check_hashes(d, version=None):
         actual = sha256_file(p)
         if sums.get(n) != actual:
             errs.append(f"{SUMS} entry for {n} is {sums.get(n)!r}, file is {actual}")
-        sp = os.path.join(d, n + ".sha256")
-        if not os.path.exists(sp):
-            errs.append(f"{n}.sha256 not downloaded")
-            continue
-        own = parse_sums(sp)
-        if own.get(n) != actual:
-            errs.append(f"{n}.sha256 says {own.get(n)!r}, file is {actual}")
-        if own.get(n) != sums.get(n):
-            errs.append(f"{n}.sha256 and {SUMS} disagree")
     return errs
 
 

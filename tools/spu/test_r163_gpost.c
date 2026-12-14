@@ -357,6 +357,39 @@ static void test_parse(void)
     CHECK(kz3_gpost_parse_steps("0xFFFFFFFFFFFFFFFF") == 0x3FFFFFFFFEull, "parse: masked to seq 1..37");
     CHECK(kz3_gpost_parse_steps("0x2000000000") == bit(37), "parse: S37");
     NEG("parse: S36 is not bit 35", kz3_gpost_parse_steps("0x800000000") != bit(36));
+    /* the default (pure function; the wrapper calls it, shim_check below checks that) */
+    CHECK(kz3_gpost_default_steps(NULL, KZ3_GP_BUILD_114) == 0xBFC0ull, "default: unset on 1.14 = 0xBFC0");
+    CHECK(kz3_gpost_default_steps(NULL, KZ3_GP_BUILD_100) == 0, "default: unset on 1.00 = 0 (narrow variant)");
+    CHECK(kz3_gpost_default_steps("", KZ3_GP_BUILD_114) == 0, "default: empty = off");
+    {   /* kz3.ini gpu_post (as KZ3_GPU_POST) and the environment override */
+        int s = -1;
+        const char* e = kz3_gpost_resolve_env(NULL, "0", &s);
+        CHECK(s == KZ3_GP_SRC_INI && kz3_gpost_default_steps(e, KZ3_GP_BUILD_114) == 0, "ini: gpu_post 0 = off (same as KZ3_GPU_POST_STEPS=0), source ini");
+        e = kz3_gpost_resolve_env(NULL, "off", &s);
+        CHECK(kz3_gpost_default_steps(e, KZ3_GP_BUILD_114) == 0 && kz3_gpost_prewarm_wanted(e, 114) == 0, "ini: gpu_post off = off, no worker");
+        e = kz3_gpost_resolve_env(NULL, "1", &s);
+        CHECK(s == KZ3_GP_SRC_INI && kz3_gpost_default_steps(e, KZ3_GP_BUILD_114) == 0xBFC0ull, "ini: gpu_post 1 = on (0xBFC0), source ini");
+        e = kz3_gpost_resolve_env(NULL, NULL, &s);
+        CHECK(s == KZ3_GP_SRC_DEFAULT && kz3_gpost_default_steps(e, KZ3_GP_BUILD_114) == 0xBFC0ull, "ini: key missing = default on, source default");
+        e = kz3_gpost_resolve_env(NULL, "", &s);
+        CHECK(s == KZ3_GP_SRC_DEFAULT && kz3_gpost_default_steps(e, KZ3_GP_BUILD_114) == 0xBFC0ull, "ini: empty value = default");
+        e = kz3_gpost_resolve_env("0x40", "0", &s);
+        CHECK(s == KZ3_GP_SRC_ENV && kz3_gpost_default_steps(e, KZ3_GP_BUILD_114) == 0x40ull, "env beats ini 0");
+        e = kz3_gpost_resolve_env("0", "1", &s);
+        CHECK(s == KZ3_GP_SRC_ENV && kz3_gpost_default_steps(e, KZ3_GP_BUILD_114) == 0, "env 0 beats ini 1");
+        e = kz3_gpost_resolve_env(NULL, "1", &s);
+        CHECK(kz3_gpost_default_steps(e, KZ3_GP_BUILD_100) == 0 && kz3_gpost_prewarm_wanted(e, 100) == 0, "ini 1 on the 1.00 build stays off");
+    }
+    CHECK(kz3_gpost_default_steps("0", KZ3_GP_BUILD_114) == 0, "default: 0 = off");
+    CHECK(kz3_gpost_default_steps("0xFFC0", KZ3_GP_BUILD_114) == 0xFFC0ull, "default: explicit mask wins");
+    CHECK(kz3_gpost_default_steps("0xFFC0", KZ3_GP_BUILD_100) == 0xFFC0ull, "default: explicit mask on 1.00 still works");
+    /* the pipeline worker starts early only when the build's step set has an E3-6 step (prewarm; patch 2295 boot) */
+    CHECK(kz3_gpost_prewarm_wanted(NULL, 114) == 1, "prewarm: unset on 1.14 starts the worker");
+    CHECK(kz3_gpost_prewarm_wanted(NULL, 100) == 0, "prewarm: unset on 1.00 does not (default off there)");
+    CHECK(kz3_gpost_prewarm_wanted("0", 114) == 0 && kz3_gpost_prewarm_wanted("", 114) == 0, "prewarm: explicit 0 or empty = off, no worker");
+    CHECK(kz3_gpost_prewarm_wanted("0xFFC0", 100) == 1, "prewarm: an explicit E3-6 mask starts it on 1.00 too");
+    CHECK(kz3_gpost_prewarm_wanted("0x1000000000", 114) == 0, "prewarm: a set with no E3-6 step (S36 only) does not");
+    CHECK((0xBFC0ull & KZ3_GPOST_VALID_STEPS) == 0xBFC0ull && !(0xBFC0ull & (1ull << 14)), "default: constant is valid and excludes bit 14");
 }
 
 /* the wrapper shim's no-guest-access fast path must stay (text check, the wrapper itself needs a ppu_context) */
@@ -371,14 +404,40 @@ static int shim_check(const char* path)
     buf[k] = 0;
     fclose(f);
     if (!whole) return -1;
+    int fast = 0;
     /* the unset fast path: "if (!s_want && !s_logn<more '&& !flag' terms, e.g. patch 2237's && !s_e31>) { orig(ctx); return; }"
      * on one line; every term must be a negated flag, so the path stays "nothing set -> call the original" */
     for (const char* p = strstr(buf, "if (!s_want && !s_logn"); p; p = strstr(p + 1, "if (!s_want && !s_logn")) {
         const char* q = p + strlen("if (!s_want && !s_logn");
         while (strncmp(q, " && !s_", 7) == 0) { q += 7; while ((*q >= 'a' && *q <= 'z') || (*q >= '0' && *q <= '9') || *q == '_') q++; }
-        if (strncmp(q, ") { orig(ctx); return; }", 24) == 0) return 0;
+        if (strncmp(q, ") { orig(ctx); return; }", 24) == 0) { fast = 1; break; }
     }
-    return 1;
+    if (!fast) return 1;
+    /* the flip: the wrapper reads the switch through the default function with its build (unset = 0xBFC0 on 1.14), never the bare parse */
+    if (!strstr(buf, "s_want = kz3_gpost_default_steps(kz3_gpost_resolve_env(getenv(\"KZ3_GPU_POST_STEPS\"), getenv(\"KZ3_GPU_POST\"), &src), build);")) return 2;
+    if (strstr(buf, "kz3_gpost_parse_steps(getenv(\"KZ3_GPU_POST_STEPS\"))")) return 3;
+    /* the early start: main.cpp's hook decides through the same default (not through a bare getenv test) */
+    if (!strstr(buf, "kz3_gpost_prewarm_wanted(kz3_gpost_resolve_env(getenv(\"KZ3_GPU_POST_STEPS\"), getenv(\"KZ3_GPU_POST\"), NULL), eboot_ver)")) return 4;
+    return 0;
+}
+
+/* The first live K4 1.14 list ([gpost-list] i=0..55: mask, excl per batch; module words unknown to identify). The table
+ * must match it whole: the first run rejected it at i=47 because the two Zero batches S28/S29 have exclusion masks 0x4 / 0x10. */
+static void test_live_k4(void)
+{
+    static const struct { uint32_t mask, excl; } L[] = {
+    {0x2,0x0},{0x2,0x0},{0x2,0x0},{0x2,0x0},{0x1019F,0x10000},{0x2,0x0},{0x1,0x0},{0x1,0x0},{0x1,0x0},{0x1,0x0},{0x1,0x0},{0x1,0x0},{0x1019F,0x1},{0x2,0x0},
+    {0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},
+    {0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},{0x14,0x0},
+    {0x10,0x0},{0x10,0x0},{0x10,0x0},{0x10,0x0},{0x10,0x0},{0x10,0x0},{0x10,0x0},{0x1019F,0x4},{0x1019F,0x10},{0x10,0x0},{0x10,0x0},{0x14,0x0},{0x80,0x0},{0x8,0x0},{0x8,0x0},{0x100,0x0} };
+    enum { N = (int)(sizeof L / sizeof L[0]) };
+    kz3_gpost_row rows[N];
+    for (int i = 0; i < N; i++) { rows[i] = (kz3_gpost_row){0, 26, L[i].mask, L[i].excl, 0}; }
+    build(KZ3_GP_BUILD_114, rows, N, 0x19F, 2);
+    for (int i = 0; i < N; i++) g_mem[(DESC0 + 0x40u * (uint32_t)i) / 4] = 0x200; /* live descriptor word 0 is not a module VA */
+    for (int i = 0; i < N; i++) g_mem[(DESC0 + 0x40u * (uint32_t)i + 0x20) / 4] = 0x200;
+    kz3_gpost_identify(&M, KZ3_GP_BUILD_114, ITEM, REND, &g_plan);
+    CHECK(N == 56 && g_plan.match == 1, "live K4 list must match the table, nomatch_at=%d reason=%s", g_plan.nomatch_at, g_plan.reason);
 }
 
 int main(int argc, char** argv)
@@ -387,6 +446,7 @@ int main(int argc, char** argv)
     test_table(KZ3_GP_BUILD_114, "1.14");
     test_table(KZ3_GP_BUILD_100, "1.00");
     test_builds();
+    test_live_k4();
     test_zero_restore(KZ3_GP_BUILD_114, "1.14");
     test_zero_restore(KZ3_GP_BUILD_100, "1.00");
     test_predicate(KZ3_GP_BUILD_114, "1.14");
@@ -398,7 +458,7 @@ int main(int argc, char** argv)
     test_parse();
     if (argc > 1) {
         int r = shim_check(argv[1]);
-        CHECK(r == 0, "override shim keeps the unset fast path (%s)", argv[1]);
+        CHECK(r == 0, "override shim keeps the unset fast path and reads the default through kz3_gpost_default_steps (%s, code %d)", argv[1], r);
         if (r == 0) {
             /* negative control: the same checker on text without the fast path fires */
             NEG("shim: checker fires when the fast path is missing", shim_check("/dev/null") != 0);

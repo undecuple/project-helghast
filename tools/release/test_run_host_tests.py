@@ -45,7 +45,9 @@ def run(tree, lists, args=(), env=None, *, scripts=None):
     for name, text in lists.items():
         with open(os.path.join(tree, "tools", name), "w", newline="\n") as f:
             f.write(text)
-    e = dict(os.environ, PATH=os.environ.get("PATH", ""), **(env or {}))
+    # HOST_TESTS_* configure the script under test (the remote precheck container exports HOST_TESTS_FAIL_TAIL=400 to the whole run, this
+    # test included: live run 8): the caller's values never reach it, only the ones this test passes
+    e = dict({k: v for k, v in os.environ.items() if not k.startswith("HOST_TESTS_")}, PATH=os.environ.get("PATH", ""), **(env or {}))
     for k in ("HOST_TESTS_MAX_SKIP", "HOST_TESTS_SKIP_ALLOW"):
         if k not in (env or {}):
             e.pop(k, None)
@@ -72,6 +74,29 @@ with tempfile.TemporaryDirectory() as tmp:
     rc, out = run(os.path.join(tmp, "e"), {"host-tests.txt": "tools/ok.py\ntools/bad.py\n"})
     check("a failing test makes the runner exit non-zero", rc != 0 and "FAIL tools/bad.py" in out and "1/2 pass" in out
           and "failed: tools/bad.py" in out.splitlines()[-1], f"rc={rc} {out[-300:]}")
+    tree = os.path.join(tmp, "x1")
+    os.makedirs(os.path.join(tree, "tools"))
+    with open(os.path.join(tree, "tools", "ex.txt"), "w", newline="\n") as f:
+        f.write("# local only\ntools/bad.py\n")
+    rc, out = run(tree, {"host-tests.txt": "tools/ok.py\ntools/bad.py\n"}, ("--exclude", "tools/ex.txt"))
+    check("--exclude: the listed (failing) test is not run and is named, the rest passes", rc == 0 and "excluded 1 test(s) named in tools/ex.txt: tools/bad.py" in out
+          and "1/1 pass" in out.splitlines()[-1], f"rc={rc} {out[-300:]}")
+    rc, out = run(os.path.join(tmp, "x2"), {"host-tests.txt": "tools/ok.py\ntools/bad.py\n"})
+    check("without --exclude the same failing test fails the run", rc != 0, f"rc={rc} {out[-200:]}")
+    rc, out = run(tree, {"host-tests.txt": "tools/ok.py\n"}, ("--exclude", "tools/nope.txt"))
+    check("--exclude with a missing file is refused", rc == 2, f"rc={rc} {out[-200:]}")
+    # a failing test's output: the last 5 lines by default, HOST_TESTS_FAIL_TAIL lines when set (the remote precheck's log is its only evidence)
+    noisy = {"noisy.py": "import sys\nfor i in range(1, 41):\n    print(f'noisy line {i:02d}')\nsys.exit(1)\n"}
+    rc, out = run(os.path.join(tmp, "e2"), {"host-tests.txt": "tools/noisy.py\n"}, scripts=noisy)
+    check("a failing test prints its last 5 output lines by default", rc != 0 and "noisy line 40" in out and "noisy line 35" not in out, out[-400:])
+    os.environ["HOST_TESTS_FAIL_TAIL"] = "400"   # as the precheck container exports it: must not leak into the script under test
+    try:
+        rc, out = run(os.path.join(tmp, "e4"), {"host-tests.txt": "tools/noisy.py\n"}, scripts=noisy)
+    finally:
+        del os.environ["HOST_TESTS_FAIL_TAIL"]
+    check("an exported HOST_TESTS_FAIL_TAIL of the caller does not change the default of the script under test", rc != 0 and "noisy line 40" in out and "noisy line 35" not in out, out[-400:])
+    rc, out = run(os.path.join(tmp, "e3"), {"host-tests.txt": "tools/noisy.py\n"}, scripts=noisy, env={"HOST_TESTS_FAIL_TAIL": "30"})
+    check("HOST_TESTS_FAIL_TAIL widens it", rc != 0 and "noisy line 40" in out and "noisy line 11" in out and "noisy line 05" not in out, out[-400:])
     # exit 77 = SKIP: counted separately, named in the summary, does not fail by default
     rc, out = run(os.path.join(tmp, "f"), {"host-tests.txt": "tools/ok.py\ntools/skip.py\n"})
     check("a skipping test (exit 77) is a SKIP and does not fail the run", rc == 0 and "SKIP tools/skip.py" in out

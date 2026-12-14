@@ -65,7 +65,7 @@ What each must contain: [docs/GETTING-FILES.md](docs/GETTING-FILES.md); regions,
 **Steps**
 1. Download the Windows installer (recommended) or the portable zip from <!-- version -->[v0.1.12](https://github.com/undecuple/project-helghast/releases/tag/v0.1.12)<!-- /version --> on the [releases page](https://github.com/undecuple/project-helghast/releases) (a pre-release) and check it against `SHA256SUMS`.
 2. Run it and point it at your disc dump, the 1.14 update and the decrypted EBOOT.
-3. It lifts and compiles the game's code on your machine (about 10 minutes on a fast PC); no game code, assets or keys are shipped or downloaded.
+3. It lifts and compiles the game's code on your machine (about 10 minutes on a fast PC); no game code, assets or keys are shipped. The only download is optional: setup can fetch Sony's official 1.14 update if you agree.
 4. Start the game with `Project Helghast.exe` or its shortcuts. With the portable zip, run `run.cmd` once first: it does steps 2 and 3. Never start `kz3.exe` directly.
 
 Do not install into a OneDrive folder. Saves and settings: [docs/INSTALL.md](docs/INSTALL.md). Changes per version: [CHANGELOG.md](CHANGELOG.md). Nothing goes online unless you turn it on: [docs/PRIVACY.md](docs/PRIVACY.md).
@@ -80,6 +80,8 @@ Display, input and frame-rate settings are in the game's Options menu; the list 
 - Audio stutters now and then in levels.
 - Windows and sky in far views look flat white.
 - Split-screen co-op: the two views sit slightly out of place and the right-hand view can flicker.
+
+If you see broken or black post-processing (bloom, blur, colour) or a crash at level start, add `gpu_post = 0` under `[display]` in `kz3.ini` (next to `kz3.exe`, in the install folder) to use the original SPU path; it is slower.
 
 All of them: [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
 
@@ -101,7 +103,7 @@ Building from source is described in [docs/BUILDING.md](docs/BUILDING.md) (repos
 
 The port's own code, tools and documentation: [MIT](LICENSE). Third-party components and credits: [NOTICE.md](NOTICE.md). The licence covers nothing of the game itself.
 
-**[Project Pyrrhus](https://github.com/undecuple/project-pyrrhus)**: Killzone 2 (PS3) ported to PC the same way, with a Windows [pre-release](https://github.com/undecuple/project-pyrrhus/releases). Its README has the current state.
+**[Project Pyrrhus](https://github.com/undecuple/project-pyrrhus)**: Killzone 2 (PS3) ported to PC the same way, with Windows [releases](https://github.com/undecuple/project-pyrrhus/releases). Its README has the current state.
 
 **[Project Vekta](https://github.com/gustavomorinaga/project-vekta)**: Killzone HD, the PS3 remaster of the first Killzone, ported to PC the same way by Gustavo Morinaga, with Windows and Linux [pre-releases](https://github.com/gustavomorinaga/project-vekta/releases). Its README has the current state.
 

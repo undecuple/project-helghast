@@ -79,8 +79,10 @@ def pick_setup(assets):
     exe = next((a for a in assets if re.search(r"setup.*\.exe$", a.get("name", ""), re.I)), None)
     if not exe:
         return None, None
-    sha = next((a for a in assets if a.get("name", "").lower() in
-                (exe["name"].lower() + ".sha256", exe["name"].lower().rsplit(".", 1)[0] + ".sha256")), None)
+    sha = next((a for a in assets if a.get("name") == "SHA256SUMS"), None)
+    if sha is None:  # Older releases can still carry an installer-specific checksum.
+        sha = next((a for a in assets if a.get("name", "").lower() in
+                    (exe["name"].lower() + ".sha256", exe["name"].lower().rsplit(".", 1)[0] + ".sha256")), None)
     return exe.get("browser_download_url"), (sha or {}).get("browser_download_url")
 
 
@@ -130,6 +132,22 @@ def line(r):
 
 
 def main(argv=None, out=sys.stdout):
+    """_main, but an unexpected error still leaves `VERSION status=error` in --result-file (the wizard reads it)."""
+    try:
+        return _main(argv, out)
+    except Exception:  # noqa: BLE001
+        rf = next((a2[i + 1] for a2 in [sys.argv[1:] if argv is None else list(argv)] for i, x in enumerate(a2)
+                   if x == "--result-file" and i + 1 < len(a2)), "")
+        if rf:
+            try:
+                with open(rf, "w", encoding="utf-8") as f:
+                    f.write("VERSION status=error (internal error)\n")
+            except OSError:
+                pass
+        return 3
+
+
+def _main(argv=None, out=sys.stdout):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--current", required=True)
     ap.add_argument("--url", default=DEFAULT_URL)

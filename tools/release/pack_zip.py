@@ -14,8 +14,7 @@ Any problem refuses the whole zip.
 Deterministic: entries sorted by path, all under one top folder (default names.ZIP_TOP, "Project Helghast/"), fixed 1980-01-01 dates,
 MS-DOS attributes, Deflate level 9, no extra fields, no comment, so the same payload gives the same bytes with the
 same Python/zlib (ASSUMPTION: another zlib build may compress differently; the manifest's hashes stay the same).
-A `<zip>.sha256` file ("<hash>  <name>", the release asset format the version check's Download step reads) is
-written beside it. Exit 0 = written, 1 = refused, 2 = usage.
+The zip's SHA-256 is printed. Exit 0 = written, 1 = refused, 2 = usage.
 """
 import argparse
 import hashlib
@@ -111,10 +110,7 @@ def write_zip(out, top, entries):
             with open(p, "rb") as f:
                 z.writestr(zi, f.read(), compresslevel=9)
     os.replace(part, out)
-    digest = sha256_file(out)
-    with open(out + ".sha256", "w", encoding="utf-8", newline="\n") as f:
-        f.write(f"{digest}  {os.path.basename(out)}\n")
-    return digest
+    return sha256_file(out)
 
 
 def main(argv=None, out=sys.stdout):

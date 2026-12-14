@@ -5,7 +5,13 @@
 #
 #   nix develop --command tools/release/wizard_test.sh install [VERSION]     (default 6.7.3; reads work/release/r13/dl)
 #   nix develop --command tools/release/wizard_test.sh compile PAYLOAD OUTDIR [ISCC /D args...]
-#   nix develop --command tools/release/wizard_test.sh wizard SETUP.exe SHOTDIR [fail|stop|real|tasks]
+#   nix develop --command tools/release/wizard_test.sh wizard SETUP.exe SHOTDIR [fail|stop|real|tasks|noupdate|noupdate-yes]
+#   (noupdate: no update markers, so the update page takes its "not found" branch and shows the update download offer
+#   (OfferUpdateFetch); answers the first box with Enter (default No), shots each box, ends on the "update not found" box and
+#   cancels. noupdate-yes: answers Yes to the download; the sandbox has no network, so the end is the plain network-error box.
+#   Nothing reaches Sony.)
+# The dump fixture must carry a TITLE_ID (write_dump_sfo: BCUS98234): since the serial check an empty PARAM.SFO is "not a game
+# dump" and every later shot would be the disc page. Every walk that writes marker files calls it; real/zip use a real dump.
 #   (pass 19: the welcome page waits KZ3_WT_CHECKWAIT s, default 8, after "Check for a new version": the offline
 #   check ran Python under Proton for several seconds and swallowed the next keys)
 #   nix develop --command tools/release/wizard_test.sh batch FILE   (pass 18: several walks under one gpu lock; FILE
@@ -106,6 +112,28 @@ fclick() {  # pass 19: a click on the wizard image gives the window the input fo
   eval "$(xdotool getwindowgeometry --shell "$w")"; xdotool mousemove $((X + 60)) $((Y + 150)) click 1; sleep 1
 }
 names() { xdotool search --onlyvisible --name . getwindowname %@ 2>/dev/null | sort -u | head -8 | tr '\n' '|'; echo; }
+# Page sync (no blind key counting): the wizard logs "page: <name>" on every page change (kz3.iss PageName). wait_page polls the
+# setup log for the latest such line and fails the walk when the wanted page does not come in time; wait_log waits for a text.
+WIZLOG="$C/kz3test/setup-inno.log"
+lastpage() { grep -a "page: " "$WIZLOG" 2>/dev/null | tail -1 | sed 's/.*page: //' | tr -d '\r'; }
+walk_fail() { echo "ASSERT FAIL $*" | tee -a "${SHOTS:-.}/assert.txt"; [[ -f "$WIZLOG" ]] && cp "$WIZLOG" "${SHOTS:-.}/setup-inno.log"; exit 1; }
+wait_page() {  # wait_page NAME [timeout s]; a short settle after the match lets the page paint
+  local want="$1" t="${2:-40}" got="" i
+  for ((i = 0; i < t * 2; i++)); do got="$(lastpage)"; [[ "$got" == "$want" ]] && { sleep 1; return 0; }; sleep 0.5; done
+  [[ -f "$WIZLOG" ]] || walk_fail "setup did not start (no setup log after $t s; KZ3_WT_STARTWAIT)"
+  walk_fail "page: wanted $want, got ${got:-none}"
+}
+end_pages() {  # the build page logs 'page: result' when the first run ends and stays on that result screen (Open log,
+  # Report a problem, Close); Inno's own finish page only follows the player's Close, which the walks never press, so
+  # the 13-finish shot is the result screen
+  wait_page result "${1:-120}"
+}
+logcount() { grep -ac -- "$1" "$WIZLOG" 2>/dev/null; }
+wait_log() {  # wait_log TEXT [timeout s] [min count]
+  local t="${2:-40}" n="${3:-1}" i
+  for ((i = 0; i < t * 2; i++)); do (( $(logcount "$1") >= n )) && { sleep 1; return 0; }; sleep 0.5; done
+  walk_fail "log: wanted '$1' x$n, got $(logcount "$1")"
+}
 INST_REL="users/steamuser/AppData/Local/Programs/${KZ3_WT_INSTDIR:-Project Helghast}"   # pass 20: an old-name install
 facts() {  # facts FILE: what the uninstall must remove or keep (Linux view of the prefix; the dump through the bind)
   { echo "# $(date +%T)"
@@ -124,6 +152,22 @@ facts() {  # facts FILE: what the uninstall must remove or keep (Linux view of t
     [[ -f "$A/keybinds.ini" ]] && echo "keybinds sha $(sha256sum "$A/keybinds.ini" | cut -c1-16)"
     [[ -d "$A/gamedata" ]] && echo "gamedata files $(find "$A/gamedata" -type f | wc -l) sha $(find "$A/gamedata" -type f -exec sha256sum {} + | sort | sha256sum | cut -c1-16)"
   } > "$1"; cat "$1" | cut -c1-200
+}
+
+write_dump_sfo() {  # write_dump_sfo FILE [APP_VER]: a minimal PARAM.SFO whose TITLE_ID is the US disc (BCUS98234); with APP_VER it is
+  # the update's (CATEGORY GP, APP_VER as given: the update page wants the disc's TITLE_ID and 01.14). The wizard and the
+  # offer read the disc's serial, so an empty marker file is "not a game dump" (the one fixture function of every walk)
+  python3 -I - "$1" "${2:-}" <<'PYSFO'
+import struct, sys
+keys = [("TITLE_ID", "BCUS98234"), ("CATEGORY", "GP" if sys.argv[2] else "DG")]
+if sys.argv[2]:
+    keys.append(("APP_VER", sys.argv[2]))
+kt = b"".join(k.encode() + b"\0" for k, _ in keys); vt = b"".join(v.encode() + b"\0" for _, v in keys)
+ko = 0x14 + 16 * len(keys); ent = b""; a = b = 0
+for k, v in keys:
+    ent += struct.pack("<HHIII", a, 0x0204, len(v) + 1, len(v) + 1, b); a += len(k) + 1; b += len(v) + 1
+open(sys.argv[1], "wb").write(b"\0PSF" + struct.pack("<IIII", 0x101, ko, ko + len(kt), len(keys)) + ent + kt + vt)
+PYSFO
 }
 
 case "$MODE" in
@@ -157,10 +201,16 @@ wizard)
   TIMES="$SHOTS/times.txt"; T0=$SECONDS; : > "$TIMES"
   mark() { echo "$1 $((SECONDS - T0)) s" | tee -a "$TIMES"; }
   DUMP="${KZ3_WT_DUMP:-C:\kz3test\dump}" UPDATE="${KZ3_WT_UPDATE:-C:\kz3test\update}" EBOOT="${KZ3_WT_EBOOT:-}"
-  # Empty marker files only (the wizard's presence checks); no game data.
+  # Empty marker files (the wizard's presence checks; U4/PatchDirOK want one *.pspatch file in each patch folder), except the dump's PARAM.SFO, which carries a TITLE_ID; no game data.
+  NOUPD=0; [[ "$FAIL" == noupdate || "$FAIL" == noupdate-yes ]] && NOUPD=1
   for f in dump/PS3_GAME/PARAM.SFO dump/PS3_GAME/USRDIR/data_ps3.psarc update/PARAM.SFO update/USRDIR/EBOOT.BIN \
-           update/USRDIR/added_data_ps3.psarc.edat update/USRDIR/EBOOT.elf; do
+           update/USRDIR/added_data_ps3.psarc.edat update/USRDIR/EBOOT.elf \
+           update/USRDIR/patch_data_ps3_sp/00000000000000000000000000000001.pspatch \
+           update/USRDIR/patch_data_ps3_mp/00000000000000000000000000000002.pspatch; do
     mkdir -p "$(dirname "$C/kz3test/$f")"; : > "$C/kz3test/$f"; done
+  write_dump_sfo "$C/kz3test/dump/PS3_GAME/PARAM.SFO"   # every walk that uses the marker dump: the serial check reads it
+  write_dump_sfo "$C/kz3test/update/PARAM.SFO" 01.14     # the update page reads TITLE_ID and APP_VER (kz3.iss UpdateProblem)
+  if (( NOUPD )); then rm -rf "$C/kz3test/update"; mkdir -p "$C/kz3test/update"; fi   # no update markers at all
   [[ "${KZ3_WT_KEEP:-0}" == 1 ]] || rm -rf "$C/users/steamuser/AppData/Local/Programs/Project Helghast"
   [[ "${KZ3_WT_KEEP:-0}" == 1 ]] && facts "$SHOTS/facts-before.txt"
   # firstrun.py rewrites the log next to SETUP.exe: an earlier walk's RESULT line must not end this one's wait
@@ -183,12 +233,15 @@ wizard)
   export KZ3_WIZARD_DEMO_SECS="${KZ3_WIZARD_DEMO_SECS:-3}"
   mkdir -p "$C/kz3test"
   TASKARG=(); [[ -n "${KZ3_WT_TASKS:-}" ]] && TASKARG=("/TASKS=$KZ3_WT_TASKS")
+  rm -f "$WIZLOG" "$SHOTS/assert.txt"
+  # A first install starts from nothing: Inno's uninstall key holds the previous data (Customise, folders, RPCS3 choice) that the
+  # wizard reuses, so without KZ3_WT_KEEP=1 the key is deleted first. The Customise box is also read back from the log below.
+  [[ "${KZ3_WT_KEEP:-0}" == 1 ]] || proton run reg delete 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{08141EE8-C3FD-416B-9F09-5977CFF2F6A3}_is1' /f >/dev/null 2>&1
   proton run "$SETUP" '/LOG=C:\kz3test\setup-inno.log' "${TASKARG[@]}" >"$SHOTS/proton.out" 2>&1 &
   for _ in $(seq 600); do [[ -n "$(win 'Setup - ')" ]] && break; sleep 1; done
   sleep "${KZ3_WT_SHOWWAIT:-3}"; mark "wizard-shown"   # pass 19: KZ3_WT_SHOWWAIT for a slow first start
   fclick   # pass 20: every walk (a fresh-prefix walk also lost its first keys once, stuck at the licence page)
   xdotool search --onlyvisible --name . getwindowname %@ 2>/dev/null | head -10
-  shot 01-welcome
   # Keyboard only (Alt+letter is unreliable here: it selected the licence text): the welcome page opens with the
   # focus on "Check for a new version" (Space = the click; offline in the sandbox), Return = the default button.
   # Installer simplification pass 1: no "Setup type" page. After the licence comes "Your game files" (checkbox 1 =
@@ -198,34 +251,80 @@ wizard)
   # ASSUMPTION: the test prefix has no RPCS3 folder, so box 1 starts unticked (the wizard ticks it only when
   # %APPDATA%\rpcs3 or %LOCALAPPDATA%\Programs\rpcs3 exists); the screenshot 02c shows it.
   WT_TYPE="${KZ3_WT_TYPE:-advanced}"
-  key space; sleep "${KZ3_WT_CHECKWAIT:-8}"; shot 02-welcome-checked; key Return; shot 03-licence
-  key Tab Up; shot 03b-licence-accepted; key Return; shot 02c-game-files
-  if [[ "$WT_TYPE" == advanced ]]; then key Down space; shot 02d-customise-ticked; fi
-  key Return; shot 04-dir; key Return
+  # The noupdate walks use the Recommended flow (no Customise tick): a Space that does not land on the Customise box (seen in the
+  # 494fed23 yes walk) makes the wizard one page behind the script, the typed dump path lands in the update field and the offer
+  # shows twice. Recommended has fewer pages and no tick to lose.
+  (( NOUPD )) && WT_TYPE="${KZ3_WT_TYPE:-recommended}"
+  wait_page welcome "${KZ3_WT_STARTWAIT:-120}"; shot 01-welcome
+  key space; sleep "${KZ3_WT_CHECKWAIT:-8}"; shot 02-welcome-checked; key Return
+  wait_page licence; shot 03-licence
+  key Tab Up; shot 03b-licence-accepted; key Return
+  wait_page gamefiles; shot 02c-game-files
+  # Set the Customise box from the state the wizard logs ("customise: on|off", remembered from an earlier run): Space only when
+  # it differs from the wanted one, then wait for the logged change (fails clearly; the next-page check below stays)
+  want_c=off; [[ "$WT_TYPE" == advanced ]] && want_c=on
+  lastc() { grep -a "customise: " "$WIZLOG" 2>/dev/null | tail -1 | sed 's/.*customise: //' | tr -d '\r'; }
+  have_c="$(lastc)"
+  [[ -n "$have_c" ]] || walk_fail "customise: no state logged on the game files page"
+  if [[ "$have_c" != "$want_c" ]]; then
+    key Down space
+    for _ in $(seq 20); do [[ "$(lastc)" == "$want_c" ]] && break; sleep 0.5; done
+    [[ "$(lastc)" == "$want_c" ]] || walk_fail "customise: wanted $want_c, got $(lastc)"
+  fi
+  shot 02d-customise-$want_c
+  key Return
+  wait_page dir; shot 04-dir; key Return
+  # the Customise tick decides the next page: tasks when ticked, the disc dump page when not (fails clearly, no retry)
   if [[ "$WT_TYPE" == advanced ]]; then
-    shot 05-tasks
+    wait_page tasks; shot 05-tasks
     if [[ "$FAIL" == tasks ]]; then  # cancel: Escape = Cancel, the "Exit Setup?" box takes y
-      key Escape; sleep 1; keyw . y; sleep 3; names; mark "end"; exit 0
+      key Escape; sleep 1; keyw . y; sleep 3; names; mark "end"; cp "$WIZLOG" "$SHOTS/setup-inno.log" 2>/dev/null; exit 0
     fi
     key Return
   fi
-  shot 06-dump
-  typ "$DUMP"; key Return; shot 07-update
+  wait_page dump; shot 06-dump
+  typ "$DUMP"; key Return
+  wait_page update; shot 07-update
   typ "$UPDATE"; key Return
+  if (( NOUPD )); then
+    # The update page's "not found" branch: first the download offer (Yes/No, default No), then the plain "not found" box.
+    # Boxes are shot from the whole display (their window title is not "Setup - "); each step waits for the log line it causes.
+    wait_log "No usable 1.14 update was found" "${KZ3_WT_OFFERWAIT:-60}"; names; shot 07b-offer-box "zzz-no-such-window"
+    if [[ "$FAIL" == noupdate ]]; then
+      keyw . Return; wait_log "update fetch: declined"; shot 07c-offer-declined "zzz-no-such-window"   # Enter = the default button = No
+    else
+      keyw . y; wait_log "update fetch: started"; wait_log "update fetch: RESULT ok=0" "${KZ3_WT_FETCHWAIT:-120}"
+      names; shot 07c-fetching "zzz-no-such-window"; shot 07d-network-error "zzz-no-such-window"; keyw . Return   # the network-error box, OK
+    fi
+    wait_log "was not found in this folder"; shot 07e-update-missing "zzz-no-such-window"; keyw . Return   # the plain "not found" box
+    wait_page update; shot 07f-still-update-page
+    nbox=$(logcount "Message box (Yes/No)"); keyw . Escape; wait_log "Message box (Yes/No)" 20 $((nbox + 1)); keyw . y; sleep 3; names; mark "end"
+    # The setup log is overwritten by the next walk: keep this walk's copy, then assert what it did (exactly one offer)
+    cp "$WIZLOG" "$SHOTS/setup-inno.log" 2>/dev/null
+    LOGF="$SHOTS/setup-inno.log"
+    offers=$(grep -ac "No usable 1.14 update was found" "$LOGF" 2>/dev/null); declined=$(grep -ac "update fetch: declined" "$LOGF" 2>/dev/null)
+    started=$(grep -ac "update fetch: started" "$LOGF" 2>/dev/null); results=$(grep -ac "update fetch: RESULT ok=0" "$LOGF" 2>/dev/null)
+    echo "offers=$offers declined=$declined started=$started result_ok0=$results" | tee "$SHOTS/assert.txt"
+    if [[ "$FAIL" == noupdate ]]; then want=$(( offers == 1 && declined == 1 && started == 0 ))
+    else want=$(( offers == 1 && declined == 0 && started == 1 && results == 1 )); fi
+    if (( want )); then echo "ASSERT PASS ($FAIL)" | tee -a "$SHOTS/assert.txt"; else echo "ASSERT FAIL ($FAIL)" | tee -a "$SHOTS/assert.txt"; exit 1; fi
+    exit 0
+  fi
   if [[ "$WT_TYPE" == advanced ]]; then
-    shot 08-eboot
+    wait_page eboot; shot 08-eboot
     [[ -n "$EBOOT" ]] && { typ "$EBOOT"; shot 08b-eboot-typed; }
-    key Return; shot 08c-fonts; key Return; shot 08d-advanced
+    key Return; wait_page fonts; shot 08c-fonts; key Return; wait_page advanced; shot 08d-advanced
     [[ -n "${KZ3_WT_ADV:-}" ]] && { key ${KZ3_WT_ADV}; shot 08e-advanced-set; }
     key Return
   fi
+  wait_page ready
   shot 09-ready
   mark "pages-done"; key Return; sleep 4; shot 10-installing
   if [[ "$FAIL" == stop ]]; then
     # The build page's only enabled control is "Stop the build": Tab focuses it, Space clicks; the confirmation
     # defaults to No, so "y" answers Yes
     sleep 3; shot 11-build-1; key Tab; key space; sleep 1; shot 11-stop-confirm "zzz-no-such-window"; key y; sleep 4
-    shot 11-stopped; for _ in $(seq 10); do sleep 2; done; shot 13-finish
+    shot 11-stopped; end_pages; shot 13-finish
   else
     for i in 1 2 3 4 5 6; do sleep 4; shot "11-build-$i"; done
   fi
@@ -238,7 +337,7 @@ wizard)
       (( N % 6 == 0 )) && { shot "11-build-$((N / 6))"; tail -1 "$LOG" 2>/dev/null | cut -c1-160; }
       [[ -n "$LOG" ]] && grep -q "^RESULT " "$LOG" && break
     done
-    mark "build-result"; grep -m1 "^RESULT " "$LOG" 2>/dev/null; sleep 5; shot 13-finish
+    mark "build-result"; grep -m1 "^RESULT " "$LOG" 2>/dev/null; sleep 5; end_pages 60; shot 13-finish
     # Finish with "Start Project Helghast" checked: the installed launcher starts build\kz3.exe (launch.py "run")
     key Return; sleep "${KZ3_WT_PLAY:-90}"; mark "played"
     xdotool search --onlyvisible --name . getwindowname %@ 2>/dev/null | head -10
@@ -250,9 +349,10 @@ wizard)
   else
     for _ in $(seq 30); do sleep 2; xdotool search --onlyvisible --name . getwindowname %@ 2>/dev/null | grep -q . || break
       [[ -n "$(xdotool search --onlyvisible --name 'Setup - ' 2>/dev/null)" ]] || break; done
-    sleep 3; shot 13-finish
+    sleep 3; end_pages; shot 13-finish
   fi
   shot 99-display "zzz-no-such-window"; mark "end"
+  cp "$WIZLOG" "$SHOTS/setup-inno.log" 2>/dev/null      # the next walk overwrites the setup log: keep this walk's copy
   [[ "${KZ3_WT_KEEP:-0}" == 1 ]] && facts "$SHOTS/facts-after.txt"
   grep -m20 -i "error\|exception\|page" "$C/kz3test/setup-inno.log" 2>/dev/null | cut -c1-200
   ;;

@@ -1009,6 +1009,7 @@ void func_001FB8F8(ppu_context* ctx) { kz3_bloom_body(ctx, func_001FB8F8__lifted
 #endif
 #endif
 
+extern "C" void kz3_gpost_prewarm(int eboot_ver);   /* port/spu/kz3_ppu_overrides.cpp */
 static int kz3_rsx_init(uint32_t w, uint32_t h, const char* title)
 {
 #ifdef _WIN32
@@ -1019,6 +1020,10 @@ static int kz3_rsx_init(uint32_t w, uint32_t h, const char* title)
             s_rsx_live = 1;
             rsx_null_backend_suppress_present(1);
             kz3_keycaps_register();   /* patch 2039: keycap prompts */
+            {   /* GPU post pipelines (patch 2295): the shader compile runs on a worker from here, the post stays on the SPU path until it is done */
+                const char* ev = getenv("KZ3_EBOOT_VER");
+                kz3_gpost_prewarm(ev && *ev ? atoi(ev) : KZ3_EBOOT_VER_DEFAULT);
+            }
             fprintf(stderr, "[rsx] live-draw engine up (RSX_LIVE_DRAW=1)\n");
             return 0;
         }

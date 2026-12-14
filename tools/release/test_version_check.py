@@ -79,8 +79,11 @@ def main():
 
     rel = {"tag_name": "v0.2.0", "html_url": "https://github.com/undecuple/project-helghast/releases/tag/v0.2.0",
            "assets": [{"name": "Project-Helghast-setup.exe", "browser_download_url": "https://dl/x/Project-Helghast-setup.exe"},
-                      {"name": "Project-Helghast-setup.exe.sha256", "browser_download_url": "https://dl/x/s.sha256"},
+                      {"name": "SHA256SUMS", "browser_download_url": "https://dl/x/SHA256SUMS"},
                       {"name": "Project-Helghast-portable.zip", "browser_download_url": "https://dl/x/p.zip"}]}
+    legacy = {"name": "Project-Helghast-setup.exe.sha256", "browser_download_url": "https://dl/x/s.sha256"}
+    check(vc.pick_setup([rel["assets"][0], legacy])[1] == legacy["browser_download_url"], "older release checksum")
+    check(vc.pick_setup([legacy, *rel["assets"]])[1] == "https://dl/x/SHA256SUMS", "prefer the manifest")
     ANSWERS["/latest"] = (200, json.dumps(rel).encode())
     def mk(tag, **kw):
         return dict(rel, tag_name=tag, html_url=rel["html_url"].replace("v0.2.0", tag), **kw)
@@ -109,7 +112,7 @@ def main():
 
         rc, out = run(["--current", "0.2.0", "--url", base + "/latest", "--json"])
         j = json.loads(out)
-        check(rc == 0 and j["status"] == "current" and j["sha256_url"] == "https://dl/x/s.sha256", "up to date", out)
+        check(rc == 0 and j["status"] == "current" and j["sha256_url"] == "https://dl/x/SHA256SUMS", "up to date", out)
 
         open(log, "w").close()
         rc, out = run(["--current", "0.1.0", "--url", f"http://127.0.0.1:{closed_port()}/latest", "--log", log,

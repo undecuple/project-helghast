@@ -1008,15 +1008,198 @@ void func_0014A888(ppu_context* ctx) { kz3_sixty_notify_body(ctx, func_0014A888_
 /* @0x002006C0 (1.14 @0x0020C010) post-chain batch runner = slot 2 of the post item's vtable, called from the 0xEB00
  * user-command handler with r3 = the post item (the RE notes "0x2006C0", the RE notes "Pass 163").
  * GPU post plan P1: KZ3_GPU_POST_STEPS (hex, bit n = sequence number n,
- * default 0) zeroes the run mask of each claimed step's batch before the lifted runner runs, restores it after, and
+ * unset = 0xBFC0 on 1.14, off on 1.00; =0 is off) zeroes the run mask of each claimed step's batch before the lifted runner runs, restores it after, and
  * snapshots the claimed batches' job descriptors into the per-frame plan ring (kz3_gpost_plan_get). A claimed step is
  * simply not run: there is no GPU side yet (expected: S36 alone leaves idx0 stale). KZ3_GPU_POST_LOG=N logs the
  * [gpost] line every Nth call and dumps the whole batch list ([gpost-list]) once on the first mismatch.
  * With both unset the wrapper only calls the lifted runner (no guest access): the job list is the original's. */
 #include "kz3_gpost.h"
+#include "kz3_gpost_e36.h"
 static uint32_t kz3_gp_r32(void*, uint32_t ea) { return vm_read32(ea); }
 static void kz3_gp_w32(void*, uint32_t ea, uint32_t v) { vm_write32(ea, v); }
 static kz3_gpost_plan g_gp_plan;
+/* KZ3_GPU_POST_STEPS bits 6..15 (runtime patch 2295, kz3_gpost_e36.h): the E3-6 steps run on the D3D12 device, in the wrapper BEFORE the
+ * lifted runner, and only the steps that the dependency model and the device's compiled pipelines allow; KZ3_GPU_POST_VERIFY=1 keeps
+ * the SPU chain whole and has the runtime compare its idx3 with the SPU's at the composite. Unset: nothing of this runs. */
+extern "C" uint32_t rsx_live_draw_gpost_e36_steps(void);
+extern "C" int      rsx_live_draw_gpost_e36_run(const uint32_t* job, uint32_t nw);
+extern "C" void     rsx_live_draw_gpost_e36_note(uint32_t frame, const char* text);
+extern "C" void     rsx_live_draw_gpost_e36_set_recheck(void (*fn)(uint32_t frame));   /* verify diagnostic text (patch 2295) */
+extern "C" int      rsx_live_draw_gpost_e36_cap_wanted(uint32_t frame, int probe);   /* KZ3_GPU_POST_CAPTURE set, frame >= N, not captured yet */
+extern "C" void     rsx_live_draw_gpost_e36_cap_text(uint32_t frame, const char* text);
+extern "C" void     rsx_live_draw_gpost_e36_probe(uint32_t frame, uint32_t idx0_ea);
+static kz3_gpost_plan g_e36_scratch, g_e36_scratch2;
+/* KZ3_GPU_POST_CAPTURE address check and SPU-write trace (kept per frame: frame F+1's prepare runs before frame F's compare point). Counts the
+ * non-zero bytes of the guest idx3 / idx4 at the surface-table EA (what verify reads as the SPU result) and at the SPU batches' destination EAs,
+ * at three points: prepare (the 0xEB00 handler), after the lifted runner returned (the SPU chain has not run yet; the PPU wrapper sees no
+ * per-batch completion signal, so there is no "right after S8" point), and the compare point (chain complete). The texts go to the runtime,
+ * which writes them to addresses.txt of the capture. */
+struct kz3_e36_trace { uint32_t frame, surf_ea[6], surf_pitch[6], dst_ea[16]; int on, follow; };
+static kz3_e36_trace g_tr[4];
+static uint32_t g_tr_n;
+static uint32_t kz3_nz(uint32_t ea, uint32_t w, uint32_t h, uint32_t pitch)
+{
+    if (!vm_base || ea < 0x10000u || ea >= 0xC0000000u || pitch < w || (uint64_t)pitch * h > 0xC0000000u - ea) return 0xFFFFFFFFu;
+    uint32_t n = 0;
+    for (uint32_t y = 0; y < h; y++) { const uint8_t* r = vm_base + ea + (size_t)y * pitch; for (uint32_t x = 0; x < w; x++) n += r[x] != 0; }
+    return n;
+}
+static int kz3_tr_fmt(char* o, int n, int cap, const char* name, uint32_t ea, uint32_t table, uint32_t w, uint32_t h, uint32_t pitch)
+{
+    if (!ea) return n + snprintf(o + n, (size_t)(cap - n), " %s n/a;", name);
+    if (ea == table) return n + snprintf(o + n, (size_t)(cap - n), " %s==table;", name);
+    return n + snprintf(o + n, (size_t)(cap - n), " %s@0x%08X nz=%d;", name, ea, (int)kz3_nz(ea, w, h, pitch));
+}
+static void kz3_tr_point(kz3_e36_trace* t, const char* pt)
+{
+    char buf[700];
+    int n = snprintf(buf, sizeof buf, "[trace %s] frame %u:", pt, t->frame);
+    static const int bi[2] = { KZ3_E36_BUF_IDX4, KZ3_E36_BUF_IDX3 };
+    static const char* const nm[2] = { "idx4", "idx3" };
+    static const int sq[2][3] = { { 6, 7, 8 }, { 9, 10, 0 } };
+    for (int k = 0; k < 2; k++) {
+        const int b = bi[k];
+        const uint32_t w = b == KZ3_E36_BUF_IDX3 ? 2560u : 1280u, h = b == KZ3_E36_BUF_IDX3 ? 360u : 180u, pitch = t->surf_pitch[b];
+        n += snprintf(buf + n, sizeof buf - (size_t)n, " %s table@0x%08X nz=%d;", nm[k], t->surf_ea[b], (int)kz3_nz(t->surf_ea[b], w, h, pitch));
+        for (int j = 0; j < 3 && sq[k][j]; j++) {
+            char lab[16];
+            snprintf(lab, sizeof lab, "S%d-dst", sq[k][j]);
+            n = kz3_tr_fmt(buf, n, (int)sizeof buf, lab, t->dst_ea[sq[k][j]], t->surf_ea[b], w, h, pitch);
+        }
+    }
+    rsx_live_draw_gpost_e36_cap_text(t->frame, buf);
+}
+/* start tracing a frame from a prepared job: the address-check text, then the first point */
+static void kz3_tr_start(const kz3_e36_job* job, const kz3_gpost_plan* pl, uint32_t frame)
+{
+    kz3_e36_trace* t = &g_tr[g_tr_n++ & 3u];
+    t->frame = frame; t->on = 1; t->follow = 2;
+    for (int b = 0; b < 6; b++) { t->surf_ea[b] = job->surf_ea[b]; t->surf_pitch[b] = job->surf_pitch[b]; }
+    for (int i = 0; i < 16; i++) t->dst_ea[i] = job->dst_ea[i];
+    const uint32_t i4 = t->surf_ea[KZ3_E36_BUF_IDX4], i3 = t->surf_ea[KZ3_E36_BUF_IDX3];
+    const int ok4 = (!t->dst_ea[6] || t->dst_ea[6] == i4) && (!t->dst_ea[8] || t->dst_ea[8] == i4);
+    const int ok3 = (!t->dst_ea[9] || t->dst_ea[9] == i3) && (!t->dst_ea[10] || t->dst_ea[10] == i3);
+    char buf[700];
+    snprintf(buf, sizeof buf, "address check frame %u: verify reads the surface-table EA idx3=0x%08X idx4=0x%08X (idx0 0x%08X); SPU batch destination EA S6=0x%08X S7=0x%08X "
+             "S8=0x%08X S9=0x%08X S10=0x%08X (0 = batch not parsed); idx4 %s, idx3 %s", frame, i3, i4, job->idx0_ea, t->dst_ea[6], t->dst_ea[7], t->dst_ea[8],
+             t->dst_ea[9], t->dst_ea[10], ok4 ? "AGREE" : "DIFFER", ok3 ? "AGREE" : "DIFFER");
+    rsx_live_draw_gpost_e36_cap_text(frame, buf);
+    rsx_live_draw_gpost_e36_cap_text(frame, "no per-batch completion signal is visible to the PPU wrapper (the SPU chain starts after the 0xEB00 handler returns): there is no right-after-S8 point; 'after runner' is the earliest point after prepare");
+    {   /* the bloom pyramid records that the allocator (1.14 @0x002065F0, @0x00206A40..0x00206A7C) lays over idx3's / idx6's memory: kz3_gpost_e36.h KZ3_E36_IDX3_ALIAS */
+        const kz3_gpost_p2* q = &pl->p2;
+        if (q->surf_valid) {
+            auto in = [&](int r, int host) {
+                const uint64_t a0 = q->surf[r][0], a1 = a0 + (uint64_t)q->surf[r][3] * q->surf[r][2];
+                const uint64_t h0 = q->surf[host][0], h1 = h0 + (uint64_t)q->surf[host][3] * q->surf[host][2];
+                return a0 < h1 && h0 < a1;
+            };
+            char sb[700];
+            int n = snprintf(sb, sizeof sb, "surface records (EA w x h pitch fmt bpp):");
+            static const int show[] = { 3, 6, 11, 12, 13, 14 };
+            for (int r : show)
+                n += snprintf(sb + n, sizeof sb - (size_t)n, " idx%d 0x%08X %ux%u p%u f0x%X b%u;", r, q->surf[r][0], q->surf[r][1], q->surf[r][2], q->surf[r][3],
+                              q->surf[r][5], q->surf[r][6]);
+            snprintf(sb + n, sizeof sb - (size_t)n, " overlap idx11/idx3 %s, idx12/idx3 %s, idx13/idx6 %s, idx14/idx6 %s; verify hold (seq bits; applied only in a verify run, never by the pure-SPU probe) 0x%llX", in(11, 3) ? "YES" : "no",
+                     in(12, 3) ? "YES" : "no", in(13, 6) ? "YES" : "no", in(14, 6) ? "YES" : "no", (unsigned long long)job->hold);
+            rsx_live_draw_gpost_e36_cap_text(frame, sb);
+        }
+    }
+    kz3_tr_point(t, "0xEB00 prepare");
+    /* the list the runner is handed, in list (submission) order: batch index : step : job id : runs (predicate this frame) [: destination EA of S6..S15].
+     * What the SPUs actually finished, and when, is only visible through the nz counts at the trace points and at the next frames' prepare. */
+    char lb[1500];
+    int n = snprintf(lb, sizeof lb, "batch list frame %u (nb=%u, submission order; i:Sseq:jobid:runs[:dstEA]):", frame, pl->nb);
+    uint32_t nrun = 0;
+    for (uint32_t i = 0; i < pl->nb && n < (int)sizeof lb - 40; i++) {
+        const kz3_gpost_batch* b = &pl->b[i];
+        nrun += b->runs;
+        if (b->seq >= 6 && b->seq <= 15 && b->runs && t->dst_ea[b->seq])
+            n += snprintf(lb + n, sizeof lb - (size_t)n, " %u:S%u:j%u:r%u:0x%08X", i, b->seq, b->job, b->runs, t->dst_ea[b->seq]);
+        else
+            n += snprintf(lb + n, sizeof lb - (size_t)n, " %u:S%u:j%u:r%u", i, b->seq, b->job, b->runs);
+    }
+    snprintf(lb + n, sizeof lb - (size_t)n, " | batches that run=%u", nrun);
+    rsx_live_draw_gpost_e36_cap_text(frame, lb);
+}
+/* Called at the top of every wrapper call (renderer frame counter `cur`): a traced frame's idx3 / idx4 non-zero counts at the 0xEB00 handler of the
+ * next two frames. If the S9 / S10 result of frame F only shows up here (idx3 near the reference's few thousand bytes), the SPU chain ran after
+ * frame F's compare point (hypothesis b); if idx3 is still ~90k it never ran or was restored. Appended to the capture's addresses.txt when it is already written. */
+static void kz3_tr_follow(uint32_t cur)
+{
+    for (int k = 0; k < 4; k++) {
+        kz3_e36_trace* t = &g_tr[k];
+        if (t->follow <= 0 || cur <= t->frame || (t->follow == 1 && cur < t->frame + 2)) continue;
+        t->follow--;
+        char buf[400];
+        int n = snprintf(buf, sizeof buf, "[follow-up] frame %u traced; at the 0xEB00 handler of frame %u:", t->frame, cur);
+        for (int j = 0; j < 2; j++) {
+            const int b = j ? KZ3_E36_BUF_IDX4 : KZ3_E36_BUF_IDX3;
+            const uint32_t w = b == KZ3_E36_BUF_IDX3 ? 2560u : 1280u, h = b == KZ3_E36_BUF_IDX3 ? 360u : 180u;
+            n += snprintf(buf + n, sizeof buf - (size_t)n, " %s nz=%d;", j ? "idx4" : "idx3", (int)kz3_nz(t->surf_ea[b], w, h, t->surf_pitch[b]));
+        }
+        rsx_live_draw_gpost_e36_cap_text(t->frame, buf);
+    }
+}
+static kz3_e36_trace* kz3_tr_find(uint32_t frame)
+{
+    for (int k = 0; k < 4; k++) if (g_tr[k].on && g_tr[k].frame == frame) return &g_tr[k];
+    return nullptr;
+}
+/* Verify diagnostic: what kz3_e36_prepare captured per frame (S, the S6 block, the S8 constants), re-read by the runtime at the compare
+ * point (the SPU chain is complete there). The SPU jobs read these blocks when THEY run, prepare reads them at the 0xEB00 handler: a
+ * difference means the game rewrote them in between (frame F+1's BuildView 0x207248 runs on the PPU while chain F runs), and the GPU
+ * used values the SPU did not. Prints the first 3 compared frames always (unchanged or not), then at most 3 frames with a difference. */
+struct kz3_e36_cap { uint32_t frame, item, S, s6_ea, s8_ea, s6[3], s8[4]; };
+static kz3_e36_cap g_e36_cap[8];
+static uint32_t g_e36_cap_n;
+static void kz3_e36_recheck(uint32_t frame)
+{
+    static uint32_t compared, differing;
+    if (kz3_e36_trace* t = kz3_tr_find(frame)) { kz3_tr_point(t, "compare point"); t->on = 0; }
+    const kz3_e36_cap* c = nullptr;
+    for (uint32_t k = 0; k < 8; k++) if (k < g_e36_cap_n && g_e36_cap[k].frame == frame) c = &g_e36_cap[k];
+    if (!c || (compared >= 3 && differing >= 3)) return;
+    char buf[900];
+    int n = 0, nd = 0;
+    auto chk = [&](const char* name, uint32_t ea, uint32_t old_v) {
+        const uint32_t nv = kz3_gp_r32(nullptr, ea);
+        if (nv != old_v) { nd++; n += snprintf(buf + n, sizeof buf - (size_t)n, " %s@0x%08X old=0x%08X new=0x%08X;", name, ea, old_v, nv); }
+    };
+    chk("S", c->item + KZ3_GPOST_ITEM_S, c->S);
+    static const char* const f6[3] = {"S6.p0", "S6.p1", "S6.p2"};
+    static const char* const f8[4] = {"S8.k0", "S8.k1", "S8.k2", "S8.k3"};
+    if (c->s6_ea) for (int k = 0; k < 3; k++) chk(f6[k], c->s6_ea + 4u * (uint32_t)k, c->s6[k]);
+    if (c->s8_ea) for (int k = 0; k < 4; k++) chk(f8[k], c->s8_ea + 4u * (uint32_t)k, c->s8[k]);
+    if (nd) { if (differing >= 3) return; differing++; }
+    else if (compared >= 3) return;
+    compared++;
+    fprintf(stderr, "[gpost-e36-dbg] params frame %u at the compare point vs captured by prepare (s6@0x%08X s8@0x%08X): %s%s\n", frame, c->s6_ea, c->s8_ea,
+            nd ? "CHANGED:" : "unchanged", nd ? buf : "");
+}
+/* KZ3_GPU_POST_VERIFY + KZ3_GPU_POST_LOG: the list's S9 / S10 batches next to what kz3_e36_prepare decided, handed to the runtime, which
+ * prints them with the first idx3 mismatches ([gpost-e36-dbg] PPU decision). `when` = "before" (the list prepare read) or "after"
+ * (re-read once the lifted runner returned: S or the masks changing under the runner would show as a difference). */
+static void kz3_e36_note(const char* when, const kz3_gpost_plan* p, kz3_e36_reason r, const kz3_e36_job* job)
+{
+    char buf[1000];
+    int n = snprintf(buf, sizeof buf, "%s: S=0x%X (S&0x1019F=0x%X S&0x10000=0x%X S&0x2=0x%X) nb=%u match=%d reason=%s wanted=0x%llX claim=0x%llX;", when,
+                     p->S, p->S & 0x1019Fu, p->S & 0x10000u, p->S & 2u, p->nb, p->match, kz3_e36_reason_name(r),
+                     (unsigned long long)(job ? job->wanted : 0), (unsigned long long)(job ? job->claim : 0));
+    for (int seq = 9; seq <= 10; seq++) {
+        int found = 0;
+        for (uint32_t i = 0; i < p->nb && n > 0 && n < (int)sizeof buf; i++) {
+            const kz3_gpost_batch* b = &p->b[i];
+            if (b->seq != seq) continue;
+            found = 1;
+            n += snprintf(buf + n, sizeof buf - (size_t)n,
+                          " S%d batch i=%u ea=0x%08X job=%u mask=0x%X excl=0x%X (mask&S=0x%X excl&S=0x%X runs=%u: enabled=%d) w0=0x%08X w1=0x%08X ctx=%u n=%u"
+                          " -> %s;", seq, i, b->ea, b->job, b->mask, b->excl, b->mask & p->S, b->excl & p->S, b->runs, (b->mask & p->S) != 0,
+                          b->w0, b->w1, b->ctx, b->count, !job ? "(re-read, no decision)" : ((job->claim >> seq) & 1) ? "CLAIMED" : "not claimed");
+        }
+        if (!found && n > 0 && n < (int)sizeof buf) n += snprintf(buf + n, sizeof buf - (size_t)n, " S%d: no batch in the list;", seq);
+    }
+    rsx_live_draw_gpost_e36_note(p->frame, buf);
+}
 static kz3_gpost_saved g_gp_sv;
 /* KZ3_GPOST_E31 (runtime patch 2237, default 0 = off): S36 Upsample-over on the GPU. Before the lifted runner runs, the list's
  * last batch is checked (kz3_gpost_e31_find: the 720p Upsample-over S36, plus host AA on, which keeps MLAA from rewriting idx0
@@ -1077,11 +1260,26 @@ static void kz3_gpost_body(ppu_context* ctx, void (*orig)(ppu_context*), kz3_gpo
     static int s_init = 0, s_logn = 0, s_dumped = 0, s_e31 = 0;
     static uint64_t s_want = 0;
     static uint32_t s_calls = 0;
+    static int s_verify = 0;
+    static uint32_t s_cap = 0;
+    static uint32_t s_e36_reason[KZ3_E36_R_N], s_e36_runfail = 0, s_e36_ran = 0, s_e36_nopipe = 0;
     if (!s_init) {
-        s_want = kz3_gpost_parse_steps(getenv("KZ3_GPU_POST_STEPS"));
+        int src = KZ3_GP_SRC_DEFAULT;
+        s_want = kz3_gpost_default_steps(kz3_gpost_resolve_env(getenv("KZ3_GPU_POST_STEPS"), getenv("KZ3_GPU_POST"), &src), build);   /* unset: 0xBFC0 on 1.14, off on 1.00; KZ3_GPU_POST_STEPS=0 or kz3.ini gpu_post = 0 is off */
+        fprintf(stderr, "[gpost] step set 0x%llX decided by %s%s\n", (unsigned long long)s_want,
+                src == KZ3_GP_SRC_ENV ? "KZ3_GPU_POST_STEPS (environment)" : src == KZ3_GP_SRC_INI ? "kz3.ini gpu_post" : "the build default",
+                build == KZ3_GP_BUILD_114 ? "" : " (1.00 build: off unless KZ3_GPU_POST_STEPS is set)");
         const char* l = getenv("KZ3_GPU_POST_LOG");
         s_logn = l ? atoi(l) : 0;
         s_e31 = rsx_live_draw_gpost_e31_mode();
+        { const char* v = getenv("KZ3_GPU_POST_VERIFY"); s_verify = v && atoi(v) > 0; }
+        { const char* v = getenv("KZ3_GPU_POST_CAPTURE"); s_cap = v ? (uint32_t)strtoul(v, nullptr, 0) : 0u; }
+        if (s_cap) {
+            rsx_live_draw_gpost_e36_set_recheck(kz3_e36_recheck);
+            /* a run too short to reach renderer frame N writes nothing: this line tells that from a hook that is not active */
+            fprintf(stderr, "[gpost] KZ3_GPU_POST_CAPTURE=%u armed (%s): the capture is written at the first matching frame >= %u of the renderer's frame counter\n",
+                    s_cap, s_want ? "claim/verify" : "pure-SPU probe (set KZ3_GPU_POST_STEPS=0)", s_cap);
+        }
         if (s_e31 && s_want) {
             fprintf(stderr, "[gpost] KZ3_GPOST_E31=%d is on: KZ3_GPU_POST_STEPS=0x%llX ignored (the two exclude each other)\n", s_e31,
                     (unsigned long long)s_want);
@@ -1092,19 +1290,106 @@ static void kz3_gpost_body(ppu_context* ctx, void (*orig)(ppu_context*), kz3_gpo
             fprintf(stderr, "[gpost] active: steps=0x%llX log=%d build=%s (runner @0x%08X)\n", (unsigned long long)s_want, s_logn,
                     build == KZ3_GP_BUILD_100 ? "1.00" : "1.14", build == KZ3_GP_BUILD_100 ? 0x2006C0u : 0x20C010u);
     }
-    if (!s_want && !s_logn && !s_e31) { orig(ctx); return; }
+    if (!s_want && !s_logn && !s_e31 && !s_cap) { orig(ctx); return; }
     kz3_gpost_mem m = { 0, kz3_gp_r32, kz3_gp_w32 };
     uint32_t item = (uint32_t)ctx->gpr[3];
     uint32_t renderer = vm_read32(renderer_global);
+    if (s_cap) kz3_tr_follow(vm_read32(renderer + KZ3_GPOST_R_FRAME));
     kz3_gpost_e31_held e31_held = {0, 0, 0};
     if (s_e31) kz3_e31_before_runner(&m, build, item, renderer, s_e31, &e31_held);
+    uint32_t probe_frame = 0;
+    if (s_cap && !(s_want & KZ3_E36_STEPS)) {   /* pure SPU (no claim): prepare only reads, the trace needs its EAs */
+        kz3_e36_job pj;
+        kz3_e36_prepare(&m, build, item, renderer, KZ3_E36_STEPS, 2, &g_e36_scratch, &pj);
+        if (pj.idx0_ea && rsx_live_draw_gpost_e36_cap_wanted(g_e36_scratch.frame, 1)) {
+            probe_frame = g_e36_scratch.frame;
+            kz3_tr_start(&pj, &g_e36_scratch, probe_frame);
+            rsx_live_draw_gpost_e36_probe(probe_frame, pj.idx0_ea);
+        }
+    }
     if (!s_want && !s_logn) {
         orig(ctx);
+        if (probe_frame) if (kz3_e36_trace* t = kz3_tr_find(probe_frame)) kz3_tr_point(t, "after runner");
         kz3_e31_after_runner(&m, renderer, &e31_held);   /* the claim checked mask == 0x100 */
         return;
     }
-    kz3_gpost_begin(&m, build, item, renderer, s_want, &g_gp_plan, &g_gp_sv);
+    uint64_t want_run = s_want;
+    uint32_t verify_trace_frame = 0;
+    bool skip_post = false;
+    uint64_t e36_hold = 0;   /* verify: bloom batches held so idx3 survives to the compare point (kz3_gpost_e36.h KZ3_E36_IDX3_ALIAS) */
+    if (s_want & KZ3_E36_STEPS) {
+        /* S6..S15 are the GPU's business now: the old mask zeroing would leave them unrun, so they leave the mask word and come
+         * back only for the steps the executor has already run (claim mode) */
+        want_run &= ~KZ3_E36_STEPS;
+        const uint64_t w36 = s_want & KZ3_E36_STEPS & (uint64_t)rsx_live_draw_gpost_e36_steps();
+        if (!w36) {
+            s_e36_nopipe++;
+            /* no pipeline yet (the worker builds), none for good (init failed) or no GPU: when the set holds nothing but E3-6 steps and no log
+             * is asked for, the post chain is the plain original: no identify/begin/end walk of the batch list on these frames */
+            if (!s_logn && !(s_want & ~(uint64_t)KZ3_E36_STEPS)) skip_post = true;
+        } else {
+            kz3_e36_job job;
+            const kz3_e36_reason r = kz3_e36_prepare(&m, build, item, renderer, w36, s_verify ? 2 : 1, &g_e36_scratch, &job);
+            s_e36_reason[r]++;
+            {   /* a step that was wanted and runs this frame but is not claimed: say why, first 3 times per step (always on: three lines per step) */
+                static uint32_t s_why_n[16];
+                for (int sq = 6; sq <= 15; sq++)
+                    if (((job.wanted >> sq) & 1) && !((job.claim >> sq) & 1) && s_why_n[sq]++ < 3) {
+                        char wl[420];
+                        if (job.why[sq].code) kz3_e36_why_format(&job, sq, wl, sizeof wl);
+                        else snprintf(wl, sizeof wl, "S%d fits its row but the claim excludes it: valid steps 0x%llX, claim 0x%llX (dependency rule, kz3_e36_closure, or a missing S6/S8 parameter block)", sq,
+                                      (unsigned long long)job.wanted, (unsigned long long)job.claim);
+                        fprintf(stderr, "[gpost-e36-ppu] frame %u not claimed: %s\n", g_e36_scratch.frame, wl);
+                    }
+            }
+            if (s_verify && s_logn) {
+                kz3_e36_note("before the runner", &g_e36_scratch, r, &job);
+                if (r == KZ3_E36_R_OK) {
+                    kz3_e36_cap& c = g_e36_cap[g_e36_cap_n++ & 7u];
+                    c = { job.w[KZ3_E36_W_FRAME], item, job.w[KZ3_E36_W_S], job.s6_ea, job.s8_ea, { job.s6_words[0], job.s6_words[1], job.s6_words[2] },
+                          { job.s8_words[0], job.s8_words[1], job.s8_words[2], job.s8_words[3] } };
+                    static int registered;
+                    if (!registered) { registered = 1; rsx_live_draw_gpost_e36_set_recheck(kz3_e36_recheck); }
+                }
+            }
+            if (r == KZ3_E36_R_OK && s_cap && s_verify && rsx_live_draw_gpost_e36_cap_wanted(job.w[KZ3_E36_W_FRAME], 0)) {
+                kz3_tr_start(&job, &g_e36_scratch, job.w[KZ3_E36_W_FRAME]);
+                verify_trace_frame = job.w[KZ3_E36_W_FRAME];
+            }
+            if (r == KZ3_E36_R_OK) {
+                if (rsx_live_draw_gpost_e36_run(job.w, KZ3_E36_W_N) == 0) {
+                    s_e36_ran++;
+                    if (!s_verify) want_run |= job.claim;
+                    else e36_hold = job.hold;
+                    if (s_e36_ran <= 4)
+                        fprintf(stderr, "[gpost-e36] %s frame=%u steps=0x%llX S=0x%X vfinal=0x%X vrunwr=0x%X hold=0x%llX\n", s_verify ? "verify" : "claim", job.w[KZ3_E36_W_FRAME],
+                                (unsigned long long)job.claim, job.w[KZ3_E36_W_S], job.w[KZ3_E36_W_VFINAL], job.w[KZ3_E36_W_VRUNWR], (unsigned long long)job.hold);
+                } else s_e36_runfail++;
+            }
+            if (s_calls % 240 == 0 || (r != KZ3_E36_R_OK && s_e36_reason[r] == 1))
+                fprintf(stderr, "[gpost-e36-ppu] calls=%u ran=%u runfail=%u nopipe=%u last=%s ok=%u nomatch=%u s0x100=%u nosurf=%u parse=%u dep=%u none=%u\n",
+                        s_calls, s_e36_ran, s_e36_runfail, s_e36_nopipe, kz3_e36_reason_name(r), s_e36_reason[KZ3_E36_R_OK],
+                        s_e36_reason[KZ3_E36_R_NOMATCH], s_e36_reason[KZ3_E36_R_S0X100], s_e36_reason[KZ3_E36_R_NOSURF],
+                        s_e36_reason[KZ3_E36_R_PARSE], s_e36_reason[KZ3_E36_R_DEP], s_e36_reason[KZ3_E36_R_NONE]);
+        }
+    }
+    if (skip_post) {
+        orig(ctx);
+        if (probe_frame) if (kz3_e36_trace* t = kz3_tr_find(probe_frame)) kz3_tr_point(t, "after runner");
+        kz3_e31_after_runner(&m, renderer, &e31_held);
+        return;
+    }
+    kz3_gpost_begin(&m, build, item, renderer, want_run, &g_gp_plan, &g_gp_sv);
+    static kz3_gpost_saved s_hold_sv;
+    if (e36_hold) kz3_e36_hold_apply(&m, &g_e36_scratch, e36_hold, &s_hold_sv);   /* verify only; g_e36_scratch = the list prepare identified */
     orig(ctx);
+    kz3_e36_hold_release(&m, &s_hold_sv);
+    if (verify_trace_frame) if (kz3_e36_trace* t = kz3_tr_find(verify_trace_frame)) kz3_tr_point(t, "after runner");
+    if (s_verify && s_logn && (s_want & KZ3_E36_STEPS)) {
+        g_e36_scratch2.p2.blob_used = 0;
+        kz3_gpost_identify(&m, build, item, renderer, &g_e36_scratch2);
+        kz3_e36_note("after the runner", &g_e36_scratch2, KZ3_E36_R_OK, nullptr);
+    }
     kz3_gpost_end(&m, &g_gp_plan, &g_gp_sv);
     kz3_e31_after_runner(&m, renderer, &e31_held);
     uint32_t c = s_calls++;
@@ -1145,6 +1430,15 @@ void func_002006C0(ppu_context* ctx) { kz3_gpost_body(ctx, func_002006C0__lifted
 void func_0020C010(ppu_context* ctx) { kz3_gpost_body(ctx, func_0020C010__lifted, KZ3_GP_BUILD_114, 0x013BE454u); }
 #endif
 #endif
+
+/* Outside the PPU_OVERRIDE_* guard on purpose: port/kz3/main.cpp calls it on every live-draw build, so it must link whichever overrides are compiled in. */
+#include "kz3_gpost.h"
+extern "C" void     rsx_live_draw_gpost_e36_prewarm(void);   /* start the pipeline worker now (patch 2295) */
+/* port/kz3/main.cpp, once the live-draw device is up: compile the E3-6 pipelines on a worker from here on, not at the first post frame */
+extern "C" void kz3_gpost_prewarm(int eboot_ver)
+{
+    if (kz3_gpost_prewarm_wanted(kz3_gpost_resolve_env(getenv("KZ3_GPU_POST_STEPS"), getenv("KZ3_GPU_POST"), NULL), eboot_ver)) rsx_live_draw_gpost_e36_prewarm();
+}
 
 /* Pass 32: RE pass 64's logger hooks (port/kz3/kz3_log.h). HardExit @0x0008AB70 logs the game's own fatal text
  * with its caller; the link resolver @0x000DDFF0 logs each unresolved dependent link (status 8) once per target.

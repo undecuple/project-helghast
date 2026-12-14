@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """RPCS3 import for the first-run wizard: offer the player's installed Killzone 3 disc
-game and 1.14 update as the default folders, guide the decryption of the update's EBOOT.BIN with RPCS3's own tool, and
+game and 1.14 update as the default folders, and
 optionally copy the saves. Locating is rpcs3_locate.py (vendored, shared with the other PS3 ports); this file adds no
 parsing of RPCS3's files.
 
@@ -252,11 +252,19 @@ def wizard_mode(a):
 
 def main(argv=None):
     """_main, but an unexpected error still leaves status=error in --out (the wizard waits for the file)."""
+    argv = sys.argv[1:] if argv is None else list(argv)
+    out = next((argv[i + 1] for i, x in enumerate(argv) if x == "--out" and i + 1 < len(argv)), "")
+    if out:     # the wizard stops waiting once this process has exited without a result
+        try:
+            with open(out + ".pid", "w") as f:
+                f.write(str(os.getpid()))
+        except OSError:
+            pass
     try:
         return _main(argv)
-    except Exception as e:  # noqa: BLE001
-        argv = sys.argv[1:] if argv is None else list(argv)
-        out = next((argv[i + 1] for i, x in enumerate(argv) if x == "--out" and i + 1 < len(argv)), "")
+    except (Exception, SystemExit) as e:  # noqa: BLE001
+        if isinstance(e, SystemExit) and e.code in (0, None):
+            return 0
         if out:
             try:
                 _write(out, [("status", "error"), ("error", type(e).__name__)])

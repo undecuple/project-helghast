@@ -165,6 +165,21 @@ typedef struct {
 /* The switch value: hex string -> bits (n = seq n), masked to 1..37; NULL or "" = 0. */
 uint64_t kz3_gpost_parse_steps(const char* s);
 
+/* Default step set of the 1.14 build when the switch is unset (S6..S13, S15; bit 14 excluded). */
+#define KZ3_GPOST_DEFAULT_STEPS_114 0xBFC0ull
+/* The switch with its default: env == NULL (unset) -> 0xBFC0 on 1.14, 0 on 1.00; env set ("", "0", any hex) -> kz3_gpost_parse_steps(env). */
+uint64_t kz3_gpost_default_steps(const char* env, kz3_gpost_build build);
+/* Where the step set was decided (kz3_gpost_resolve_env's `src`). */
+enum { KZ3_GP_SRC_DEFAULT = 0, KZ3_GP_SRC_ENV = 1, KZ3_GP_SRC_INI = 2 };
+/* The value kz3_gpost_default_steps should see: steps_env (KZ3_GPU_POST_STEPS) when set, even "" (the developer override, wins over the ini);
+ * else kz3.ini gpu_post (arrives as KZ3_GPU_POST, see kz3_ini.h): 0/off/false/no -> "0" (off), anything else -> NULL (the build's default, on);
+ * else NULL. *src (may be NULL) says which of the three decided. The 1.00 build stays off through kz3_gpost_default_steps. */
+const char* kz3_gpost_resolve_env(const char* steps_env, const char* ini_gpu_post, int* src);
+/* E3-6 steps S6..S15 (kz3_gpost_e36.h KZ3_E36_STEPS). */
+#define KZ3_GPOST_E36_BITS (0x3FFull << 6)
+/* 1 when the default (or the set value) for this EBOOT version (100 or 114) contains an E3-6 step: the pipeline worker starts at device creation. */
+int kz3_gpost_prewarm_wanted(const char* env, int eboot_ver);
+
 /* Identify the batch list against the table. Fills p->b[].seq/job, p->match, p->nomatch_at, p->reason.
  * Reads only (never writes guest memory). */
 void kz3_gpost_identify(const kz3_gpost_mem* m, kz3_gpost_build build, uint32_t item, uint32_t renderer, kz3_gpost_plan* p);
@@ -196,6 +211,10 @@ const char* kz3_gpost_rej_name(kz3_gpost_rej r);
 int kz3_gpost_format_p2(const kz3_gpost_plan* p, char* out, int n);
 /* one step: "[gpost-p2-step] batch=.. seq=.. job=.. ok=.. rej=.. tiles=.. nin=.. np=.. D=..." */
 int kz3_gpost_format_p2_step(const kz3_gpost_plan* p, uint32_t i, char* out, int n);
+
+/* Reads the renderer's surface table (21 records) into p->p2.surf and sets p->p2.surf_valid. kz3_gpost_p2_parse maps input lists to
+ * surfaces through it, so a caller that parses before kz3_gpost_end (KZ3_GPU_POST_STEPS E3-6 wiring, kz3_gpost_e36.h) calls this first. */
+void kz3_gpost_read_surfaces(const kz3_gpost_mem* m, kz3_gpost_plan* p);
 
 /* G3 line: one line, no newline. Returns the length written. */
 int kz3_gpost_format(const kz3_gpost_plan* p, char* out, int n);

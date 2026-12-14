@@ -94,7 +94,12 @@ RULES = [
     ("tools/release/support_text.py", "kz3-setup/release/support_text.py", "file", {}),
     ("tools/release/rpcs3_import.py", "kz3-setup/release/rpcs3_import.py", "file", {}),
     ("tools/release/rpcs3_text.py", "kz3-setup/release/rpcs3_text.py", "file", {}),
+    ("tools/release/install_finder.py", "kz3-setup/release/install_finder.py", "file", {}),
+    ("tools/release/fail_fixes.py", "kz3-setup/release/fail_fixes.py", "file", {}),
     ("tools/release/rpcs3_locate.py", "kz3-setup/release/rpcs3_locate.py", "file", {}),
+    ("tools/release/firstrun_result.py", "kz3-setup/release/firstrun_result.py", "file", {}),   # firstrun.py and update_fetch.py: the one RESULT/REASON emitter
+    ("tools/release/update_fetch.py", "kz3-setup/release/update_fetch.py", "file", {}),     # the opt-in update download (wizard page, console)
+    ("tools/release/rpcs3_proc.py", "kz3-setup/release/rpcs3_proc.py", "file", {}),   # update_fetch's process rules
     # the warm-up clears its own profile's continue record with it (shaders.py prepare_profile)
     ("tools/assets/profile_edit.py", "kz3-setup/assets/profile_edit.py", "file", {}),
     # profile_edit.py reads the chapter-1 level rows from <root>/re/data (its LEVELS_TSV, two folders above assets/)

@@ -43,8 +43,9 @@ const kz3_gpost_row kz3_gpost_rows[] = {
     R(25, J_VIG, 0x10, 0),
     R(26, J_ILR, 0x10, 0),
     BL2(27, 0x10),
-    R(28, J_ZERO, 0x1019F, 0),
-    R(29, J_ZERO, 0x1019F, 0),
+    /* excl 0x4 / 0x10 read from the first live K4 list ([gpost-list] i=47/48): runs only when feature bit 2 / 4 is off */
+    R(28, J_ZERO, 0x1019F, 0x4),
+    R(29, J_ZERO, 0x1019F, 0x10),
     R(30, J_UP, 0x10, 0),
     R(31, J_ILRS, 0x10, 0),
     R(32, J_UP, 0x14, 0),
@@ -59,6 +60,38 @@ uint64_t kz3_gpost_parse_steps(const char* s)
 {
     if (!s || !*s) return 0;
     return (uint64_t)strtoull(s, NULL, 16) & KZ3_GPOST_VALID_STEPS;
+}
+
+/* ENHANCEMENT: the default step set when KZ3_GPU_POST_STEPS is unset (the wrapper in kz3_ppu_overrides.cpp calls this).
+ * 1.14 only (the build with live claim and verify evidence); 1.00 stays off. A set variable (even "" or "0") is parsed as before. */
+uint64_t kz3_gpost_default_steps(const char* env, kz3_gpost_build build)
+{
+    if (env) return kz3_gpost_parse_steps(env);
+    return build == KZ3_GP_BUILD_114 ? KZ3_GPOST_DEFAULT_STEPS_114 : 0;
+}
+
+static int gp_ieq(const char* a, const char* b)
+{
+    for (; *a && *b; a++, b++) if ((*a | 0x20) != *b) return 0;   /* b is lower-case letters */
+    return *a == *b;
+}
+const char* kz3_gpost_resolve_env(const char* steps_env, const char* ini_gpu_post, int* src)
+{
+    if (steps_env) { if (src) *src = KZ3_GP_SRC_ENV; return steps_env; }
+    if (ini_gpu_post && *ini_gpu_post) {
+        if (src) *src = KZ3_GP_SRC_INI;
+        if (!strcmp(ini_gpu_post, "0") || gp_ieq(ini_gpu_post, "off") || gp_ieq(ini_gpu_post, "false") || gp_ieq(ini_gpu_post, "no"))
+            return "0";
+        return NULL;
+    }
+    if (src) *src = KZ3_GP_SRC_DEFAULT;
+    return NULL;
+}
+
+/* The device pipeline worker (runtime patch 2295) is started early only when this build's step set contains an E3-6 step (bits 6..15). */
+int kz3_gpost_prewarm_wanted(const char* env, int eboot_ver)
+{
+    return (kz3_gpost_default_steps(env, eboot_ver == 100 ? KZ3_GP_BUILD_100 : KZ3_GP_BUILD_114) & KZ3_GPOST_E36_BITS) != 0;
 }
 
 static uint8_t job_of_module(kz3_gpost_build build, uint32_t va)
@@ -363,6 +396,10 @@ static int surf_of(const kz3_gpost_p2* q, uint32_t first_ea, uint32_t inw)
     for (int i = 0; i < KZ3_GPOST_NSURF; i++) {
         uint32_t ea = q->surf[i][0], pitch = q->surf[i][3], h = q->surf[i][2];
         if (!ea || !pitch) continue;
+        /* the list's bytes/px must be the surface's: the allocator (1.14 0x2065F0) reuses idx3's EA for the 8 B/px bloom pyramid
+         * idx11/idx12 and idx6's for idx13/idx14 (frame 600: idx11 0x12E92400 == idx3), so by address alone S15's CoC list
+         * (idx3) hit two surfaces and resolved to none */
+        if (q->surf[i][6] != bpp) continue;
         /* 64-bit: pitch, h and the border shift come from guest memory, their products must not wrap */
         uint64_t e = (uint64_t)first_ea + (uint64_t)by * pitch + (uint64_t)bx * bpp;
         if (e >= ea && e - ea < (uint64_t)pitch * h) {
@@ -473,14 +510,14 @@ kz3_gpost_rej kz3_gpost_p2_parse(const kz3_gpost_mem* m, kz3_gpost_build build, 
         il->list_bytes = bytes;
         il->nel = nel;
         if (bytes != nel * 8 || (il->list_ea & 7) || !ea_ok(il->list_ea, bytes)) FAIL(KZ3_GP_REJ_INLIST);
-        il->first_size = m->r32(m->u, il->list_ea);
-        il->first_ea = m->r32(m->u, il->list_ea + 4);
+        /* the list builder (1.00 0x1FBCD8, 1.14 twin) writes an odd count as {0,0} FIRST and the elements after it, so the list
+         * ends on a 16-byte boundary: the first element sits at +8 for an odd count, at +0 for an even one */
+        uint32_t lead = (rows & 1) ? 8u : 0u;
+        if (lead && (m->r32(m->u, il->list_ea) || m->r32(m->u, il->list_ea + 4))) FAIL(KZ3_GP_REJ_INLIST);
+        il->first_size = m->r32(m->u, il->list_ea + lead);
+        il->first_ea = m->r32(m->u, il->list_ea + lead + 4);
         uint64_t want = (uint64_t)(t0.inw[k] >> 24) * (t0.inw[k] & 0x3F);
         if (il->first_size != want || il->first_size > 0x4000 || !il->first_ea) FAIL(KZ3_GP_REJ_INLIST);
-        if (rows & 1) { /* odd count: the pad element is {0,0} */
-            if (m->r32(m->u, il->list_ea + 8 * rows) || m->r32(m->u, il->list_ea + 8 * rows + 4))
-                FAIL(KZ3_GP_REJ_INLIST);
-        }
     }
     if (t0.rmw) {
         uint32_t nel = (t0.th + 1) & ~1u;
@@ -489,8 +526,10 @@ kz3_gpost_rej kz3_gpost_p2_parse(const kz3_gpost_mem* m, kz3_gpost_build build, 
         il->list_bytes = t0.rmw_bytes;
         il->nel = nel;
         if (t0.rmw_bytes != nel * 8 || (il->list_ea & 7) || !ea_ok(il->list_ea, t0.rmw_bytes)) FAIL(KZ3_GP_REJ_RMW);
-        il->first_size = m->r32(m->u, il->list_ea);
-        il->first_ea = m->r32(m->u, il->list_ea + 4);
+        uint32_t lead = (t0.th & 1) ? 8u : 0u; /* pad first for an odd count, see the input lists */
+        if (lead && (m->r32(m->u, il->list_ea) || m->r32(m->u, il->list_ea + 4))) FAIL(KZ3_GP_REJ_RMW);
+        il->first_size = m->r32(m->u, il->list_ea + lead);
+        il->first_ea = m->r32(m->u, il->list_ea + lead + 4);
         if ((uint64_t)il->first_size != (uint64_t)t0.tw * t0.bpp || il->first_ea != t0.dst) FAIL(KZ3_GP_REJ_RMW);
     }
 
@@ -565,6 +604,8 @@ static void p2_read_surf(const kz3_gpost_mem* m, kz3_gpost_plan* p)
         q->surf_valid = 1;
     }
 }
+
+void kz3_gpost_read_surfaces(const kz3_gpost_mem* m, kz3_gpost_plan* p) { p2_read_surf(m, p); }
 
 static void p2_snapshot(const kz3_gpost_mem* m, kz3_gpost_build build, kz3_gpost_plan* p)
 {

@@ -63,6 +63,10 @@ def c_half(tmp):
     check(d.get("lang") == "french", f"an empty value is unset; the next non-empty one counts {d}")
     check(d.get("font_dir") == "a ; b" and "unknown" not in d, f"no inline comments; unknown keys ignored {d}")
     check(dump("eboot = first\neboot = second\n").get("eboot") == "first", "the first non-empty value counts")
+    check(dump("[display]\ngpu_post = 0\n").get("gpu_post") == "0", "gpu_post = 0 is a runtime key (read by kz3_ini_get)")
+    import re
+    hdr = open(os.path.join(REPO, "port", "kz3", "kz3_ini.h"), encoding="utf-8").read()
+    check(re.search(r'\{"gpu_post",\s*"KZ3_GPU_POST",\s*0\}', hdr) is not None, "gpu_post maps to KZ3_GPU_POST (the variable the GPU post reads)")
     check(dump("") == {} and subprocess.run([exe, "dump", os.path.join(tmp, "none.ini")], capture_output=True,
                                             text=True).stdout.strip() == "nofile", "empty file / no file")
     check(subprocess.run([exe, "long"], capture_output=True, text=True).stdout.strip() == "refused",

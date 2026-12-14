@@ -7,6 +7,9 @@
 #   HOST_TESTS_SKIP_ALLOW=FILE (or --skip-allow FILE, one test path per line, # comments) fails the run when a test
 #   skips that is not in the file. Both are for CI, where nothing but the known Linux-only/optional tests may skip.
 #   --max-skip N / --skip-allow FILE   see above
+#   --exclude FILE   do not run the tests listed in FILE (one path per line, # comments); the run prints which were excluded
+#   HOST_TESTS_FAIL_TAIL=N: how many last output lines of a failing test are printed (default 5; the remote precheck sets more, its log
+#   is the only evidence there: a failure of a 400-second test file was otherwise a bare 'FAILED (errors=5)')
 #   --gh   wrap each test's output in GitHub Actions log groups (CI)
 #   -q     print only failures and the summary
 #   -j N   run up to N tests at the same time (default 1; CI passes the core count). Output stays per test and in
@@ -17,7 +20,7 @@
 #   (Git Bash, MSYS, macOS) they are skipped, not failed.
 set -u
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
-GH=0; Q=0; J=1; MAXSKIP="${HOST_TESTS_MAX_SKIP:-}"; SKIPALLOW="${HOST_TESTS_SKIP_ALLOW:-}"
+EXCLUDE=""; GH=0; Q=0; J=1; MAXSKIP="${HOST_TESTS_MAX_SKIP:-}"; SKIPALLOW="${HOST_TESTS_SKIP_ALLOW:-}"
 while (( $# )); do
   case "$1" in
     --gh) GH=1;;
@@ -25,6 +28,7 @@ while (( $# )); do
     -j) shift; J="${1:-}"; [[ "$J" =~ ^[1-9][0-9]*$ ]] || { echo "-j needs a positive number" >&2; exit 2; };;
     --max-skip) shift; MAXSKIP="${1:-}";;
     --skip-allow) shift; SKIPALLOW="${1:-}";;
+    --exclude) shift; EXCLUDE="${1:-}";;
     -j[1-9]*) J="${1#-j}"; [[ "$J" =~ ^[0-9]+$ ]] || { echo "unknown option $1" >&2; exit 2; };;
     *) echo "unknown option $1" >&2; exit 2;;
   esac
@@ -32,6 +36,7 @@ while (( $# )); do
 done
 
 [[ -z "$MAXSKIP" || "$MAXSKIP" =~ ^[0-9]+$ ]] || { echo "--max-skip needs a number" >&2; exit 2; }
+[[ -z "$EXCLUDE" || -f "$EXCLUDE" ]] || { echo "exclude list $EXCLUDE not found" >&2; exit 2; }
 [[ -z "$SKIPALLOW" || -f "$SKIPALLOW" ]] || { echo "skip allowlist $SKIPALLOW not found" >&2; exit 2; }
 # An exact marker in the first ten lines identifies a manual check that uses a live service.
 # Keep this in sync with the live-test rule of the merge tooling.
@@ -78,6 +83,14 @@ add_list tools/host-tests.txt 1
 [[ -f tools/host-tests-extra.txt ]] && add_list tools/host-tests-extra.txt 1
 [[ -f tools/host-tests-private.txt ]] && add_list tools/host-tests-private.txt 0
 
+# --exclude FILE: tests that need host facilities the caller must never have (the remote precheck container: bwrap); the caller runs them
+# elsewhere (tools/remote/precheck_client.py). They are not run, and the line below names them.
+if [[ -n "$EXCLUDE" ]]; then
+  ex=" $(grep -vE '^\s*(#|$)' "$EXCLUDE" | tr -d '\r' | tr '\n' ' ') "; kept=(); gone=()
+  for t in ${tests[@]+"${tests[@]}"}; do if [[ "$ex" == *" $t "* ]]; then gone+=("$t"); else kept+=("$t"); fi; done
+  tests=(${kept[@]+"${kept[@]}"})
+  echo "run-host-tests: excluded ${#gone[@]} test(s) named in $EXCLUDE: ${gone[*]:-none}"
+fi
 n=${#tests[@]}; failed=(); skipped=(); printed=0; running=0
 # Prints the finished tests that come next in list order (a test's .rc file appears when it is done).
 flush() {
@@ -90,7 +103,7 @@ flush() {
       if (( ! GH && ! Q )); then echo "SKIP $t"; fi
     elif (( rc )); then
       failed+=("$t")
-      if (( ! GH )); then echo "FAIL $t"; { grep -E "^(FAIL|not ok|Error|error:)" "$D/$printed.out" | head -10; tail -5 "$D/$printed.out"; }; fi
+      if (( ! GH )); then echo "FAIL $t"; { grep -E "^(FAIL|not ok|Error|error:)" "$D/$printed.out" | head -10; tail -"${HOST_TESTS_FAIL_TAIL:-5}" "$D/$printed.out"; }; fi
     elif (( ! Q && ! GH )); then echo "ok   $t"; fi
     printed=$((printed + 1))
   done

@@ -3,7 +3,7 @@
  * The fixture mirrors the builders of the parameter layout (commands, order, size formula, D, lists), for every
  * row of the 1.14 and 1.00 sequence tables. Cases from s.11: S6, S13, S15, S17, S31, S35, a split-tile (grid) case, and negative
  * controls for each rejection (wrong size, truncated list, pointer out of range, stale frame, type bits flipped, pad dropped).
- * Also proves nothing is written and the job list is byte-identical with nothing claimed (KZ3_GPU_POST_STEPS unset), and that a
+ * Also proves nothing is written and the job list is byte-identical with nothing claimed (KZ3_GPU_POST_STEPS=0, the wrapper's want = 0), and that a
  * claimed frame's guest memory is identical after end() (P2 only reads). Self-contained, no game files.
  * Pass 164b adds the cases the first mutation check missed (tools/spu/mut_gpost_p2.sh applies each mutant and needs this
  * test to fail): range checks at the 0xC0000000 edge (a 4 KB window of fake memory ends exactly there), the odd-row pad
@@ -128,6 +128,8 @@ static int is_rmw_seq(int seq, int job)
            (job == 33 && (seq == 10 || seq == 22 || seq == 30 || seq == 32 || seq == 36));
 }
 
+/* a test that includes this file (tools/gpost/test_gpost_wire.c) rewrites the fixture's surfaces and tiling per batch; NULL here */
+static void (*g_spec_hook)(int i, const kz3_gpost_row* r, spec_t* s);
 static void make_spec(int i, const kz3_gpost_row* r, spec_t* s)
 {
     memset(s, 0, sizeof *s);
@@ -235,6 +237,7 @@ static void make_spec(int i, const kz3_gpost_row* r, spec_t* s)
             rest -= sz;
         }
     }
+    if (g_spec_hook) g_spec_hook(i, r, s);
 }
 
 static int ncmd_of(const spec_t* s)
@@ -287,9 +290,11 @@ static void build_batch(kz3_gpost_build bld, int i, const kz3_gpost_row* r)
         for (int k = 0; k < s->nin; k++) {
             uint32_t rows_k = s->th + 2 * s->by[k], nel = (rows_k + 1) & ~1u;
             f->inl[t][k] = alloc(8 * nel, 16);
+            /* the game's list builder (1.00 0x1FBCD8): an odd count is {0,0} first, the elements follow at +8 */
+            const uint32_t lead = (rows_k & 1) ? 1u : 0u;
             for (uint32_t e = 0; e < rows_k; e++) {
-                g_mem[f->inl[t][k] / 4 + 2 * e] = (s->tw + 2 * s->bx[k]) * s->bpp;
-                g_mem[f->inl[t][k] / 4 + 2 * e + 1] = in_first_ea(s, k, row, col) + e * s->pitch;
+                g_mem[f->inl[t][k] / 4 + 2 * (e + lead)] = (s->tw + 2 * s->bx[k]) * s->bpp;
+                g_mem[f->inl[t][k] / 4 + 2 * (e + lead) + 1] = in_first_ea(s, k, row, col) + e * s->pitch;
             }
         }
         uint32_t dst =
@@ -297,9 +302,10 @@ static void build_batch(kz3_gpost_build bld, int i, const kz3_gpost_row* r)
         if (s->rmw) {
             uint32_t nel = (s->th + 1) & ~1u;
             f->rmwl[t] = alloc(8 * nel, 16);
+            const uint32_t lead = s->th & 1;
             for (uint32_t e = 0; e < s->th; e++) {
-                g_mem[f->rmwl[t] / 4 + 2 * e] = s->tw * s->bpp;
-                g_mem[f->rmwl[t] / 4 + 2 * e + 1] = dst + e * s->pitch;
+                g_mem[f->rmwl[t] / 4 + 2 * (e + lead)] = s->tw * s->bpp;
+                g_mem[f->rmwl[t] / 4 + 2 * (e + lead) + 1] = dst + e * s->pitch;
             }
         }
         /* commands */
@@ -575,7 +581,7 @@ static void test_unset(kz3_gpost_build b, const char* tag)
     int nbase = run_model(g_base, 16384);
     g_writes = 0;
     g_reads = 0;
-    kz3_gpost_begin(&M, b, ITEM, REND, 0, &g_plan, &g_sv); /* KZ3_GPU_POST_STEPS unset: want = 0 */
+    kz3_gpost_begin(&M, b, ITEM, REND, 0, &g_plan, &g_sv); /* KZ3_GPU_POST_STEPS=0: want = 0 */
     const unsigned reads_begin = g_reads;
     int nrun = run_model(g_runl, 16384);
     kz3_gpost_end(&M, &g_plan, &g_sv);
@@ -589,7 +595,7 @@ static void test_unset(kz3_gpost_build b, const char* tag)
           "%s: no P2 work with nothing claimed", tag);
     /* counting accessor. With nothing claimed P2 reads no guest word (end() reads 0). P1's identify() DOES read guest memory
      * (item S, renderer count/list, every batch header): the wrapper (kz3_ppu_overrides.cpp kz3_gpost_body) skips begin()/end()
-     * altogether only when KZ3_GPU_POST_STEPS and KZ3_GPU_POST_LOG are both unset; with only the log switch set the P1 reads
+     * altogether only when KZ3_GPU_POST_STEPS is 0 (or the 1.00 build leaves it unset) and KZ3_GPU_POST_LOG is unset; with only the log switch set the P1 reads
      * happen. That wrapper gate is code, not exercised by this host test. */
     CHECK(reads_end == 0, "%s: end() with nothing claimed read %u guest words", tag, reads_end);
     CHECK(reads_begin > 0, "%s: begin() (P1 identify) is expected to read guest memory; it read %u", tag, reads_begin);
@@ -1079,7 +1085,7 @@ static const kz3_gpost_pstep* step_of(int i)
     return kz3_gpost_p2_step(&g_plan, (uint32_t)i);
 }
 
-/* ---- odd row count: an input list of an odd number of rows has a {0,0} pad element behind the last row ---- */
+/* ---- odd row count: an input list of an odd number of rows has a {0,0} pad element BEFORE the first row (the game's list builder, 1.00 0x1FBCD8) ---- */
 static void odd_build(kz3_gpost_build b, int i, uint32_t th)
 {
     build_frame(b, S_K4, 0x540);
@@ -1101,6 +1107,76 @@ static void odd_case(kz3_gpost_build b, const char* tag, const char* name, uint3
     NEG(nm, st && !st->ok && st->rej == KZ3_GP_REJ_INLIST);
 }
 
+/* S15 DoF with an odd tile height (45 rows: lists of 59 / 45 rows, pad element first): the live frame-600 reject (inlist, surf -1 for
+ * both inputs) came from reading the first element at +0 of such a list. Positive: both inputs map to their surfaces, the RMW
+ * list's first element is the destination; negative: a first element outside every surface parses but maps to no surface. */
+static void test_odd_dof(kz3_gpost_build b, const char* tag)
+{
+    const int i = row_of(15, 0);
+    build_frame(b, S_K4, 0x542);
+    g_ov_th = 45;
+    g_cur = 0x100000;
+    build_batch(b, i, &kz3_gpost_rows[i]);
+    g_ov_th = 0;
+    run(b, bit(15));
+    const kz3_gpost_pstep* st = step_of(i);
+    const spec_t* sp = &g_b[i].sp;
+    CHECK(st && st->ok && st->nin == 2 && st->rmw && st->in[0].surf == sp->surf[0] && st->in[1].surf == sp->surf[1] &&
+              st->rmwl.first_ea == st->dst_ea && st->in[0].nel == 60 && step_diff(&g_plan, i) == 0,
+          "%s: S15 with an odd tile height (45): both inputs map to their surfaces (ok=%d rej=%s in0 %d in1 %d)", tag,
+          st ? st->ok : -1, st ? kz3_gpost_rej_name((kz3_gpost_rej)st->rej) : "-", st ? st->in[0].surf : -9,
+          st ? st->in[1].surf : -9);
+    /* negative: input 1's first element moved outside every surface */
+    g_mem[(g_b[i].inl[0][1] + 8 + 4) / 4] = 0x7F000000u;
+    run(b, bit(15));
+    st = step_of(i);
+    NEG("S15 odd rows: an input whose first element is in no surface maps to -1", st && st->ok && st->in[1].surf == -1 &&
+                                                                                     st->in[0].surf == sp->surf[0]);
+    /* negative: a nonzero pad word of the RMW list */
+    build_frame(b, S_K4, 0x543);
+    g_ov_th = 45;
+    g_cur = 0x100000;
+    build_batch(b, i, &kz3_gpost_rows[i]);
+    g_ov_th = 0;
+    g_mem[g_b[i].rmwl[0] / 4] = 0x40;
+    run(b, bit(15));
+    st = step_of(i);
+    NEG("S15 odd rows: a nonzero RMW pad word is rejected as rmw", st && !st->ok && st->rej == KZ3_GP_REJ_RMW);
+}
+
+static void test_alias_surf(kz3_gpost_build b, const char* tag)
+{
+    /* frame 600: the allocator puts the 8 B/px bloom pyramid idx11 at idx3's EA, so S15's CoC list (idx3) lies inside two table
+     * entries; only the bytes/px tell them apart */
+    const int i = row_of(15, 0);
+    build_frame(b, S_K4, 0x550);
+    g_ov_th = 45;
+    g_cur = 0x100000;
+    build_batch(b, i, &kz3_gpost_rows[i]);
+    g_ov_th = 0;
+    const int s1 = g_b[i].sp.surf[1], al = 20;
+    CHECK(s1 != al && g_b[i].sp.surf[0] != al, "%s: alias slot %d is unused by S15", tag, al);
+    const uint32_t sa = REND + KZ3_GPOST_SURF_BASE + (uint32_t)s1 * KZ3_GPOST_SURF_STRIDE;
+    const uint32_t aa = REND + KZ3_GPOST_SURF_BASE + (uint32_t)al * KZ3_GPOST_SURF_STRIDE;
+    for (int k = 0; k < 7; k++) g_mem[aa / 4 + k] = g_mem[sa / 4 + k];
+    g_mem[aa / 4 + 6] = 8; /* same EA, 8 B/px */
+    run(b, bit(15));
+    const kz3_gpost_pstep* st = step_of(i);
+    CHECK(st && st->ok && st->in[1].surf == s1 && st->in[0].surf == g_b[i].sp.surf[0],
+          "%s: an 8 B/px surface at the same EA does not shadow the 4 B/px input (in1 %d, want %d)", tag, st ? st->in[1].surf : -9, s1);
+    /* negative: two 4 B/px surfaces over the same bytes are a genuine ambiguity: -1 */
+    g_mem[aa / 4 + 6] = 4;
+    run(b, bit(15));
+    st = step_of(i);
+    NEG("S15 aliased 4 B/px surfaces stay ambiguous (-1)", st && st->in[1].surf == -1);
+    /* negative: the aliased 8 B/px surface alone never satisfies a 4 B/px list */
+    g_mem[sa / 4 + 0] = 0x7E000000u; /* move the real surface away, keep the 8 B/px alias */
+    g_mem[aa / 4 + 6] = 8;
+    run(b, bit(15));
+    st = step_of(i);
+    NEG("S15 input whose only containing surface is 8 B/px maps to -1", st && st->in[1].surf == -1);
+}
+
 static void test_odd_rows(kz3_gpost_build b, const char* tag)
 {
     const int i = row_of(6, 0);
@@ -1111,10 +1187,25 @@ static void test_odd_rows(kz3_gpost_build b, const char* tag)
     CHECK(st && st->ok && st->in[0].nel == 92 && st->in[0].list_bytes == 92 * 8 && step_diff(&g_plan, i) == 0,
           "%s: an odd row count (91 rows + pad element) parses (ok=%d rej=%s)", tag, st ? st->ok : -1,
           st ? kz3_gpost_rej_name((kz3_gpost_rej)st->rej) : "-");
-    odd_case(b, tag, "pad word 0 not zero", 8 * 91, 0x10);
-    odd_case(b, tag, "pad word 1 not zero", 8 * 91 + 4, 0x1234);
-    odd_case(b, tag, "pad element is a copy of the last row", 8 * 91,
+    CHECK(st && st->in[0].first_ea == in_first_ea(&g_b[i].sp, 0, 0, 0), "%s: odd rows: the first element is read behind the pad", tag);
+    odd_case(b, tag, "pad word 0 not zero", 0, 0x10);
+    odd_case(b, tag, "pad word 1 not zero", 4, 0x1234);
+    odd_case(b, tag, "pad element is a copy of the first row", 0,
              0x2A0); /* a plausible size: only the pad rule can refuse it */
+    /* the old layout (pad behind the last row, elements from +0) must be refused: the first word is a row size, not a pad */
+    {
+        odd_build(b, i, 91);
+        uint32_t l = g_b[i].inl[0][0];
+        for (uint32_t e = 0; e < 91; e++) {
+            g_mem[l / 4 + 2 * e] = g_mem[l / 4 + 2 * (e + 1)];
+            g_mem[l / 4 + 2 * e + 1] = g_mem[l / 4 + 2 * (e + 1) + 1];
+        }
+        g_mem[l / 4 + 2 * 91] = g_mem[l / 4 + 2 * 91 + 1] = 0;
+        run(b, bit(6));
+        const kz3_gpost_pstep* so = step_of(i);
+        NEG("odd rows: the pad-last layout is rejected as inlist", so && !so->ok && so->rej == KZ3_GP_REJ_INLIST);
+    }
+    build_frame(b, S_K4, 0x540);
     /* the 90-row (even) fixture has no pad element: its first element past the last row is not looked at */
     build_frame(b, S_K4, 0x541);
     g_mem[(g_b[i].inl[0][0] + 8 * 90) / 4] =
@@ -1445,8 +1536,11 @@ static void test_wrap(kz3_gpost_build b, const char* tag)
 {
     /* tile destinations: row*th*pitch with th = pitch = 0x8000 is 2^30 per row; at row 4 a 32-bit sum wraps back onto tile 0's address */
     const int iz = row_of(28, 0); /* Zero: no lists, nothing but the tile arithmetic */
+    /* seq 28 has excl 0x4 (it runs only when feature bit 2 is off), and S_K4 has bit 2 set, so under S_K4 the step is not in the
+     * run set and is never parsed: run it under S_K4 with bit 2 cleared */
+    const uint32_t S_Z = S_K4 & ~0x4u;
     for (uint32_t rows = 3; rows <= 5; rows += 2) {
-        build_frame(b, S_K4, 0x580);
+        build_frame(b, S_Z, 0x580);
         g_ov_cols = 1;
         g_ov_rows = rows;
         g_ov_th = 0x8000;
@@ -1537,6 +1631,8 @@ int main(void)
         test_stale(bs[k], tags[k]);
         test_grids(bs[k], tags[k]);
         test_odd_rows(bs[k], tags[k]);
+        test_odd_dof(bs[k], tags[k]);
+        test_alias_surf(bs[k], tags[k]);
         test_ea_edges(bs[k], tags[k]);
         test_capacity(bs[k], tags[k]);
         test_wrap(bs[k], tags[k]);

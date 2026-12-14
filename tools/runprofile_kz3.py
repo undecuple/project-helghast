@@ -48,6 +48,9 @@ PROFILE = {
     "pad_max_events": 1024,
     # Sampling profiler window (patch 1033): KZ3_PROF=FROM,TO seconds; the log echoes it.
     "prof_env": "KZ3_PROF",
+    # Default A/B window when --window is absent, first match wins: the perf profiler's own window (the one the walker
+    # [perf] lines cover), then the sampling profiler's. "0,0" means off and never gives a window.
+    "window_envs": ("RSX_PERF_PROF", "KZ3_PROF"),
     "prof_log_re": re.compile(r"^\[prof\] on: (\d+)\.\.(\d+) s"),
     # Game version from the log: `[ppu] run: code 0x..., toc 0x...` (tools/spu/kz3ver.py: TOC per EBOOT version).
     "toc_log_re": re.compile(r"^\[ppu\] run: code 0x[0-9A-Fa-f]+, toc 0x([0-9A-Fa-f]+)"),

@@ -8,6 +8,12 @@ Nothing, unless you ask for it. Each item is off until you turn it on, and this 
 - **New-version check** (installer and portable zip): one anonymous request to GitHub for this
   repository's latest release, made only when you click "Check now" or tick "Check for new versions" (then at most
   once a day). Nothing about you, your computer or the game is sent; a new installer downloads only when you click it.
+- **Official 1.14 update** (installer and portable zip): when the update is missing, setup offers to fetch it and
+  asks first. If you agree, it reads Sony's update list for your disc's serial (BCUS98234 or another accepted region)
+  from Sony's update servers (`*.dl.playstation.net`) and downloads that one package from Sony. Your disc's serial
+  is in the request; apart from what every web request carries, such as your IP address, nothing else about you or
+  your computer is sent, and nothing goes anywhere but Sony. A second
+  question asks before your own RPCS3 installs the package.
 - **Project website** (`site/`): viewing it loads the Rajdhani and Barlow fonts from Google Fonts, which sees your visit. The repository, installer and game do not.
 - **Online multiplayer** (planned): only through a self-hosted server you choose.
 - **Discord status** (optional, off unless you turn it on in Options > Display > Discord status, with "Discord status on or off" in the Start menu, or with `discord_presence = 1` in `kz3.ini`): the port tells the Discord

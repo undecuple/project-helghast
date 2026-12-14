@@ -19,9 +19,10 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 
-PARA2 = ("Windows installer and portable zip. You need your own Killzone 3 disc dump (a folder or a decrypted ISO), "
-         "the 1.14 update and a decrypted EBOOT from your own copy; none of them is included or downloaded. "
-         "SHA-256 sums: SHA256SUMS (and the .sha256 files). See the README for what it does and what goes online.")
+PARA2 = ("Windows installer and portable zip. You need your own Killzone 3 disc dump (a folder or a decrypted ISO) "
+         "and a decrypted EBOOT from your own copy; neither is included. The 1.14 update is not included either: "
+         "setup can download it from Sony's update server if you agree, or you can give your own copy. "
+         "Verify the installer or portable zip against SHA256SUMS. See the README for what it does and what goes online.")
 
 
 def at(root, rel):

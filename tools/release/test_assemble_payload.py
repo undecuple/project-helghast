@@ -47,7 +47,7 @@ def put(root, rel, data=b"x\n"):
 
 def fake_repo(root):
     for rel in ("tools/release/firstrun.py", "tools/release/firstrun_check.py", "tools/release/iso9660.py", "tools/release/version_check.py", "tools/release/pathrules.py",
-                "tools/smoke/pso_template.py", "tools/release/launch.py", "tools/release/lift_fixups.py", "tools/release/shaders.py", "tools/release/names.py", "tools/release/support.py", "tools/release/support_text.py", "tools/release/rpcs3_import.py", "tools/release/rpcs3_text.py", "tools/release/rpcs3_locate.py",
+                "tools/smoke/pso_template.py", "tools/release/launch.py", "tools/release/lift_fixups.py", "tools/release/shaders.py", "tools/release/names.py", "tools/release/support.py", "tools/release/support_text.py", "tools/release/rpcs3_import.py", "tools/release/rpcs3_text.py", "tools/release/install_finder.py", "tools/release/fail_fixes.py", "tools/release/rpcs3_locate.py", "tools/release/update_fetch.py", "tools/release/firstrun_result.py", "tools/release/rpcs3_proc.py",
                 "tools/assets/profile_edit.py",
                 "tools/release/eboot_ids.json", "tools/release/psarc_sha256.json", "tools/release/test_firstrun.py",
                 "tools/release/assemble_payload.py", "tools/jobmods.py", "tools/elf_info.py", "tools/psarc.py",
@@ -144,7 +144,7 @@ def main():
         # Golden Windows file set copied unchanged from c94f8a74.
         want = {"kz3-setup/release/firstrun.py", "kz3-setup/release/firstrun_check.py", "kz3-setup/release/iso9660.py",
                 "kz3-setup/release/version_check.py", "kz3-setup/release/pathrules.py", "kz3-setup/release/eboot_ids.json", "kz3-setup/release/psarc_sha256.json", "kz3-setup/jobmods.py",
-                "kz3-setup/pso_template.py", "kz3-setup/release/launch.py", "kz3-setup/release/lift_fixups.py", "kz3-setup/release/shaders.py", "kz3-setup/release/names.py", "kz3-setup/release/support.py", "kz3-setup/release/support_text.py", "kz3-setup/release/rpcs3_import.py", "kz3-setup/release/rpcs3_text.py", "kz3-setup/release/rpcs3_locate.py",
+                "kz3-setup/pso_template.py", "kz3-setup/release/launch.py", "kz3-setup/release/lift_fixups.py", "kz3-setup/release/shaders.py", "kz3-setup/release/names.py", "kz3-setup/release/support.py", "kz3-setup/release/support_text.py", "kz3-setup/release/rpcs3_import.py", "kz3-setup/release/rpcs3_text.py", "kz3-setup/release/install_finder.py", "kz3-setup/release/fail_fixes.py", "kz3-setup/release/rpcs3_locate.py", "kz3-setup/release/update_fetch.py", "kz3-setup/release/firstrun_result.py", "kz3-setup/release/rpcs3_proc.py",
                 "kz3-setup/assets/profile_edit.py",
                 "kz3-setup/elf_info.py", "kz3-setup/spu/lift_spu.py", "kz3-setup/spu/gen_spu_register.py",
                 "kz3-setup/spu/kz3ver.py", "re/data/spu_map_114.tsv", "re/data/spu_seeds_114.tsv",
@@ -161,9 +161,9 @@ def main():
                 "runtime/SDL3.dll", "licenses/SDL3-LICENSE.txt"}
         check(got == want, "payload holds exactly the allowlisted files",
               f"extra {sorted(got - want)} missing {sorted(want - got)}")
-        # Base manifest bytes from c94f8a74 plus re/spu/native_gates.tsv (issue #65), same fake_repo/version (no git required).
+        # Base manifest bytes from c94f8a74 plus re/spu/native_gates.tsv (issue #65) and install_finder.py / fail_fixes.py / update_fetch.py / rpcs3_proc.py (easy-install), same fake_repo/version (no git required).
         check(ap.sha256(os.path.join(out, "manifest.json")) ==
-              "1684fdadb53c0a3556639f35858ef5840fc1b42edac4820e447084e10bfdb069",
+              "27cb758dee0ae89d68b3f58c15488fa7ae48f5050372b6739ab19dbc7ff9fd8f",
               "Windows manifest bytes match the base golden digest")
         explicit = os.path.join(tmp, "windows")
         rc, txt = run(["--repo", repo, "--out", explicit, "--version", "0.1.0", "--target", "windows"])

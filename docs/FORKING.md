@@ -38,14 +38,14 @@ name and repository slug after editing; a plain `git grep` finds every leftover.
 - Use the same version string everywhere: `port/kz3/CMakeLists.txt` (exe version block), the installer's
   `/DAppVersion=` value (`installer/kz3.iss`), the launcher's version block, and the tag. `CITATION.cff` carries the same
   version string too.
-- Publish a SHA-256 checksum file next to every release asset (`Project-Helghast-setup.exe.sha256` and so on).
+- Publish `SHA256SUMS` beside the installer and portable zip with the SHA-256 digest of each download.
   The new-version check compares tags, so a tag that does not match a real release breaks it.
 
 ## 4. CI and GitHub settings
 
 | What | Notes |
 |---|---|
-| `.github/workflows/ci.yml` | lint, patches apply to the pinned ps3recomp, host tests (`tools/host-tests.txt`), secret scan; needs no secrets |
+| `.github/workflows/ci.yml` | lint, patch application, host tests (`tools/host-tests.txt`), runtime syntax with the pinned first-run Clang, and a secret scan |
 | `.github/workflows/codeql.yml` | scheduled code scanning |
 | `.github/workflows/issue-labels.yml` | adds `needs-triage` plus one type label; it only adds labels that already exist, so create these in your repository: `needs-triage`, `bug`, `enhancement`, `feedback`, `performance`, `pipeline-template` |
 | `.github/dependabot.yml` | dependency update PRs; workflow actions are pinned by commit SHA |

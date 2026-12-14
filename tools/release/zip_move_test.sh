@@ -10,7 +10,7 @@
 #   2. run        the Proton test (takes the gpu lock and the build lock, hours: the first build is ~1 h or more)
 #        nix develop --command tools/release/zip_move_test.sh run [ZIP]
 #      steps (wall time of each in R/evidence/times.txt):
-#        unzip -> A first run (run.cmd, answers fed) -> stamp+exe exist? -> positive control (old-path hits in obj)
+#        unzip -> A first run (run.cmd, answers fed) -> stamp+exe exist?
 #        -> mv A B -> `launch.py --print` (decide()) -> the rebuild command it prints, run as the launcher would
 #        -> `launch.py --print` again (action run) -> launcher exe -> kz3.exe from B with the menu-fast pad
 #        for KZ3_ZM_PLAY s (default 60), screenshot, end.
@@ -23,7 +23,7 @@
 # The launcher's own yes/no box (a rebuild asks) cannot be answered headless; this runs the command decide() chose.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-R="${KZ3_ZM_DIR:-$ROOT/work/release/r79}"
+R="$(realpath -ms -- "${KZ3_ZM_DIR:-$ROOT/work/release/r79}")" || exit 2
 EV="$R/evidence"
 TOP="Project Helghast"
 MODE="${1:-}"; [[ "$MODE" == --inner ]] && { shift; MODE="${1:-}"; INNER=1; } || INNER=0
@@ -31,12 +31,14 @@ shift || true
 winp() { echo "Z:${1//\//\\}"; }
 
 # ---------------------------------------------------------------------------------------------------------- check
-# One check per line in results.txt. OLDRE matches the old folder in either slash style, doubled backslashes (JSON)
-# included, case-blind (Windows paths).
-OLDRE='r79[\\/]+A[\\/]'
+# Quote the literal run path for grep, allowing either slash style and doubled backslashes (JSON).
+path_re() { printf '%s\n' "$1" | sed -e 's/[][\\.^$*+?(){}|]/\\&/g' -e 's|/|[\\\\/]+|g'; }
 res() { echo "$1 $2" | tee -a "$EV/results.txt"; }
 do_check() {
-  local B="$R/B/$TOP" b; b="$B/build"; : > "$EV/results.txt"
+  local B="$R/B/$TOP" b old_re new_re ini; b="$B/build"; ini="$b/kz3.ini"
+  old_re="$(path_re "$R/A")"'[\\/]'
+  new_re="$(path_re "$B")"
+  : > "$EV/results.txt"
   local ok=1
   bad() { ok=0; }
   # 1 the console note (stdout of the second run, and the run's own log)
@@ -55,21 +57,34 @@ do_check() {
   grep -qE "^RESULT " "$log" 2>/dev/null && res INFO "log RESULT: $(grep -m1 -E '^RESULT ' "$log" | cut -c1-120)" || { res FAIL "no RESULT line in $log"; bad; }
   # 3 nothing under A, A is gone entirely
   if [[ ! -e "$R/A" && ! -L "$R/A" ]]; then res PASS "no A folder after the second run"; else res FAIL "A exists: $(ls -A "$R/A" | head -3 | tr '\n' ' ')"; bad; fi
-  # 4 positive control (the search can see the old path in a tree that has it), then obj
-  local c; c="$(cat "$EV/control-obj-hits.txt" 2>/dev/null || echo 0)"
-  if [[ "$c" =~ ^[0-9]+$ && "$c" -gt 0 ]]; then res PASS "control: $c files in B/build/obj named the old folder right after the move"
-  else res FAIL "control found no old-path hits before the heal ($c): the obj search proves nothing"; bad; fi
-  local n; n="$(grep -rilaE "$OLDRE" "$b/obj" 2>/dev/null | wc -l)"
-  [[ "$n" == 0 ]] && res PASS "no file under build/obj names the old folder" || { res FAIL "$n files under build/obj name the old folder: $(grep -rilaE "$OLDRE" "$b/obj" | head -3 | tr '\n' ' ')"; bad; }
+  # 4 Current objects omit absolute paths. Selftest plants an old path to exercise the scan.
+  local hits rc
+  if [[ -d "$b/obj" ]]; then
+    hits="$(grep -rilaE -- "$old_re" "$b/obj")"; rc=$?
+    case "$rc" in
+      0) res FAIL "files under build/obj name the old folder: $(printf '%s\n' "$hits" | head -3 | tr '\n' ' ')"; bad ;;
+      1) res PASS "no file under build/obj names the old folder" ;;
+      *) res FAIL "could not scan $b/obj for old paths"; bad ;;
+    esac
+  else
+    res INFO "no build/obj directory to scan"
+  fi
   # the rest of the tree: INFO (the first run's log may name A; the rotated logs are history)
-  res INFO "files outside build/obj naming the old folder: $(grep -rilaE "$OLDRE" "$B" --exclude-dir=obj --exclude-dir=toolchain --exclude-dir=lifted 2>/dev/null | sed "s|^$B/||" | head -8 | tr '\n' ' ')"
+  res INFO "files outside build/obj naming the old folder: $(grep -rilaE --exclude-dir=obj --exclude-dir=toolchain --exclude-dir=lifted -- "$old_re" "$B" 2>/dev/null | head -8 | while IFS= read -r f; do printf '%s ' "${f#"$B/"}"; done)"
   # 5 paths.json and kz3.ini
   for f in paths.json kz3.ini; do
     if [[ ! -f "$b/$f" ]]; then res FAIL "build/$f missing"; bad; continue; fi
-    grep -qiaE "$OLDRE" "$b/$f" && { res FAIL "build/$f names the old folder"; bad; } || res PASS "build/$f has no old-folder path"
+    grep -qiaE -- "$old_re" "$b/$f" && { res FAIL "build/$f names the old folder"; bad; } || res PASS "build/$f has no old-folder path"
   done
-  if grep -qiaE 'r79[\\/]+B[\\/]' "$b/kz3.ini" 2>/dev/null; then res PASS "kz3.ini names B: $(grep -m1 -iaE 'r79[\\/]+B' "$b/kz3.ini" | tr -d '\r' | cut -c1-140)"
-  else res FAIL "kz3.ini does not name B (the launcher did not write it?)"; bad; fi
+  if grep -qiaE "=[[:blank:]]*([[:alpha:]]:)?${new_re}([\\/]|[[:space:]]*$)" "$ini" 2>/dev/null; then
+    res PASS "kz3.ini names the moved install"
+  # The launcher writes the EDAT cache relative to the install root, or to build for older payloads.
+  elif { grep -qiaE '^[[:blank:]]*root[[:blank:]]*=[[:blank:]]*\.\.[[:space:]]*$' "$ini" &&
+         grep -qiaE '^[[:blank:]]*edat_cache[[:blank:]]*=[[:blank:]]*build[\\/]cache[\\/]edat[[:space:]]*$' "$ini"; } ||
+       { ! grep -qiaE '^[[:blank:]]*root[[:blank:]]*=' "$ini" &&
+         grep -qiaE '^[[:blank:]]*edat_cache[[:blank:]]*=[[:blank:]]*cache[\\/]edat[[:space:]]*$' "$ini"; }; then
+    res PASS "kz3.ini locates the moved install's cache with a relative path"
+  else res FAIL "kz3.ini does not point to the moved install in B"; bad; fi
   # 6 kz3.exe rebuilt in B and started
   if [[ -f "$b/kz3.exe" && "$b/kz3.exe" -nt "$EV/moved.mark" ]]; then res PASS "build/kz3.exe is newer than the move"; else res FAIL "build/kz3.exe missing or not rebuilt after the move"; bad; fi
   local gl; gl="$(ls -t "$b"/logs/*.log 2>/dev/null | head -1)"
@@ -85,21 +100,37 @@ do_check() {
 case "$MODE" in
 # ------------------------------------------------------------------------------------------------------- selftest
 selftest)
-  T="$(mktemp -d)"; export KZ3_ZM_DIR="$T/r79" R="$T/r79" EV="$T/r79/evidence"
+  T="$(mktemp -d)" || exit 2
+  R="$T/run [move]+1"; EV="$R/evidence"
   B="$R/B/$TOP"; mkdir -p "$EV" "$B/build/obj" "$B/build/logs"
   touch "$EV/moved.mark"; sleep 1
-  printf 'NOTE The install folder was moved or renamed (it was Z:\\x\\r79\\A\\%s): ...\n' "$TOP" > "$EV/second-run.log"
+  printf 'NOTE The install folder was moved or renamed (it was %s): ...\n' "$(winp "$R/A/$TOP")" > "$EV/second-run.log"
   printf '%s\n' "## step 1/9 check: x" "## step 2/9 load: done earlier, skipped" "## step 3/9 inventory: done earlier, skipped" \
     "## step 4/9 ppu-lift: done earlier, skipped" "## step 5/9 spu-lift: done earlier, skipped" "## step 6/9 configure: Configuring" \
     "## step 7/9 compile: Compiling" "## step 8/9 stamp: Finishing" "RESULT ok" > "$B/Project-Helghast-firstrun.log"
-  echo 3 > "$EV/control-obj-hits.txt"; echo '{"dump":"/g"}' > "$B/build/paths.json"
-  printf 'vfs_root=Z:\\x\\r79\\B\\%s\\build\\x\n' "$TOP" > "$B/build/kz3.ini"
+  echo '{"dump":"/g"}' > "$B/build/paths.json"
+  printf 'vfs_root=%s\r\n' "$(winp "$B/build/x")" > "$B/build/kz3.ini"
   echo exe > "$B/build/kz3.exe"; echo "[perf] t=1" > "$B/build/logs/g.log"
-  KZ3_ZM_DIR="$R" bash "$0" check > "$T/out1.txt" 2>&1; rc1=$?
-  printf 'x r79/A/Project Helghast/port\n' > "$B/build/obj/build.ninja"; mkdir "$R/A"
-  KZ3_ZM_DIR="$R" bash "$0" check > "$T/out2.txt" 2>&1; rc2=$?
-  echo "good tree rc=$rc1 (want 0), bad tree rc=$rc2 (want 1), FAIL lines on bad: $(grep -c '^FAIL' "$T/out2.txt") (want 3: A exists, obj hit, ALL)"
-  [[ $rc1 == 0 && $rc2 == 1 ]] && echo "selftest OK" || { echo "selftest FAILED"; tail -12 "$T/out1.txt"; exit 1; }
+  expect_check() {
+    local want="$1" message="$2" rc
+    KZ3_ZM_DIR="$R" bash "$0" check > "$T/check.txt" 2>&1; rc=$?
+    if [[ "$rc" != "$want" ]] || ! grep -qF -- "$message" "$T/check.txt"; then
+      cat "$T/check.txt"; echo "selftest FAILED: expected exit $want and $message ($T)"; exit 1
+    fi
+    printf 'selftest OK (exit %s): %s\n' "$rc" "$message"
+  }
+  expect_check 0 'PASS kz3.ini names the moved install'
+  printf 'vfs_root=%s\n' "$(winp "$T/unrelated/${R##*/}/B/$TOP/build/x")" > "$B/build/kz3.ini"
+  expect_check 1 'FAIL kz3.ini does not point to the moved install in B'
+  printf '[game]\r\nroot = ..\r\nedat_cache = build/cache/edat\r\n' > "$B/build/kz3.ini"
+  expect_check 0 "PASS kz3.ini locates the moved install's cache with a relative path"
+  printf '[game]\nedat_cache = cache/edat\n' > "$B/build/kz3.ini"
+  expect_check 0 "PASS kz3.ini locates the moved install's cache with a relative path"
+  old_path="$(winp "$R/A/$TOP/port")"
+  printf '%s\0' "${old_path//\\/\\\\}" > "$B/build/obj/planted-path.o"
+  expect_check 1 'FAIL files under build/obj name the old folder:'
+  mkdir "$R/A"
+  expect_check 1 'FAIL A exists:'
   rm -rf "$T"
   ;;
 check)
@@ -124,7 +155,7 @@ PY
   python3 -I tools/release/assemble_payload.py --out "$R/payload" --replace --version "$V" --launcher "$R/launcher/Project Helghast.exe" \
     --toolchain "$TC" --toolchain-manifest "$R/tc.json" >"$EV/assemble.out" 2>&1 || { tail -8 "$EV/assemble.out"; exit 1; }; mark "assemble"
   python3 -I tools/release/pack_zip.py --payload "$R/payload" --out "$R/out" --replace >"$EV/pack.out" 2>&1 || { tail -8 "$EV/pack.out"; exit 1; }; mark "pack"
-  ls -l "$R"/out/*.zip; cat "$R"/out/*.sha256
+  ls -l "$R"/out/*.zip; cat "$EV/pack.out"
   ;;
 # --------------------------------------------------------------------------------------------------------- run
 run)
@@ -154,7 +185,7 @@ run)
   # fresh A and B; a kept prefix is the only thing reused
   "$ROOT/tools/safe_rm.sh" "$R/A" "$R/B" 2>/dev/null || rm -rf "$R/A" "$R/B"
   [[ "${KZ3_ZM_KEEP_PREFIX:-0}" == 1 ]] || { "$ROOT/tools/safe_rm.sh" "$R/compat" 2>/dev/null || rm -rf "$R/compat"; mkdir -p "$R/compat"; }
-  rm -f "$EV/moved.mark" "$EV/results.txt" "$EV"/*.out "$EV/control-obj-hits.txt" "$EV/play.png"
+  rm -f "$EV/moved.mark" "$EV/results.txt" "$EV"/*.out "$EV/play.png"
   proton run 'C:\windows\system32\cmd.exe' /c ver >/dev/null 2>&1; mark "prefix-ready"
   mkdir -p "$R/A"; python3 -I -m zipfile -e "$ZIP" "$R/A" || stop "unzip"; mark "unzipped ($(du -sb "$R/A" | cut -f1) bytes)"
   AD="$R/A/$TOP"; [[ -f "$AD/run.cmd" ]] || stop "no run.cmd in the zip"
@@ -166,8 +197,6 @@ run)
   grep -m1 "^RESULT " "$AD"/Project-Helghast-firstrun.log 2>/dev/null | tee -a "$EV/times.txt"
   [[ -f "$AD/build/build-stamp.json" && -f "$AD/build/kz3.exe" ]] || { tail -6 "$EV/first-run.out" | tr -d '\r' | cut -c1-200; stop "A has no build-stamp.json or kz3.exe"; }
   cp "$AD/Project-Helghast-firstrun.log" "$EV/first-run.log"
-  # positive control: the build tree names A
-  grep -rilaE "$OLDRE" "$AD/build/obj" 2>/dev/null | wc -l > "$EV/control-obj-hits.txt"
   # the move
   mv "$R/A" "$R/B" || stop "rename A to B"; touch "$EV/moved.mark"; mark "renamed A to B"
   BD="$R/B/$TOP"; PY="$(winp "$BD")\\toolchain\\python\\python.exe"

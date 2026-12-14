@@ -259,7 +259,7 @@ def main():
         for i in range(7):
             open(os.path.join(logs, f"firstrun-20200101-00000{i}.log"), "w").close()
         fr.copy_to_install_logs(log, logs)
-        kept = sorted(os.listdir(logs))
+        kept = sorted(x for x in os.listdir(logs) if x != "launcher.log")   # the RESULT note shares the folder
         check(len(kept) == fr.KEEP_LOG_COPIES and "firstrun-20200101-000000.log" not in kept, f"9 kept: {kept}")
 
         # 10. --dry-run on the real table writes nothing and lists all steps with commands
@@ -427,7 +427,7 @@ def main():
         res = iter([(1, "FAIL U0: update folder not found\n"), (0, "OK   D1: fine\n")])
         # installer simplification pass 1: no prompt for the version check, the every-start check, the shader warm-up,
         # the fonts or the RPCS3 saves; the ini keys and their defaults stay. Only the folders, the check and the build.
-        answers = eof_iter([d12, u12, "", "", "n"])
+        answers = eof_iter([d12, u12, "", "", "", "n"])     # the 4th answer declines the update download offer (default no)
         asked12, vcalls = [], []
         notes, o12 = [], io.StringIO()
 
@@ -483,14 +483,14 @@ def main():
         def chk12b(*x):
             seen.append(x)
             return next(res)
-        answers = eof_iter(["", "n", "n"])     # Enter = check again; version check n; start build n
+        answers = eof_iter(["", "", "n", "n"])     # Enter declines the update download; Enter = check again; version check n; start build n
         go = fr.interactive(a12b, root12, "x.log", notes12b, ask=lambda q: (asked.append(q), next(answers))[1],
                             out=io.StringIO(), check=chk12b)
         check(len(seen) == 2 and seen[0][0] == os.path.abspath(d12) and seen[0][1] == os.path.abspath(u12) and
               not any("Disc dump" in q or "update folder" in q or "font folder" in q for q in asked) and
               a12b.font_dir == os.path.abspath("auto-resolved") and any("checked first" in n for n in notes12b),
               f"12b check-first checks the given folders first, asks only after the FAIL: {asked}")
-        answers = eof_iter(["c", d12, u12, "", "n", "n", "n", "n"])
+        answers = eof_iter(["", "c", d12, u12, "", "n", "n", "n", "n"])
         asked.clear()
         res = iter([(1, "FAIL U0: x\n"), (0, "OK\n")])
         a12b.dump, a12b.update = d12, u12

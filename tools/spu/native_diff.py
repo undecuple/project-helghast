@@ -64,8 +64,11 @@ def main():
                 inc = ["-I", os.path.join(ROOT, "tools/spu"), "-I", os.path.join(ROOT, "port/spu"),
                        "-I", os.path.join(pt, "runtime/spu"), "-I", os.path.join(pt, "include"),
                        "-I", os.path.join(pt, "runtime"), "-I", os.path.join(a.lift, name)]
+                # patch 1167: the diagnostic gates are defined by spu_channels.c, which the harness does not link; spu_drain.c is linked
+                stubs = os.path.join(pt, "runtime/spu/tests/spu_gate_stubs.c")
+                gate = [stubs, "-DSPU_GATE_STUBS_NO_IRQWAIT"] if os.path.exists(stubs) else []
                 subprocess.run([os.environ.get("CC", "cc"), "-std=gnu17", "-O1", "-msse4.1", "-w", "-fno-strict-aliasing",
-                                "-ffp-contract=off", *os.environ.get("NATIVE_DIFF_CFLAGS", "").split(), f"-DHARNESS_REGISTER={name}_spu_recomp_register", *inc,
+                                "-ffp-contract=off", *os.environ.get("NATIVE_DIFF_CFLAGS", "").split(), f"-DHARNESS_REGISTER={name}_spu_recomp_register", *inc, *gate,
                                 os.path.join(ROOT, "tools/spu/native_diff_harness.c"),
                                 os.path.join(ROOT, "port/spu/kz3_native_post.c"), os.path.join(ROOT, "port/spu/kz3_native_dof.c"), os.environ.get("NATIVE_DIFF_LP") or os.path.join(ROOT, "port/spu/kz3_native_lp.c"), os.path.join(ROOT, "port/spu/kz3_native_skin.c"), os.path.join(ROOT, "port/spu/kz3_native_snd.c"),
                                 os.path.join(pt, "runtime/spu/spu_interp.c"), os.path.join(pt, "runtime/spu/spu_drain.c"),

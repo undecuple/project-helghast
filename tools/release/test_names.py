@@ -42,11 +42,13 @@ def release_yml(yml, iss):
     """release.yml as GitHub runs it (the release dry run): every published name, path and argument against names.py,
     kz3.iss and the repo."""
     z = names.zip_name("*")
-    for n in (f"{names.SETUP_BASE}.exe", f"{names.SETUP_BASE}.exe.sha256", z, z + ".sha256"):
+    for n in (f"{names.SETUP_BASE}.exe", z, "SHA256SUMS"):
         check(f"installer/Output/{n}" in yml, f"release.yml uploads installer/Output/{n}")
-        check(f" {n}" in yml.split("gh release create", 1)[-1], f"release.yml attaches {n} to the release")
+        check(re.search(rf"\s{re.escape(n)}\s", yml.split("gh release create", 1)[-1]),
+              f"release.yml attaches {n} to the release")
+    check(not re.search(r"\.(?:exe|zip)\.sha256\b", yml), "release.yml has no per-file checksums")
+    check("sha256sum --check --strict SHA256SUMS" in yml, "release.yml verifies the manifest before publishing")
     check("--clobber" not in yml and "--force" not in yml, "release.yml never overwrites (no --clobber/--force)")
-    check("SHA256SUMS" in yml.split("gh release create", 1)[-1], "release.yml attaches SHA256SUMS")
     check("--prerelease" in yml and '--title "$GITHUB_REF_NAME"' in yml and "--verify-tag" in yml,
           "release.yml: pre-release while major is 0, title = tag, verify-tag")
     check("workflow_dispatch" in yml and "github.event_name == 'push'" in yml, "release.yml: dispatch never publishes")

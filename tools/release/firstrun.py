@@ -93,6 +93,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import firstrun_result  # noqa: E402  (the RESULT/REASON emitter and the launcher.log line, shared with KZ2)
 import pathrules  # noqa: E402  (the one path-redaction rule of every log)
 import names  # noqa: E402  (product name, file names, links: tools/release/names.py)
 
@@ -1392,16 +1393,27 @@ class Cancelled(Exception):
     pass
 
 
+CANCEL_REASON = "the setup was cancelled; start it again to resume where it stopped"
+
+
 class Runner:
-    def __init__(self, ctx, steps, log, out=sys.stdout, status_file=None):
+    def __init__(self, ctx, steps, log, out=sys.stdout, status_file=None, fin=None):
         self.ctx, self.steps, self.log, self.out = ctx, steps, log, out
+        self.codes = []        # the failing checks' ids (launcher.log's fails=)
         self.status_file, self.status_head = status_file, ""
-        self.reasons = []      # why the build stopped: REASON lines before RESULT ok=0 (the wizard's and console's box)
-        self.t0 = time.monotonic()
+        self.fin = fin or firstrun_result.Finisher(out=out)
+        self.fin.emit = self.emit          # one stream: the status file and the log see the RESULT line too
+        self.t0 = self.fin.t0 = time.monotonic()   # elapsed= counts from the runner's start, not from the questions asked before
         tot = sum(s.weight for s in steps) or 1.0
         self.frac = [s.weight / tot for s in steps]
         self.proc = None
         self.stop_requested = False
+
+    @property
+    def reasons(self):
+        """why the build stopped: the REASON lines before RESULT ok=0 (the wizard's and console's box); the Finisher's list,
+        so a reason given to finish() directly (cancel, internal error) reaches the status file too"""
+        return self.fin.reasons
 
     def watch_stop(self, path, poll=0.25):
         """--stop-file: a daemon thread that ends the running tool once the file appears; run_cmd then raises
@@ -1439,6 +1451,9 @@ class Runner:
         pct = 100.0 * (sum(self.frac[:i]) + self.frac[i] * min(1.0, part))
         self.emit(f"PROGRESS step={i + 1}/{len(self.steps)} name={self.steps[i].name} done={done} total={total} "
                   f"elapsed={int(time.monotonic() - self.t0)} pct={pct:.1f}")
+        if os.environ.get("RECOMPLAUNCHER") == "1":
+            # RecompLauncher's setup step shows "progress <0..1> <text>" lines; only when it runs us, never in the log
+            self.emit(f"progress {pct / 100:.3f} {self.steps[i].label}", to_log=False)
 
     def progress_due(self, done, total):
         """At most one hash PROGRESS line per 0.5 %, and the last one."""
@@ -1570,7 +1585,7 @@ class Runner:
         except (Cancelled, KeyboardInterrupt):
             self.stop_child()
             self.log.write("## cancelled: the running step left no marker, the next start resumes here")
-            self.emit(f"RESULT ok=0 step=cancelled elapsed={int(time.monotonic() - self.t0)}")
+            self.fin.finish(False, "cancelled", [CANCEL_REASON])
             return 130
 
     def iso_progress(self, i):
@@ -1614,6 +1629,7 @@ class Runner:
             try:
                 j = json.loads("\n".join(ln for ln in out if not ln.startswith("ARCHIVE-HASH ")))
                 # issues #8, #10: per failing input its path, what is there, what it must hold; which inputs passed
+                self.codes = sorted({c.get("code", "") for c in j.get("checks", []) if c.get("level") == "FAIL"} - {""})
                 fails = (j.get("facts") or {}).get("reasons") or \
                     [c["message"] for c in j.get("checks", []) if c.get("level") == "FAIL"]
                 if fails:
@@ -1631,15 +1647,16 @@ class Runner:
     def failed(self, step, *reasons):
         """End with RESULT ok=0 and say why: each reason goes to the log as a plain line and, as REASON <text>, to stdout
         and the status file, so the wizard's and the console's failure message show it (pass 63)."""
-        self.reasons = [" ".join(str(r).split())[:REASON_MAX] for r in reasons if str(r).strip()]
-        for r in self.reasons:
-            if self.log:
-                self.log.write(r)
-            self.emit(f"REASON {r}", to_log=False)
-        return self.result(False, step)
+        reasons = self.fin.normalise(reasons)
+        if not self.fin.done:
+            for r in reasons:
+                if self.log:
+                    self.log.write(r)
+        self.fin.finish(False, step, reasons, self.codes)   # REASON lines, then the one RESULT (firstrun_result)
+        return 1
 
     def result(self, ok, step):
-        self.emit(f"RESULT ok={int(ok)} step={step} elapsed={int(time.monotonic() - self.t0)}")
+        self.fin.finish(ok, step, codes=self.codes)
         return 0 if ok else 1
 
 
@@ -1681,8 +1698,8 @@ def dry_run(ctx, steps, log_path, fallback, out=sys.stdout):
 # ------------------------------------------------------------------------------------- portable zip: text UI
 NOTICE_TEXT = f"""{names.PRODUCT}: first run
 This checks your own Killzone 3 disc dump (US BCUS98234; EU BCES01007, Asian BCAS25008 and Japanese BCJS30066 are accepted as untested regions), the 1.14 update and the decrypted EBOOT, then lifts and
-compiles the game on this computer (5-30 minutes; Ctrl+C stops it, the next start resumes). Nothing is downloaded
-and nothing of the game is copied; the files it generates are your own and must not be shared."""
+compiles the game on this computer (5-30 minutes; Ctrl+C stops it, the next start resumes). Nothing is downloaded unless
+you agree to fetch Sony's official 1.14 update, and nothing of the game is copied; the files it generates are your own and must not be shared."""
 EBOOT_AGAIN = ("The EBOOT must be the {want} update's one, not the disc's: EBOOT.elf, the decrypted form of EBOOT.BIN in "
                "the update's USRDIR folder ({usrdir}), made from your own copy.")
 UPDATE_HELP = """The 1.14 update is required, the complete installed folder: PARAM.SFO and the whole USRDIR (EBOOT.BIN,
@@ -1899,6 +1916,30 @@ def interactive(a, root, log_path, notes, ask=input, out=sys.stdout, check=_chec
     dump = a.dump or rp.get("disc", "") or prev.get("dump", "")
     upd = a.update or rp.get("update", "") or prev.get("update", "") or guess
     elf = a.eboot or ""
+    finder_on = (getattr(a, "rpcs3", "off") or "off") != "off"     # --rpcs3 off = the plain prompts, no finder either
+    if finder_on and not getattr(a, "check_first", False):
+        # known places beside RPCS3's listing (install_finder.py: beside the update, Downloads, Proton/Steam prefixes);
+        # each found path is only the default answer: Enter confirms it, anything typed replaces it
+        try:
+            import install_finder
+            imp2 = imp or _rpcs3_import()
+            ex = install_finder.find_defaults(rp, a.update or upd, imp2.discover if imp2 else None)
+            if "rp" in ex:
+                rp = ex["rp"]
+            lines = install_finder.describe({k: v for k, v in ex.items() if k in ("dump", "update", "eboot")
+                                             and not {"dump": dump, "update": upd, "eboot": elf}[k]})
+            if lines:
+                say("Found in the usual places (press Enter at each question to use them):")
+                for line in lines:
+                    say(line)
+                say("")
+            dump = dump or (ex.get("dump") or ("",))[0]
+            upd = upd or (ex.get("update") or ("",))[0]
+            elf = elf or (ex.get("eboot") or ("",))[0]
+            notes.append("# finder defaults: " + ",".join(sorted(k for k in ("dump", "update", "eboot") if ex.get(k))))
+        except Exception as e:   # a finder problem leaves the plain prompts
+            notes.append(f"# finder defaults: error {type(e).__name__}")
+    fetched = False
     skip = bool(getattr(a, "check_first", False) and a.dump and a.update)   # the folders from setup: check them first
     if skip:
         dump, upd = os.path.abspath(a.dump), os.path.abspath(a.update)
@@ -1920,6 +1961,7 @@ def interactive(a, root, log_path, notes, ask=input, out=sys.stdout, check=_chec
             say(text.rstrip())
             notes.append("# interactive check")
             notes.extend(text.rstrip().splitlines())
+            a.fail_codes, a.fail_reasons = fail_info(text) if rc else ([], [])
             if rc == 0:
                 break
             guide = _rpcs3_eboot_guide(upd) if "E1" in text else ""
@@ -1943,6 +1985,24 @@ def interactive(a, root, log_path, notes, ask=input, out=sys.stdout, check=_chec
                     break
                 elf = new or elf
                 continue
+            if not fetched and any(c in fails for c in ("U0", "U1", "U2", "U3", "U4")) and dump:
+                fetched = True      # once per run, and only when no usable update was found
+                got = update_fetch_offer(root, dump, rp, ask, say, notes)
+                if got:
+                    upd = got
+                    continue
+            own = bool(guide) or any(c in fails for c in ("U0", "U1", "U2", "U3", "U4", "E1"))
+            try:   # one plain fix line per failing code (fail_fixes.py); the update/EBOOT codes have their paragraph below
+                import fail_fixes
+                fx = [(c, t) for c, t in fail_fixes.fixes_for(fails) if not (own and c[0] in "UE")]
+            except ImportError:
+                fx = []
+            if fx:
+                say("")
+                say("What to change:")
+                for c, t in fx:
+                    say(f"  {c}: {t}")
+                notes.append("# fix text shown: " + ",".join(c for c, _ in fx))
             if guide:
                 say("")
                 say(guide)
@@ -1969,6 +2029,13 @@ def interactive(a, root, log_path, notes, ask=input, out=sys.stdout, check=_chec
     if not elf and os.path.isfile(auto):      # made by RPCS3 while the check was repeated
         elf = auto
     a.dump, a.update, a.eboot = dump, upd, elf
+    if finder_on:   # confirmed once: the next start checks these first (kz3-install.ini [paths])
+        try:
+            import install_finder
+            if install_finder.remember(root, dump, upd, elf, getattr(a, "portable", None)):
+                notes.append("# paths remembered in kz3-install.ini [paths]")
+        except Exception:
+            pass
     say("")
     # RPCS3 saves are no longer asked about (installer simplification pass 1): the copy stays off, as the old default
     # answer was no. rpcs3_import.import_saves stays for a caller that asks (the tests, a later settings screen).
@@ -2027,6 +2094,45 @@ def _rpcs3_offer(a, say, yes, notes):
         found = dict(found, disc="", update="")
     say("")
     return imp, found
+
+
+def update_fetch_offer(root, dump, rp, ask, say, notes):
+    """The opt-in update fetch (update_fetch.py), console side: offered once when the check found no usable update. Both
+    questions default to no; nothing is contacted or started before a yes. -> the installed update folder when RPCS3 made one
+    that passes the game's own check, else "" (the plain FAIL text and its help then stay as they are)."""
+    try:
+        import update_fetch as uf
+    except ImportError:
+        return ""
+    tid = uf.disc_title_id(dump) if dump else ""
+    pl = uf.plan("kz3", tid)
+    if not pl["ok"]:
+        say(pl["text"])
+        notes.append(f"# update fetch not offered: {pl['code']}")
+        return ""
+    rroot = (rp or {}).get("root", "") or ""
+    exe = uf.rpcs3_exe(rroot)
+    say("")
+    for line in uf.offer_text(pl, "kz3"):
+        say(line)
+    if exe:
+        say(f"  Then your RPCS3 ({exe}) installs it, started by this program, with no window; RPCS3 must be closed.")
+    try:
+        if ask("Download the update now? [y/N] ").strip().lower()[:1] != "y":
+            notes.append("# update fetch declined")
+            return ""
+        inst = bool(exe) and ask("Start your RPCS3 to install it afterwards? [y/N] ").strip().lower()[:1] == "y"
+    except (EOFError, StopIteration):
+        return ""
+    r = uf.run_all("kz3", dump, os.path.join(root, "work"), rroot if inst else "", True, inst)
+    for ln in r["log"]:
+        notes.append("# " + ln)
+    for t in r["reasons"]:
+        say(t)
+    notes.append(f"# update fetch: {r['code']}")
+    if r["ok"]:
+        return uf.update_dir_of(rroot, tid)
+    return ""
 
 
 def _rpcs3_eboot_guide(upd):
@@ -2225,7 +2331,49 @@ def _interrupt(*_):
     raise KeyboardInterrupt()
 
 
+def fail_info(text):
+    """(codes, reasons) of the check text's FAIL lines: "FAIL U2: message"."""
+    codes, reasons = [], []
+    for ln in text.splitlines():
+        m = re.match(r"FAIL\s+(\w+):?\s*(.*)", ln)
+        if m:
+            codes.append(m.group(1))
+            if m.group(2):
+                reasons.append(m.group(2))
+    try:
+        import fail_fixes
+        reasons += [f"To fix {c}: {t}" for c, t in fail_fixes.fixes_for(codes)]
+    except ImportError:
+        pass
+    return sorted(set(codes)), reasons
+
+
 def main(argv=None, steps=None, out=sys.stdout, ask=input):
+    """Every end prints one final RESULT line and leaves one line in launcher.log (firstrun_result.Finisher), also an
+    internal error outside the runner and a Ctrl+C while asking."""
+    box = {}
+    sf = next(((sys.argv[1:] if argv is None else list(argv))[i + 1] for i, x in enumerate(sys.argv[1:] if argv is None else list(argv))
+               if x == "--status-file" and i + 1 < len(sys.argv[1:] if argv is None else list(argv))), "")
+    if sf:      # the wizard stops waiting once this process has exited without a RESULT line
+        try:
+            with open(sf + ".pid", "w") as f:
+                f.write(str(os.getpid()))
+        except OSError:
+            pass
+    try:
+        return _main(argv, steps, out, ask, box)
+    except (Exception, KeyboardInterrupt) as e:
+        fin = box.get("fin")
+        if fin is None or fin.done:
+            raise
+        if isinstance(e, KeyboardInterrupt):
+            fin.finish(False, "cancelled", [CANCEL_REASON])
+            return 130
+        fin.finish(False, "internal", [f"internal error: {e!r}"])
+        return 1
+
+
+def _main(argv, steps, out, ask, box):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--dump", default="")
     ap.add_argument("--update", default="")
@@ -2278,12 +2426,16 @@ def main(argv=None, steps=None, out=sys.stdout, ask=input):
         a.font_dir = font_auto(a.update, os.path.abspath(a.build or _la().build_dir(root, a.portable)))
     log_dir = a.log_dir or (os.path.join(_la().state_root(root, a.portable), "logs") if _la().linux_layout() else None)
     notes, quit_early = [], False
+    logs_dir = os.path.join(_la().state_root(root, a.portable), "logs")
+    fin = box["fin"] = firstrun_result.Finisher(logs_dir=logs_dir, redact=redactor(root), out=out, reason_max=REASON_MAX)
     if a.interactive and not a.dry_run:
         try:
             if not interactive(a, root, pick_log(log_dir, a.log_name)[0], notes, ask=ask, out=out):
                 quit_early = True
         except EOFError:   # stdin ended (a file or pipe fed to run.cmd ran out): stop plainly, not with a traceback
             print("\nNo more input: stopping before the build. Start it again and answer the questions.", file=out)
+            fin.finish(False, "quit", ["no more input: the setup stopped before the build; start it again and answer "
+                                       "the questions"] + list(getattr(a, "fail_reasons", [])), getattr(a, "fail_codes", []))
             return 2
     import firstrun_check as fc   # a pick of PS3_GAME, PS3_GAME/USRDIR or the update's USRDIR: the folder above (pass 64)
     a.dump, a.update = fc.resolve_dump(a.dump), fc.resolve_update(a.update)
@@ -2337,7 +2489,7 @@ def main(argv=None, steps=None, out=sys.stdout, ask=input):
         return dry_run(ctx, steps, log_path, fallback, out)
     rotate(log_path)
     log = Log(log_path, redactor(ctx.root))
-    r = Runner(ctx, steps, log, out, a.status_file or None)
+    r = Runner(ctx, steps, log, out, a.status_file or None, fin)
     r.emit(f"LOG path={log_path}", to_log=False)
     if a.stop_file:
         r.watch_stop(a.stop_file)
@@ -2345,6 +2497,8 @@ def main(argv=None, steps=None, out=sys.stdout, ask=input):
         log.write(line)
     if quit_early:
         log.write("# the player quit before the build")
+        r.codes = list(getattr(a, "fail_codes", []))
+        r.failed("quit", *getattr(a, "fail_reasons", []))
         log.close()
         return 1
     if os.name != "nt":

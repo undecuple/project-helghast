@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Host test for patch 2124 (fragment-program source precision modifiers, DWORD2 bits 19-27): a source with
 # modifier 4 is wrapped in clamp(.., 0.0, 1.0), 3 in clamp(.., -1.0, 1.0) with the negate outside the clamp and abs
-# inside, 2 in [-2, 2], 1 in +-65504; 0 and 5 (RPCS3: no effect) leave the source as is; LD_NO_SRC_PREC=1 gives the
+# inside (modifier 4 clamps before abs, so its abs is dropped), 2 in [-2, 2], 1 in +-65504; 0 and 5 (RPCS3: no effect) leave the source as is; LD_NO_SRC_PREC=1 gives the
 # old text; a branch instruction's DWORD2 is not read as modifiers. Needs only the patched toolkit (no game data).
 #   nix develop .#re --command tools/sandbox.sh -- tools/smoke/test_fp_src_prec.sh
 set -euo pipefail
@@ -41,7 +41,7 @@ int main(int argc, char** argv)
         check("LD_NO_SRC_PREC=1: no clamp", strstr(h, "clamp(") == NULL);
         return fails ? 1 : 0;
     }
-    check("modifier 4 on SRC0: clamp(abs(..), 0.0, 1.0)", strstr(h, "clamp(abs(") != NULL && strstr(h, "), 0.0, 1.0)") != NULL);
+    check("modifier 4 on SRC0 (abs set): clamp(.., 0.0, 1.0), abs dropped (saturate before abs, test_fp_sat_abs.sh)", strstr(h, "clamp(") != NULL && strstr(h, ", 0.0, 1.0)") != NULL && strstr(h, "clamp(abs(") == NULL);
     check("modifier 3 on SRC1: -(clamp(.., -1.0, 1.0))", strstr(h, "-(clamp(") != NULL && strstr(h, ", -1.0, 1.0))") != NULL);
     if (!fp_mul(2, 1, 0, 0)) { puts("FAIL decompile"); return 1; }
     check("modifier 2: [-2, 2]", strstr(h, ", -2.0, 2.0)") != NULL);
