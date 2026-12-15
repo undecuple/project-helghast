@@ -6,6 +6,8 @@ Exit 0 = PASS.
 
     python3 tools/release/test_draw_dividers.py
 """
+import contextlib
+import io
 import os
 import re
 import struct
@@ -39,7 +41,9 @@ with tempfile.TemporaryDirectory() as t:
     check(dd.main(["--check", "--out", t]) == 0, "--check passes on a fresh render")
     p = os.path.join(t, "divider-rule.png")
     open(p, "ab").write(b"x")
-    check(dd.main(["--check", "--out", t]) == 1, "--check fails on a changed file")
+    with contextlib.redirect_stderr(io.StringIO()) as err:   # the expected "FAIL divider-rule.png" line is not a failure; keep it out of CI logs
+        rc = dd.main(["--check", "--out", t])
+    check(rc == 1 and "divider-rule.png: differs from a fresh render" in err.getvalue(), "--check fails on a changed file")
 readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
 paths = re.findall(r'src="([^"#:]+)"', readme) + re.findall(r"!\[[^\]]*\]\(([^)#:\s]+)\)", readme)
 rel = [p for p in paths if "://" not in p]

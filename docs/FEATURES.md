@@ -6,19 +6,19 @@ What the PS3 version of Killzone 3 does and how far the port reproduces it (sect
 | Status | Meaning | Count |
 |---|---|---|
 | works | verified in a run | 20 |
-| partial | runs, with known gaps | 13 |
-| not yet | not reached or not started | 8 |
+| partial | runs, with known gaps | 14 |
+| not yet | not reached or not started | 7 |
 | not yet verified | present in code, never exercised | 0 |
 | declined | will not be done | 0 |
 | not applicable | has no equivalent on PC | 2 |
 
 Port-only features: 38 available now, 32 planned.
 
-**Estimated parity with the PS3 version: 65 %** (an estimate: works counts 1, partial 1/2, not yet verified 1/4, not yet 0; declined and not-applicable features are left out).
+**Estimated parity with the PS3 version: 66 %** (an estimate: works counts 1, partial 1/2, not yet verified 1/4, not yet 0; declined and not-applicable features are left out).
 
 | Area | Estimated parity | Features |
 |---|---|---|
-| Campaign and levels | 56 % | 8 |
+| Campaign and levels | 62 % | 8 |
 | Controls | 80 % | 5 |
 | Graphics | 81 % | 8 |
 | Audio | 75 % | 2 |
@@ -42,7 +42,7 @@ Port-only features: 38 available now, 32 planned.
 | Level 1 (prologue) loads and runs | Loads from Campaign > New Game > difficulty | **partial**: Runs for 10+ minutes; below full speed | kz3-level-geometry, kz3-level-depth-of-field, kz3-level-occluded-coronas; update 1.14 build: a 600 s level run with no game errors; 2026-10-16: levels run at about 16-22 frames/s against the original's 30 (with the shipped pipeline list the busy first minute of chapter 4 runs at about 16.5) |
 | In-level play (walk, aim, fire, cover, pause menu) | Gamepad gameplay | **partial**: Playable with a controller at about 16-22 frames/s; audio stutters in levels | A trace run (2026-10-11) shows the scripted stick input reaching the game's movement and view-angle code (UpdateMoveInput, SetViewAngles) at the scripted seconds; 2026-10-13: scripted walk, turn, fire and reload for 670 s in level 2 with 0 game errors (kz3-level2-10min); every level run so far used a scripted pad sequence, a real controller session is still to do; the pause menu was seen once; 2026-10-14: a hand-played session of about 18 minutes with a real controller (Steam, Proton Experimental) moved, aimed, fired, crouched, reloaded, switched weapons and threw grenades in level 202; input responsive for the frame rate (16-22 frames/s); the pause screen's blurred background shows black blocks; 2026-10-14: hand-played with a real controller in Pyrrhus Outskirts (level 202): anti-aircraft guns and dropships destroyed, the vehicle ride finished, the next section reached; pause, quit and Continue all worked; 2026-10-20: a full chapter (level 202) played by hand to its end with an Xbox pad through Steam Input: aiming responsive, controls lag in the first seconds after the level loads, then fine |
 | Levels 2 to 9 | Flooded Pyrrhus to Escape from Helghan (level ids 201-208), picked with Campaign > Select Chapter | **partial**: All nine chapters play; level 202 played by hand to its end (2026-10-20), the others not yet; about 16-22 frames/s | kz3-all-levels-load (all nine chapters load and reach their level-start save), kz3-level2, kz3-level5, kz3-level2-10min (670 s of scripted play, 0 game errors); 2026-10-13: eight of the nine chapters ran 5 minutes or more with a picture on the main build; the chapter with level id 202 loads but stays black after its intro cutscene (the world waits on six graphics buffers that are never created); 2026-10-14: all nine chapters load and play 5 minutes each with scripted input on the main build (15.6-19.1 frames/s in the level, no crash or stall); level 202 now draws its scene; level 202 was also played by hand past its vehicle ride; 2026-10-14: all nine chapters ran 5 minutes of scripted play each with a picture, 0 crashes, an autosave in every level, 15.6-19.1 frames/s; 2026-10-20: Pyrrhus Outskirts (level 202) played by hand from its checkpoint to its end on the main build (about 29 minutes, its four cutscenes, the outro into the next chapter, no crash or stall) |
-| Full campaign, start to finish | 9 levels, checkpoints, real-time and video cutscenes | **not yet**: Not played start to finish in one go | All nine chapters play for minutes each in separate runs; level 202 was played by hand past its vehicle ride (AA guns and dropships down) to the next section; quitting to the menu and Continue work; 2026-10-20: the first chapter played to its end by hand (level 202, Pyrrhus Outskirts) |
+| Full campaign, start to finish | 9 levels, checkpoints, real-time and video cutscenes | **partial**: Finished by one player; frame rate, exoskeleton mouse aiming, a stuck mouse cursor and occasional repeated dialogue are open | A player finished the campaign on v0.1.12 (2026-12-12/13, launcher log: about 6.5 h of sessions, every exit clean); the exoskeleton section could not be aimed with the mouse and needed a controller. All nine chapters play for minutes each in separate runs; quitting to the menu and Continue work; level 202 played to its end by hand (2026-10-20) |
 | Motion-sensor sections (valves, demolition charges) | Turned by tilting the SIXAXIS pad; update 1.14 adds an option to use the stick instead | **not yet**: Stick by default without sensors; not yet tried at the valve section | Motion Sensor Function defaults to Off for a pad without motion sensors, so the motion sections read the stick; not yet tried at the valve section |
 
 ### Controls

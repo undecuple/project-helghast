@@ -8,10 +8,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from PIL import Image, ImageChops
+import installer_art as art
+
+try:
+    from PIL import Image, ImageChops
+except ImportError:
+    # Same rule as test_installer_art: Pillow is a .#re / art-job dependency, not a runner one (the Windows release job
+    # runs this folder before it fetches anything). A skip is printed and exits 0; it is not a pass of the render checks.
+    print("test_hub_art: SKIP (no Pillow; run in the .#re shell)")
+    sys.exit(0)
 
 import hub_art
-import installer_art as art
 
 
 def color_mask(img, color, tolerance=0):
@@ -183,4 +190,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fonts", type=Path, default=art.FONTS)
     HubArtTest.fonts = parser.parse_args().fonts
+    if art.missing_fonts(HubArtTest.fonts):
+        print(f"test_hub_art: SKIP (fonts missing in {HubArtTest.fonts}; python3 tools/release/installer_art.py --fetch-fonts)")
+        sys.exit(0)
     unittest.main(argv=[sys.argv[0]], verbosity=2)

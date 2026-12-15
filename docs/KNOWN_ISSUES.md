@@ -23,8 +23,20 @@ linked below yet because none has been filed for these yet. If you hit one of th
 | [The mouse is not checked in every dialog](#mouse-dialogs) | dialogs other than Exit game, Quit to desktop and Reset to defaults | keyboard or controller | open |
 | [Mouse look judders](#mouse-jumpy) | on foot | `KZ3_MOUSE_LATCH=0` switches the view to the game's own timing | open (hand check pending) |
 | [A black level after skipping the closing movie](#skip-movie) | after the prologue | do not skip the movie | open |
+| [Exoskeleton section cannot be aimed with the mouse](#exoskeleton-mouse) | the exoskeleton (mech) section of the campaign | use a controller | open |
+| [Mouse cursor stuck visible, buttons and Esc unresponsive](#cursor-stuck) | in levels, with keyboard and mouse | press Tab | open |
+| [Dialogue lines break up or repeat](#dialogue) | occasionally in levels | none | open |
 | [Controller settings page overlapped](#controller-page) | Options, controller page | none | rows on their own page; hand check pending |
 | ["Modern" controls: effect in a level not confirmed](#modern-controls) | in levels, modern layout | use the game's own layout | to be confirmed |
+
+## Exoskeleton mouse
+In the exoskeleton (mech) section of the campaign the mouse does not aim; a controller does. A player finished the campaign using a controller for this section (launcher log 2026-12-12/13). Workaround: use a controller. Status: open.
+
+## Cursor stuck
+Sometimes the mouse cursor becomes visible in a level. Look and move still work, but the mouse buttons and Esc do not respond. Pressing Tab restores normal play. Reported 2026-12-13. Status: open.
+
+## Dialogue
+Some dialogue lines break up and repeat. It is rare. Reported 2026-12-13. No workaround. Status: open.
 
 ## Fullscreen
 

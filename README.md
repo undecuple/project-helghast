@@ -34,7 +34,7 @@
 
 A native PC port of Killzone 3, made by static recompilation on ps3recomp; you need your own US disc (BCUS98234) dump and the 1.14 update. It is not an emulator and not a rewrite ([how it works](docs/HOW-IT-WORKS.md)).
 
-**Status: partly playable.** Version <!-- version -->0.1.13<!-- /version -->, a pre-release: levels load and play at about 24 frames/s in a busy Frozen Shores window (target 30) with known bugs, and the campaign has not been played start to finish. Details: [docs/STATUS.md](docs/STATUS.md); what a release must meet to be called playable: [docs/RELEASE-CRITERIA.md](docs/RELEASE-CRITERIA.md).
+**Status: partly playable.** Version <!-- version -->0.1.13<!-- /version -->, a pre-release: levels load and play at about 24 frames/s in a busy Frozen Shores window (target 30) with known bugs; a player has finished the campaign, using a controller for the exoskeleton section. Details: [docs/STATUS.md](docs/STATUS.md); what a release must meet to be called playable: [docs/RELEASE-CRITERIA.md](docs/RELEASE-CRITERIA.md).
 
 Screenshots of the current build, by milestone: [docs/SCREENSHOTS.md](docs/SCREENSHOTS.md).
 
