@@ -30,9 +30,9 @@ REQ = """# Requirements
 | **Disc** | yes | dump it (D4) |
 | **Update** | yes | 1.14 |
 
-## Hardware to play (provisional)
+## Hardware to play
 
-| | Minimum (provisional) | Recommended (provisional) | Basis |
+| | Minimum: starts and runs | Recommended: near 30 fps | Basis |
 |---|---|---|---|
 | **CPU** | 6 cores | 8 cores | threads |
 

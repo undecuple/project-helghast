@@ -47,4 +47,4 @@ For the short list, see [requirements.md](requirements.md). [Getting your files 
 - The decrypted EBOOT of your own copy. No firmware is needed. This project does not provide decryption tools or instructions. The PS3 emulator RPCS3 and its documentation are the usual place people start.
 - A Direct3D 12 GPU.
 
-Hardware figures are provisional until the game runs at speed.
+The CPU sets the speed: the recommended tier gives about 23 to 30 frames per second, the minimum tier starts and runs below 30, and docs/requirements.md marks each figure measured or estimated.

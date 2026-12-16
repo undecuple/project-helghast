@@ -101,7 +101,7 @@ def headline_for(by_name):
 # requirements.md sections read for the requirements tables, with the columns kept (by header text).
 REQ_TABLES = (
     ("What you need from your own copy of the game", ("Item", "Required"), "From your own copy of the game"),
-    ("Hardware to play (provisional)", ("", "Minimum (provisional)", "Recommended (provisional)"), "Hardware to play (provisional)"),
+    ("Hardware to play", ("", "Minimum", "Recommended"), "Hardware to play"),
 )
 STATUS_CLASS = {"works": "ok", "partial": "part", "not yet": "no", "unverified": "unv", "declined": "dec", "n/a": "na"}
 # Short labels for the status rows' framed blocks (the status word is always shown beside them).
@@ -154,8 +154,9 @@ def req_tables(root, problems):
         split = lambda l: [c.strip() for c in l.strip().strip("|").split("|")]  # noqa: E731
         head = split(lines[0])
         try:
-            idx = [head.index(c) for c in cols]
-        except ValueError:
+            # a column matches by its header text or by the text before the first colon ("Minimum: starts and runs ...")
+            idx = [next(i for i, h in enumerate(head) if h == c or (c and h.split(":")[0] == c)) for c in cols]
+        except StopIteration:
             problems.append(f"{REQ}: table in '{section}' lacks one of the columns {cols}")
             continue
         rows = [[split(l)[i] for i in idx] for l in lines[2:] if len(split(l)) == len(head)]
@@ -456,9 +457,9 @@ def sections(root, problems, feed, plain):
             w.append("<tr>" + "".join(f"<td>{inline(c)}</td>" for c in rw) + "</tr>\n")
         w.append("</tbody></table></div>\n")
     w.append(f"<p class=\"small\">Details and the reasons behind each figure: <a href=\"{REPO}/blob/main/docs/requirements.md\">"
-             "docs/requirements.md</a>. Hardware figures are provisional until the game runs at full speed. "
+             "docs/requirements.md</a>. The minimum row and the named example parts are estimates; each figure there is marked measured or estimated. "
              f"Will it run on your machine? <a href=\"{esc(DISC_QA)}\">Ask in Q&amp;A</a>.</p>\n")
-    secs.append(("requirements", "Requirements", "What you need from your own copy, and the hardware figures (provisional).", "".join(w)))
+    secs.append(("requirements", "Requirements", "What you need from your own copy, and the hardware figures.", "".join(w)))
 
     # Install.
     secs.append(("install", "Install", f"v{names.VERSION} pre-release: the installer or the portable zip, built on your PC from your own copy.",
