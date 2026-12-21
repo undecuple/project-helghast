@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Host test for tools/release/website.py on a small fixture (no game data, no work/): the page is generated, --check
-passes on a fresh page and fails on a stale page, a missing screenshot checkpoint, a missing key feature row, a missing
-requirements section and a missing style.css; Markdown in the data is escaped and links become GitHub URLs; the
-headline follows the "Full campaign" row; the lint refuses scripts, event handlers and outside resources other than
-Google Fonts. Exit 0 = PASS.
+passes on a fresh page and fails on a stale page, a missing style.css, a README status line that disagrees with the
+headline and a chosen screenshot that is missing; the Godot port's status rows, the source line and the one block on the
+earlier Windows build (frozen) are there, and the frozen build's platform marks and Proton button are not; each chosen
+screenshot becomes one viewer tile, a missing one is refused and an empty list leaves the Screens note; Markdown in a note is escaped and links become GitHub URLs; the Discussions feed is
+filtered and escaped; the lint refuses scripts, event handlers and outside resources other than Google Fonts.
+Exit 0 = PASS.
 
     python3 tools/release/test_website.py
 """
@@ -20,49 +22,19 @@ sys.path.insert(0, HERE)
 import discussions_feed  # noqa: E402
 import website  # noqa: E402
 
-HEAD = "kind\tarea\tfeature\tdetail\tstatus\tevidence\tnote\n"
-REQ = """# Requirements
-
-## What you need from your own copy of the game
-
-| Item | Required | Details |
-|---|---|---|
-| **Disc** | yes | dump it (D4) |
-| **Update** | yes | 1.14 |
-
-## Hardware to play
-
-| | Minimum: starts and runs | Recommended: near 30 fps | Basis |
-|---|---|---|---|
-| **CPU** | 6 cores | 8 cores | threads |
-
-## Other
-"""
+README = "# Project Helghast\n\n**Status: {}.** Version <!-- version -->0.0.1<!-- /version -->.\n"
 
 
-def fixture(root, playable="not yet", play=None, drop_key=None, drop_shot=None, req=REQ, drop_copy=None):
-    rows = [("ps3", "Campaign", website.PLAYABLE_ROW, "9 levels", playable, "row note", "")]
-    for i, k in enumerate(website.KEY_ROWS):
-        if k != drop_key:
-            rows.append(("ps3", "Campaign" if i % 2 else "Graphics", k, "PS3 does **it** `x`",
-                         play if (play and k == website.PLAY_ROW) else "partial",
-                         "cp:" + website.SHOTS[0][0], "see [notes](docs/completed/enhancements.md) <script>x</script>"))
-    rows.append(("port", "Available now", "Deadlock breaker", "", "available", "on (2 s)", "`KZ3_X=0`"))
-    rows.append(("port", "Planned", "Mouse aim", "", "planned", "on", ""))
-    (root / "docs/checkpoints").mkdir(parents=True)
-    (root / "docs/features.tsv").write_text("# fixture\n" + HEAD + "".join("\t".join(r) + "\n" for r in rows))
-    cps = "".join(f"| 2026-10-0{i + 1} 00:00:00 | [{n}](2026100{i + 1}-000000Z_{n}.png) | abc | x | y |\n"
-                  for i, (n, *_) in enumerate(website.SHOTS) if n != drop_shot)
-    (root / "docs/checkpoints/README.md").write_text("# cps\n\n| a | b | c | d | e |\n|---|---|---|---|---|\n" + cps)
-    (root / website.SHOTS_DIR).mkdir(parents=True)
-    for i, (n, *_) in enumerate(website.SHOTS):   # the public copies (a missing one: drop_copy)
-        if n != drop_copy:
-            (root / website.SHOTS_DIR / f"2026100{i + 1}-000000Z_{n}.png").write_bytes(b"png")
-    if req is not None:
-        (root / "docs/requirements.md").write_text(req)
+def fixture(root, status=None, shot_file=None, shots=True):
     (root / "public/site").mkdir(parents=True)
     for f in ("style.css", "site.js", "plain.css"):
         (root / "public/site" / f).write_text("body{}\n")
+    (root / "public/README.md").write_text(README.format(status or website.HEADLINE.lower()))
+    (root / website.SHOTS_DIR).mkdir(parents=True)
+    for i, (name, *_rest) in enumerate(website.SHOTS if shots else ()):   # the public copies of the chosen shots
+        (root / website.SHOTS_DIR / f"2026122{i}-000000Z_{name}.webp").write_bytes(b"webp")
+    if shot_file:
+        (root / website.SHOTS_DIR / shot_file).write_bytes(b"png")
 
 
 def run(*args):
@@ -87,59 +59,93 @@ def main():
         rc, err = run("--root", str(root), "--check")
         expect(rc == 0, f"check fails on a fresh page: {err}")
         page = (root / website.PAGE).read_text()
-        expect("Partly playable" in page, "headline not 'Partly playable' (in-level play partial, campaign not yet)")
-        expect("<script>" not in page and "&lt;script&gt;" in page, "note text not escaped")
-        expect(f'href="{website.REPO}/blob/main/docs/completed/enhancements.md"' in page, "relative link not a GitHub URL")
-        expect("<code>x</code>" in page and "<strong>it</strong>" in page, "inline Markdown not rendered")
-        expect('src="../docs/screenshots/' in page and "docs/checkpoints" not in page.split("-->", 1)[1],
-               "screenshot not linked from docs/screenshots, or the page names docs/checkpoints")
-        expect("(D4)" not in page and "<td>6 cores</td>" in page and "Basis" not in page, "requirements table wrong")
-        expect(page.count("<details>") == 3, "one <details> per area plus the port-features list expected")
-        expect('<aside' not in page and page.count('<figure class="tile" id="shot-') == len(website.SHOTS)
-               and page.count('class="shot" href="../docs/screenshots/') == len(website.SHOTS)
-               and page.count('data-group="screens"') == 1 and page.count('class="sticker new">New<') == 1,
-               "one gallery group, one viewer link per screenshot with its id, one New sticker")
-        expect('<header id="head">' in page and page.count('<span class="emblem"') == 1
-               and page.count('<li><a href="#') == 10 and 'href="plain.html"' in page and 'src="site.js"' in page
-               and 'id="legal" class="sec"' in page and 'class="legend"' in page,
-               "logo block with one emblem, ten menu entries, plain-page link, script, legal section, controls legend")
+        plain = (root / "public/site" / website.PLAIN).read_text()
         top = page.split('id="shots"', 1)[0]
-        expect(website.esc(website.WHAT) in top and "Partly playable" in top and "your own copy of the game" in top
-               and top.count('<a class="btn') == 2 and 'id="shot-1"' in page,
-               "home section (what, status, own copy, two buttons) and the first screenshot's id")
+        expect(website.esc(website.WHAT) in top and f"<strong>{website.HEADLINE}</strong>" in top
+               and "your own copy of the game" in top and website.esc(website.SOURCE_NOTE) in top
+               and top.count('<a class="btn') == 2 and 'href="#status"' in top,
+               "home section (what, status, own copy, source line, two buttons)")
+        expect("static recompilation" not in website.WHAT and "static recompilation" not in website.DESC
+               and "Godot" in website.DESC, "the description lines name the frozen build's method")
+        for state, feature, _note in website.STATUS_ROWS:
+            expect(website.esc(feature) in page, f"status row '{feature}' missing")
+        expect(page.count('<li class="row">') == len(website.STATUS_ROWS)
+               and page.count('class="thumb tb-ok"') == sum(r[0] == "works" for r in website.STATUS_ROWS)
+               and page.count('class="thumb tb-no"') == sum(r[0] == "not yet" for r in website.STATUS_ROWS)
+               and f"as of {website.AS_OF}" in page, "status rows by state, with the as-of date")
+        expect(page.count("Earlier Windows build (frozen)") == 1 and f"releases/tag/v{website.names.VERSION}" in page
+               and "no more releases, fixes or features" in page and f"{website.REPO}/issues/91" in page
+               and "Issues stay open" in page
+               and all(f'{website.REPO}/blob/main/{p}"' in page for _t, p in website.FROZEN_DOCS),
+               "one frozen-build block with the release and its docs")
+        expect(not any(x in page for x in ("<b>Proton</b>", "<b>D3D12</b>", "<b>Windows</b>", "<b>NVIDIA</b>", "b-proton"))
+               and "<b>Godot</b>" in page, "frozen-build marks or the Proton button on the page")
+        expect(page.count('<figure class="tile" id="shot-') == len(website.SHOTS) > 0
+               and page.count('class="shot" href="../docs/screenshots/') == len(website.SHOTS)
+               and page.count('data-group="screens"') == 1 and page.count('class="sticker new">New<') == 1
+               and "render-path probe, not the running game" in page and "No screenshots" not in page,
+               "one gallery group, one viewer link per chosen screenshot, one New sticker, the probe line")
+        expect('<header id="head">' in page and page.count('<span class="emblem"') == 1
+               and page.count('<li><a href="#') == 9 and 'href="plain.html"' in page and 'src="site.js"' in page
+               and 'id="legal" class="sec"' in page and 'class="legend"' in page and 'class="sticker wip">WIP<' in page,
+               "logo block with one emblem, nine menu entries, plain-page link, script, legal section, controls legend")
+        expect(page.count('class="b88 ') == len(website.BUTTONS) == 7 and "<span>made with</span> <b>ps3recomp</b>" in page
+               and all(f'href="{b[3]}"' in page for b in website.BUTTONS), "seven buttons with their links")
         expect('href="#discussions"' in page and 'id="community"' in page and page.count('id="discussions"') == 1
-               and f'href="{website.DISC_GENERAL}">Start a discussion' in page and f'href="{website.DISC}">All discussions' in page
-               and 'class="feed board"' not in page and "Questions, ideas and screenshots" in page
-               and "Join the discussion" in page and 'class="feed"' not in page and 'class="news ann"' not in page
-               and page.count(f'href="{website.DISC_QA}"') == 3 and page.count(f'href="{website.DISC_ANN}"') == 2,
-               "Discussions tab and board with static links only, static community box, Q&A links in install and requirements, Discuss links on the two static entries")
-        expect(page.count('<li class="row"><span class="thumb tb-part"') == len(website.KEY_ROWS)
-               and page.count('<span class="sticker wip">WIP<') == 1
-               and page.count('<i class="on"></i>') == 10, "key rows (all partial here), the hero's WIP sticker; meters lit 9 (6 of 7 partial) + 1 (1 not yet)")
-        expect(not website.lint(page), f"lint on the generated page: {website.lint(page)}")
+               and f'href="{website.DISC_GENERAL}">Start a discussion' in page and 'class="feed"' not in page
+               and 'class="news ann"' not in page and "Join the discussion" in page,
+               "Discussions tab and community box with static links only")
+        expect(f'href="{website.LOOM}"' in page and "Rajdhani" in page and "Rajdhani" not in plain
+               and plain.count('class="sec"') == 9, "Loom link, fonts note on the index page only, plain page sections")
+        expect(not website.lint(page) and not website.lint(plain), f"lint on the generated pages: {website.lint(page)}")
         (root / website.PAGE).write_text(page + "x")
         expect(run("--root", str(root), "--check")[0] == 1, "stale page passes")
 
-        root = pathlib.Path(t) / "playable"
-        fixture(root, playable="works")
-        run("--root", str(root))
-        expect("<strong>Playable, with known bugs</strong>" in (root / website.PAGE).read_text(), "headline ignores the campaign row (frame rate partial)")
-        root = pathlib.Path(t) / "notplayable"
-        fixture(root, play="not yet")
-        run("--root", str(root))
-        expect("<strong>Not playable yet</strong>" in (root / website.PAGE).read_text(), "headline ignores the in-level play row")
+        root = pathlib.Path(t) / "nocopy"
+        fixture(root, shots=False)
+        rc, err = run("--root", str(root))
+        expect(rc == 1 and website.SHOTS[0][0] in err, "a chosen screenshot missing from the public collection passes")
 
-        for name, kw in (("noshot", {"drop_shot": website.SHOTS[1][0]}), ("nocopy", {"drop_copy": website.SHOTS[2][0]}),
-                         ("nokey", {"drop_key": website.KEY_ROWS[2]}),
-                         ("noreq", {"req": None}), ("badreq", {"req": REQ.replace("## Hardware to play", "## Hardware")})):
-            root = pathlib.Path(t) / name
-            fixture(root, **kw)
-            expect(run("--root", str(root))[0] == 1, f"{name}: generate passes")
+        root = pathlib.Path(t) / "readme"
+        fixture(root, status="partly playable")
+        rc, err = run("--root", str(root))
+        expect(rc == 1 and "status line" in err, "a README status line that disagrees passes")
         root = pathlib.Path(t) / "nocss"
         fixture(root)
         run("--root", str(root))
         (root / "public/site/style.css").unlink()
         expect(run("--root", str(root), "--check")[0] == 1, "missing style.css passes")
+
+        # a chosen screenshot: one tile linked to the public collection, with its date and the New sticker
+        saved = website.SHOTS
+        try:
+            website.SHOTS = (("kz3-test-shot", "Test", "A test <caption>"),)
+            root = pathlib.Path(t) / "shot"
+            fixture(root, shot_file="20261221-120000Z_kz3-test-shot.png")
+            expect(run("--root", str(root))[0] == 0, "generate with a screenshot fails")
+            pg = (root / website.PAGE).read_text()
+            expect(pg.count('<figure class="tile" id="shot-1">') == 1
+                   and pg.count('class="shot" href="../docs/screenshots/20261221-120000Z_kz3-test-shot.png"') == 1
+                   and "21.12.2026" in pg and pg.count('class="sticker new">New<') == 1 and "A test &lt;caption&gt;" in pg
+                   and "No screenshots" not in pg, "screenshot tile, date, sticker or escaping wrong")
+            root = pathlib.Path(t) / "noshot"
+            fixture(root, shots=False)
+            rc, err = run("--root", str(root))
+            expect(rc == 1 and "kz3-test-shot" in err, "a missing screenshot passes")
+            website.SHOTS = ()   # no chosen screenshot: the Screens section stays, empty, with its note
+            root = pathlib.Path(t) / "empty"
+            fixture(root)
+            expect(run("--root", str(root))[0] == 0, "generate with no screenshot fails")
+            pg = (root / website.PAGE).read_text()
+            expect('id="shots"' in pg and '<figure class="tile"' not in pg and "No screenshots of the Godot port" in pg,
+                   "empty Screens section")
+        finally:
+            website.SHOTS = saved
+
+    # inline Markdown in a note: escaped, links to the repository, decision references dropped
+    got = website.inline("see [notes](docs/x.md) `c` **b** (D4) <script>x</script>")
+    expect(f'<a href="{website.REPO}/blob/main/docs/x.md">notes</a>' in got and "<code>c</code>" in got
+           and "<strong>b</strong>" in got and "(D4)" not in got and "&lt;script&gt;" in got, f"inline wrong: {got}")
 
     # Discussions feed: fixture snapshot with a <script> title, a non-allowlisted category, a foreign URL, a bad login
     # and a long title; the page escapes, filters and caps; no token / unreadable snapshot = static page, rc 0.
@@ -228,48 +234,6 @@ def main():
            and not any(i["category"] == "Ideas" for i in kept) and discussions_feed.CATEGORIES == ("Announcements", "Game Requests", "General", "Q&A"),
            "per-category caps keep General, allowlist is the four categories")
 
-    # Sixth pass: the generated changelog and to-do boxes, the button strip, the dividers.
-    with tempfile.TemporaryDirectory() as d:
-        root = pathlib.Path(d)
-        expect(website.changelog(root) == [], "changelog of a tree without CHANGELOG.md should be empty")
-        (root / "public").mkdir()
-        (root / "public/CHANGELOG.md").write_text("# Changelog\n\n## [0.2.0] - 2026-11-01\n\n### Added\n- Newer thing\n- Secret, see D56 and /home/x\n"
-            "- " + "very long line " * 12 + "\n\n## [0.1.0] - 2026-10-27 (pre-release)\n- Older thing\n- Field of view setting\n", encoding="utf-8")
-        got = website.changelog(root, 10)
-        texts = [t for _, t in got]
-        expect(got[0] == ("2026-11-01", "Newer thing") and got[-1] == ("2026-10-27", "Field of view setting"), f"newest first with section dates: {got}")
-        expect(not any("D56" in t or "/home" in t for t in texts), "internal wording must be skipped")
-        expect(all(len(t) <= 112 for t in texts) and any(t.endswith("...") for t in texts), "long lines must be capped")
-        expect(len(website.changelog(root, 2)) == 2, "n caps the entries")
-        real = website.changelog(pathlib.Path(__file__).resolve().parents[2], 1000)   # the whole file: newer entries push the 0.1.0 items down
-        expect(any("Field of view" in t for _, t in real) and any("Frame rate limit" in t for _, t in real)
-               and any("Ultrawide" in t for _, t in real) and any("co-op" in t for _, t in real), f"real CHANGELOG.md lacks items: {real}")
-    rows = [{"kind": "ps3", "feature": f"F{i}", "status": s} for i, s in
-            enumerate(["works", "partial", "not yet", "not yet", "unverified", "not yet", "partial"])]
-    rows.append({"kind": "port", "feature": "P", "status": "planned"})
-    expect(website.todo(rows, 4) == [("F2", "not yet"), ("F3", "not yet"), ("F5", "not yet"), ("F1", "partial")],
-           f"to-do order wrong: {website.todo(rows, 4)}")
-    expect(all(f != "P" for f, _ in website.todo(rows, 20)), "port rows must not appear in the to-do list")
-    with tempfile.TemporaryDirectory() as d:
-        root = pathlib.Path(d)
-        fixture(root)
-        probs = []
-        page = website.render(root, probs)
-        expect("class=\"clog\"" in page and "class=\"todo\"" in page and 'id="changelog"' in page and 'id="todo"' in page,
-               "page misses the changelog or to-do")
-        # Eighth pass: HUD label bars (date readout // title), comms-log and objectives boxes, no scrapbook classes.
-        expect('class="promo term"' in page
-               and 'class="promo obj"' in page and 'class="box"' in page, "page misses the HUD label bars, comms log or objectives")
-        expect(not any(x in page for x in ('class="stamp"', "paper", "Caveat", "tape")), "scrapbook leftovers in the page")
-        for _cls, _t, _b, href, _title in website.BUTTONS:
-            expect(f'href="{href}"' in page, f"button link {href} missing")
-        expect(len(website.BUTTONS) == 8 and page.count("class=\"b88 ") == 8, "eight buttons expected")
-        expect("<span>made with</span> <b>ps3recomp</b>" in page, "button words need a space between them (no-CSS reading)")
-        for want in ("https://discord.gg/CRpzGWZFcu", "https://discord.gg/W8fMT78Q7k", "https://recomp.fyi", "https://www.reddit.com/user/RelationshipNo4440",
-                     "https://github.com/sp00nznet/ps3recomp"):
-            expect(want in page, f"requested button {want} missing")
-        expect(not website.lint(page) and not probs, f"sixth-pass page has problems: {probs} {website.lint(page)}")
-
     for bad in ('<script src="a.js">x()</script>', '<script>x()</script>', '<script src="https://cdn.example/a.js"></script>', '<img src="x.png" onerror="x()">', '<a href="javascript:x()">a</a>',
                 '<img src="https://example.com/a.png">', '<link rel="stylesheet" href="https://cdn.example/x.css">',
                 '<link href="https://fonts.googleapis.com.evil.example/x">', '<img src="file:///C:/a.png">'):
@@ -282,7 +246,8 @@ def main():
     if fails:
         print("FAIL test_website:\n  - " + "\n  - ".join(fails))
         return 1
-    print("PASS test_website (generate, check, negative controls, lint refusals and allowances, Discussions feed + fallback, changelog, to-do, buttons)")
+    print("PASS test_website (generate, check, negative controls, status rows, frozen-build block, screenshot tile, "
+          "lint refusals and allowances, Discussions feed + fallback)")
     return 0
 
 

@@ -12,6 +12,26 @@ screenshot was taken at the time.
 The game's imagery in these screenshots is © Sony Interactive Entertainment, shown only to document the port (see
 [NOTICE.md](../NOTICE.md)). They come from the developer's own copy of the game.
 
+## Godot port · 2026-12-21
+
+![Language select menu drawn by the game's own code through the Godot port's renderer](screenshots/20261221-145206Z_godot-language-menu.webp)
+
+![Prologue arrival walkway from the render-path probe, stand-in post effects, no characters](screenshots/20261221-043726Z_godot-level-walkway.webp)
+
+![Prologue arrival platform from the render-path probe, characters in bind pose](screenshots/20261221-043433Z_godot-level-characters.webp)
+
+Renders from the Godot port (work in progress), 1280x720 on a software Vulkan renderer with Godot 4.7.2, from the
+developer's own copy of the game. Each bar names the source commit in the Godot port's repository,
+whose source is not public yet; no frame-rate box.
+
+- **Language select:** a real boot of the lifted game (frame 6000 of a boot on 2026-12-21), player build 0d4ef1b. The
+  game's own code draws the menu through the port's renderer.
+- **Prologue walkway and platform:** the render-path probe, not the running game: level data drawn with the game's own
+  shader programs, on the integration merge 5b6acf9 of 2026-12-20. The banner at the top of each frame lists what is
+  a stand-in (post values, sky) and what is not drawn; on the platform, the characters stand in bind pose.
+
+The sections below show the earlier Windows build (static recompilation, frozen); the test machine named at the top is its own.
+
 ## 2026-10-28 · Wide screens and display options
 
 ![Frozen Shores at 21:9: the 3D view fills the wide window, subtitles and crosshair stay centred](screenshots/20261028-025213Z_kz3-frozen-shores-219.webp)
