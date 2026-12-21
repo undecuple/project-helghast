@@ -32,7 +32,7 @@ PLAIN = "plain.html"   # next to the index page: the same sections as a simple d
 REPO = names.REPO_URL
 # The findable description line. names.DESCRIPTION still names the frozen build's method (the installer uses it), so
 # the site carries its own.
-DESC = f"{names.TAG} (Godot, built from your own copy of the game)"
+DESC = names.SITE_DESCRIPTION
 DISC = REPO + "/discussions"                         # GitHub Discussions of the repository (opt-in community channel)
 DISC_ANN = DISC + "/categories/announcements"
 DISC_QA = DISC + "/categories/q-a"

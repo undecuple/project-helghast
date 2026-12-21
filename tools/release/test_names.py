@@ -107,11 +107,11 @@ def main():
             check(yml is not None, "release.yml present")
         if yml is not None:
             release_yml(yml, iss)
-    for rel, needles in (("README.md", (names.REPO_URL, (f"# {names.PRODUCT}", f'<h1 align="center">{names.PRODUCT}</h1>'), names.DESCRIPTION, names.CREDIT)),
+    for rel, needles in (("README.md", (names.REPO_URL, (f"# {names.PRODUCT}", f'<h1 align="center">{names.PRODUCT}</h1>'), names.SITE_DESCRIPTION, names.CREDIT)),
                          ("NOTICE.md", (names.REPO_URL, names.CREDIT)),
                          ("CITATION.cff", (f'title: "{names.PRODUCT}"', names.REPO_URL, names.DESCRIPTION)),
-                         ("site/index.html", (f'<p class="lede">{names.DESCRIPTION}</p>',)),
-                         ("site/plain.html", (f'<p class="lede">{names.DESCRIPTION}</p>',)),
+                         ("site/index.html", (f'<p class="lede">{names.SITE_DESCRIPTION}</p>',)),
+                         ("site/plain.html", (f'<p class="lede">{names.SITE_DESCRIPTION}</p>',)),
                          (".recomp.json", (f'"project": "{names.PRODUCT}"', names.SITE_URL)),
                          ("docs/BUILDING.md", (f"{names.REPO_URL}\n", f"cd {names.REPO_SLUG}\n")),
                          (".github/ISSUE_TEMPLATE/config.yml", (names.REPO_URL,))):
@@ -134,6 +134,7 @@ def main():
         legacy = [m.group(0) for m in re.finditer(r"Killzone3-PC-\w+", read(PUB / ".github/ISSUE_TEMPLATE/bug_report.yml") or "")]
         check(all(h.startswith(allowed["bug_report.yml"]) for h in legacy), "bug_report.yml keeps only the runtime's log prefix")
     check(names.DESCRIPTION.startswith(names.TAG + " ") and "//" in names.TAG, "DESCRIPTION carries the TAG")
+    check(names.SITE_DESCRIPTION.startswith(names.TAG + " "), "SITE_DESCRIPTION carries the TAG")
     art = read(HERE / "installer_art.py")
     check(art is None or "TAG_WIDE = names.TAG.upper()" in art, "installer_art.py takes the banner tag from names.TAG")
     print("test_names:", "FAIL" if FAILS else "PASS")

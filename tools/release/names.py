@@ -21,6 +21,7 @@ VERSION = "0.1.13"                            # the release version; tools/relea
 PRODUCT = "Project Helghast"                    # every title a player reads (installer, launcher, site, art)
 TAG = "Killzone 3 // Unofficial PC Port"          # the "GAME // UNOFFICIAL PC PORT" tag (art: upper case)
 DESCRIPTION = f"{TAG} (static recompilation)"    # the findable description line (pass 21: carries the tag)
+SITE_DESCRIPTION = f"{TAG} (Godot, built from your own copy of the game)"   # the README and site: the Godot port
 WORDMARK = ("PROJECT", "HELGHAST")              # the art's wordmark: white word, red word (no monogram)
 FILE_BASE = "Project-Helghast"                   # setup.exe, logs and zip names: FILE_BASE-setup.exe, ...
 OWNER = "undecuple"
